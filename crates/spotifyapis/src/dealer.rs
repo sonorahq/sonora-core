@@ -20,7 +20,8 @@ use tokio::sync::mpsc::{
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message as Frame,
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::{Error as SocketError, Message as Frame, http::StatusCode},
 };
 
 use crate::{
@@ -213,14 +214,33 @@ async fn run(session: Arc<Session>, events: Sender<Event>) {
 }
 
 async fn connect(session: &Session) -> Result<Socket> {
-    let (urls, token) = tokio::try_join!(session.dealer_urls(), session.access_token())?;
-    for mut url in urls {
-        url.query_pairs_mut().append_pair("access_token", &token);
-        if let Ok(Ok((socket, _))) = timeout(CONNECT_TIMEOUT, connect_async(url.as_str())).await {
-            return Ok(socket);
-        }
-    }
-    anyhow::bail!("cannot open Spotify Dealer WebSocket")
+    let urls = &session.dealer_urls().await?;
+    session
+        .authorized(refused, |token| async move {
+            for mut url in urls.iter().cloned() {
+                url.query_pairs_mut().append_pair("access_token", &token);
+                match timeout(CONNECT_TIMEOUT, connect_async(url.as_str())).await {
+                    Ok(Ok((socket, _))) => return Ok(socket),
+                    Ok(Err(error)) => {
+                        let error = error.into();
+                        if refused(&error) {
+                            return Err(error);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            anyhow::bail!("cannot open Spotify Dealer WebSocket")
+        })
+        .await
+}
+
+/// Whether Dealer turned the socket away for its bearer.
+fn refused(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref(),
+        Some(SocketError::Http(response)) if response.status() == StatusCode::UNAUTHORIZED
+    )
 }
 
 /// One deadline covers connection setup and the two phases of the heartbeat.

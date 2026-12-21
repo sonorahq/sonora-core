@@ -1,6 +1,6 @@
 //! API identity and Spotify service discovery for one account.
 
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 use anyhow::{Context as _, Result};
 use reqwest::Url;
@@ -77,6 +77,23 @@ impl Session {
     /// Gets a valid bearer for Spotify requests.
     pub(crate) async fn access_token(&self) -> Result<String> {
         self.oauth.token().await
+    }
+
+    /// Runs `attempt` with the account's bearer, and once more with a fresh one when `refused`
+    /// says the error means Spotify no longer takes that bearer.
+    pub(crate) async fn authorized<T, F: Future<Output = Result<T>>>(
+        &self,
+        refused: impl Fn(&anyhow::Error) -> bool,
+        attempt: impl Fn(String) -> F,
+    ) -> Result<T> {
+        let token = self.access_token().await?;
+        match attempt(token.clone()).await {
+            Err(error) if refused(&error) => {
+                log::debug!("spotify: renewing a refused bearer: {error:#}");
+                attempt(self.oauth.renew(&token).await?).await
+            }
+            result => result,
+        }
     }
 
     /// Discovered access-point addresses for native Spotify audio connections.

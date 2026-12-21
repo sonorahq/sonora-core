@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as SyncMutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result, anyhow};
 
@@ -253,10 +253,11 @@ impl Renewal {
     }
 }
 
-/// An access token and the point at which requests should start using a fresh one.
+/// An access token and the point at which requests should start using a fresh one. The expiry is
+/// wall-clock time, since a monotonic clock stops while the machine sleeps.
 struct Token {
     access_token: String,
-    expires_at: Instant,
+    expires_at: SystemTime,
 }
 
 /// Renews the Spotify account's access token through Spotify Accounts.
@@ -523,18 +524,31 @@ impl OAuth {
     /// Uses the cached bearer until it expires. Rotated refresh grants are persisted atomically.
     pub(crate) async fn token(self: &Arc<Self>) -> Result<String> {
         let auth = self.clone();
-        self.token_using(async move { auth.refresh().await }).await
+        self.token_using(None, async move { auth.refresh().await })
+            .await
     }
 
+    /// Replaces a bearer Spotify `refused` before its expiry. Callers refused with the same
+    /// bearer share one renewal.
+    pub(crate) async fn renew(self: &Arc<Self>, refused: &str) -> Result<String> {
+        let auth = self.clone();
+        self.token_using(Some(refused), async move { auth.refresh().await })
+            .await
+    }
+
+    /// Returns the cached bearer unless it expired or is the `refused` one, and runs `refresh`
+    /// otherwise.
     async fn token_using(
         self: &Arc<Self>,
+        refused: Option<&str>,
         refresh: impl Future<Output = Result<Token>> + Send + 'static,
     ) -> Result<String> {
         let mut cached = self.token.clone().lock_owned().await;
         if let Some(access_token) = self.with_grant(|_| {
             Ok(cached
                 .as_ref()
-                .filter(|token| token.expires_at > Instant::now())
+                .filter(|token| token.expires_at > SystemTime::now())
+                .filter(|token| refused != Some(token.access_token.as_str()))
                 .map(|token| token.access_token.clone()))
         })? {
             return Ok(access_token);
@@ -637,7 +651,7 @@ impl Token {
     /// A token Spotify says lasts `lifetime`, renewed a little before it runs out.
     fn lasting(access_token: String, lifetime: Duration) -> Self {
         let lifetime = lifetime.saturating_sub(EXPIRY_MARGIN);
-        let now = Instant::now();
+        let now = SystemTime::now();
         Self {
             access_token,
             expires_at: now.checked_add(lifetime).unwrap_or(now),
@@ -764,13 +778,13 @@ mod tests {
             let auth = auth.clone();
             async move {
                 let writer = auth.clone();
-                auth.token_using(async move {
+                auth.token_using(None, async move {
                     let _ = started.send(());
                     response.await?;
                     writer.keep_grant(Some("new"))?;
                     Ok(Token {
                         access_token: "bearer".into(),
-                        expires_at: Instant::now() + Duration::from_secs(60),
+                        expires_at: SystemTime::now() + Duration::from_secs(60),
                     })
                 })
                 .await
@@ -782,7 +796,7 @@ mod tests {
             assert!(caller.await.unwrap_err().is_cancelled());
             finish.send(()).unwrap();
             assert_eq!(
-                auth.token_using(async { anyhow::bail!("unexpected refresh") })
+                auth.token_using(None, async { anyhow::bail!("unexpected refresh") })
                     .await?,
                 "bearer"
             );
@@ -791,5 +805,35 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         })
         .await?
+    }
+
+    #[tokio::test]
+    async fn callers_refused_with_one_bearer_share_one_renewal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("grant.json");
+        let grant = Stored {
+            client_id: "client".into(),
+            username: "listener".into(),
+            refresh_token: "grant".into(),
+            renewal: Renewal::Refresh,
+            device_id: String::new(),
+        };
+        write(&path, &grant)?;
+        let auth = OAuth::restore(path, "client")?.unwrap();
+        let lasting = |bearer: &str| Token::lasting(bearer.into(), Duration::from_secs(3600));
+        *auth.token.lock().await = Some(lasting("retired"));
+
+        let renewed = lasting("renewed");
+        assert_eq!(
+            auth.token_using(Some("retired"), async { Ok(renewed) })
+                .await?,
+            "renewed"
+        );
+        assert_eq!(
+            auth.token_using(Some("retired"), async { anyhow::bail!("second renewal") })
+                .await?,
+            "renewed"
+        );
+        Ok(())
     }
 }

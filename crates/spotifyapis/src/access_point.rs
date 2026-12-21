@@ -107,11 +107,12 @@ impl AudioKeys {
                 point.clone()
             } else {
                 let session = &self.session;
-                let (addresses, token) =
-                    tokio::try_join!(session.access_points(), session.access_token())?;
-                let point =
-                    AccessPoint::connect(addresses, &token, session.username(), &self.device_id)
-                        .await?;
+                let addresses = session.access_points().await?;
+                let point = session
+                    .authorized(refused, |token| {
+                        AccessPoint::connect(addresses, token, session.username(), &self.device_id)
+                    })
+                    .await?;
                 held.insert(point).clone()
             }
         };
@@ -166,11 +167,11 @@ impl std::error::Error for AudioKeyError {}
 impl AccessPoint {
     async fn connect(
         addresses: &[String],
-        token: &str,
+        token: String,
         username: &str,
         device: &str,
     ) -> Result<Self> {
-        let (socket, canonical) = open_session(addresses, token, device).await?;
+        let (socket, canonical) = open_session(addresses, &token, device).await?;
         if !canonical.eq_ignore_ascii_case(username) {
             return Err(AudioKeyError::Credentials.into());
         }
@@ -326,6 +327,11 @@ async fn login(host: &str, port: u16, token: &str, device: &str) -> Result<(Sock
         LOGIN_FAILED => Err(failure(APLoginFailed::decode(body)?.error_code())),
         _ => anyhow::bail!("unexpected Spotify login response"),
     }
+}
+
+/// Whether the access point turned the login away for its bearer.
+fn refused(error: &anyhow::Error) -> bool {
+    error.downcast_ref() == Some(&AudioKeyError::Credentials)
 }
 
 fn failure(code: ErrorCode) -> anyhow::Error {

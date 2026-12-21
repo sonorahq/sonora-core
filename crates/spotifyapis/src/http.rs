@@ -186,8 +186,19 @@ pub(crate) async fn send(
     headers: header::HeaderMap,
     body: Bytes,
 ) -> Result<Bytes> {
-    let (hosts, token) = tokio::try_join!(session.api_urls(), session.access_token())?;
-    send_to(&hosts[0], method, path, &token, headers, body).await
+    let hosts = session.api_urls().await?;
+    session
+        .authorized(unauthorized, |token| {
+            send_to(
+                &hosts[0],
+                method.clone(),
+                path,
+                token,
+                headers.clone(),
+                body.clone(),
+            )
+        })
+        .await
 }
 
 async fn read(
@@ -197,17 +208,20 @@ async fn read(
     headers: header::HeaderMap,
     body: Bytes,
 ) -> Result<Bytes> {
-    let (hosts, token) = tokio::try_join!(session.api_urls(), session.access_token())?;
+    let hosts = session.api_urls().await?;
+    let (method, headers, body) = (&method, &headers, &body);
     let attempt = || {
-        read_hosts(hosts, |base| {
-            send_to(
-                base,
-                method.clone(),
-                path,
-                &token,
-                headers.clone(),
-                body.clone(),
-            )
+        session.authorized(unauthorized, |token| {
+            read_hosts(hosts, move |base| {
+                send_to(
+                    base,
+                    method.clone(),
+                    path,
+                    token.clone(),
+                    headers.clone(),
+                    body.clone(),
+                )
+            })
         })
     };
     match attempt().await {
@@ -224,7 +238,7 @@ async fn send_to(
     base: &Url,
     method: Method,
     path: &str,
-    token: &str,
+    token: String,
     headers: header::HeaderMap,
     body: Bytes,
 ) -> Result<Bytes> {
@@ -237,6 +251,11 @@ pub fn status(error: &anyhow::Error) -> Option<StatusCode> {
     error
         .downcast_ref::<reqwest::Error>()
         .and_then(reqwest::Error::status)
+}
+
+/// Whether Spotify turned the request away for its bearer.
+fn unauthorized(error: &anyhow::Error) -> bool {
+    status(error) == Some(StatusCode::UNAUTHORIZED)
 }
 
 /// Whether an HTTP failure is likely to clear on retry. Callers handle throttling separately.
@@ -263,14 +282,23 @@ pub(crate) async fn post_service(
             && url.password().is_none(),
         "invalid dedicated Spotify API endpoint"
     );
-    let token = session.access_token().await?;
-    request_at(Method::POST, url, &token, headers, body).await
+    session
+        .authorized(unauthorized, |token| {
+            request_at(
+                Method::POST,
+                url.clone(),
+                token,
+                headers.clone(),
+                body.clone(),
+            )
+        })
+        .await
 }
 
 async fn request_at(
     method: Method,
     url: Url,
-    token: &str,
+    token: String,
     headers: header::HeaderMap,
     body: Bytes,
 ) -> Result<Bytes> {
@@ -279,7 +307,7 @@ async fn request_at(
     let build = |client: &Client| {
         client
             .request(method.clone(), url.clone())
-            .bearer_auth(token)
+            .bearer_auth(&token)
             .headers(headers.clone())
             .header(header::ACCEPT_ENCODING, "gzip")
             .body(body.clone())
