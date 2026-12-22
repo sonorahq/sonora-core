@@ -18,6 +18,8 @@ mod musicbrainz;
 pub mod relay;
 mod tealfm;
 
+pub use audioscrobbler::CALLBACK_PORT;
+
 /// A track shorter than this never counts, and with [`Threshold::full_play`] on a play this long
 /// always does. Last.fm wrote both rules and ListenBrainz, Maloja and teal.fm repeat them, so they
 /// belong to the play rather than to any one service.
@@ -282,6 +284,14 @@ pub trait Service: Send + Sync {
 
     /// Where the user goes to create the credentials `link` or `alternative` asks for.
     fn signup(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// The page the user approves a link with `secret` on, when the service asks for an approval.
+    /// `connect` opens it with the system's opener. An app that cannot open one that way shows the
+    /// page itself once [`CALLBACK_PORT`] answers.
+    fn approval(&self, secret: &Secret) -> Option<String> {
+        let _ = secret;
         None
     }
 
