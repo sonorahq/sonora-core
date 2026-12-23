@@ -836,9 +836,13 @@ impl Downloads {
             "downloads: {} songs of {slug} are listed",
             restored.tracks.len()
         );
-        self.state()
-            .lines
-            .insert(slug.to_owned(), Line::new(place, restored));
+        let mut state = self.state();
+        // Another restore may have ended meanwhile, and its line can already hold new requests.
+        if state.lines.get(slug).is_none_or(|line| line.place != place) {
+            state
+                .lines
+                .insert(slug.to_owned(), Line::new(place, restored));
+        }
     }
 
     /// A stored cover as it is asked for. One whose sign-in is gone stays blank, which still finds

@@ -1240,7 +1240,8 @@ impl Drop for Done {
         {
             let mut rows = self.shelf.held();
             rows.running = false;
-            rows.whole = rows.problems.is_empty() && rows.awaited.is_empty();
+            rows.whole =
+                rows.problems.is_empty() && rows.unstarred.is_empty() && rows.awaited.is_empty();
             rows.awaited.clear();
             rows.starring.clear();
         }

@@ -220,8 +220,9 @@ impl Ranks<'_> {
             portraits,
             self.query,
         );
-        self.sink
-            .results(results(&self.accounts.copier(self.slug), &hits));
+        // The copier hands its songs to the accounts as it goes, and the app may play one at once.
+        let shown = results(&self.accounts.copier(self.slug), &hits);
+        self.sink.results(shown);
         hits
     }
 }

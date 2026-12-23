@@ -186,7 +186,10 @@ impl Sonora {
                     let (preview, mut ready) = tokio::sync::mpsc::channel(1);
                     let shown = async {
                         while let Some(part) = ready.recv().await {
-                            sink.page(detail(&accounts.copier(&provider), &part));
+                            // The copier hands its songs to the accounts as it goes, and the app
+                            // may play one at once.
+                            let page = detail(&accounts.copier(&provider), &part);
+                            sink.page(page);
                         }
                     };
                     let whole = signed.api.genre_with_preview(id, title.as_deref(), preview);

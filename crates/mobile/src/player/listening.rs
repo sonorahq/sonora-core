@@ -1466,25 +1466,21 @@ impl Deck {
         let (session, here) = self.services().unwrap_or_default();
         let mut pairing = self.listening.matches.pairing(shared, &session, &here);
         let coming = self.order.upcoming_uids().zip(self.order.upcoming());
-        let owners: HashMap<&TrackId, &str> = self
+        let songs = self
             .order
             .current_uid()
             .zip(self.order.current())
             .into_iter()
             .chain(coming)
-            .filter_map(|(uid, track)| Some((track.id.as_ref()?, self.owner(uid))))
-            .collect();
+            .filter_map(|(uid, track)| Some((track.id.as_ref()?, self.owner(uid))));
+        let owners = owners(songs, |slug| self.public_art(slug));
         let mut carried = |track: &music::Track| {
             if let Some(carried) = track.id.as_ref().and_then(|id| pairing.take(id)) {
                 return carried;
             }
-            let owner = track
-                .id
-                .as_ref()
-                .and_then(|id| owners.get(id))
-                .copied()
-                .unwrap_or(&here);
-            Carried::new(outgoing(track, self.public_art(owner)), owner)
+            let known = track.id.as_ref().and_then(|id| owners.get(id)).copied();
+            let (owner, public) = known.unwrap_or_else(|| (&here, self.public_art(&here)));
+            Carried::new(outgoing(track, public), owner)
         };
         let track = self
             .order
@@ -1600,6 +1596,23 @@ impl Deck {
             self.listener.session(together);
         }
     }
+}
+
+/// The account each song belongs to and whether its cover may leave the phone. Two services can give
+/// different songs one id, so such a cover may only when it is public on both.
+pub(super) fn owners<'a>(
+    songs: impl Iterator<Item = (&'a TrackId, &'a str)>,
+    public: impl Fn(&str) -> bool,
+) -> HashMap<&'a TrackId, (&'a str, bool)> {
+    let mut owners: HashMap<&TrackId, (&str, bool)> = HashMap::new();
+    for (id, slug) in songs {
+        let public = public(slug);
+        owners
+            .entry(id)
+            .and_modify(|(_, known)| *known &= public)
+            .or_insert((slug, public));
+    }
+    owners
 }
 
 #[uniffi::export]

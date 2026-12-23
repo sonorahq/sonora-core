@@ -7,7 +7,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{WebSocketStream, accept_async};
 
 use super::*;
-use crate::player::listening::{Ask, News};
+use crate::player::listening::{Ask, News, owners};
 
 /// The server's end of a session, with the player it talks to.
 struct Shared {
@@ -419,4 +419,17 @@ async fn a_lost_connection_is_made_again_until_the_session_is_gone() {
         *rig.told.session_notices.lock().unwrap(),
         [SessionNotice::Ended]
     );
+}
+
+/// A private cover carries the server's credentials, so a public song with the same id must not
+/// let it out.
+#[test]
+fn a_cover_stays_private_when_another_service_uses_the_same_id() {
+    let (shared, own) = (TrackId::from("42"), TrackId::from("7"));
+    let songs = [(&shared, "subsonic"), (&own, "deezer"), (&shared, "deezer")];
+
+    let owners = owners(songs.into_iter(), |slug| slug == "deezer");
+
+    assert_eq!(owners[&shared], ("subsonic", false));
+    assert_eq!(owners[&own], ("deezer", true));
 }
