@@ -14,16 +14,18 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures::{StreamExt as _, TryStreamExt as _};
+use jiff::civil::Date;
 use music::cover::{self, CoverLimits};
 use music::features::{
-    CollectionRadio, CommentLikes, CommentWriting, Comments, PlaylistCovers, PlaylistOrder,
-    PlaylistVisibility, Radio, Reposts, ServerShares, Waveforms,
+    CollectionRadio, CommentLikes, CommentWriting, Comments, NewReleases, PlaylistCovers,
+    PlaylistOrder, PlaylistVisibility, Radio, Reposts, ServerShares, Waveforms,
 };
 use music::{
     Album, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Comment, Contributor, CoverSize,
     Credit, Engagement, Fans, Feed, Found, Genre, GenreDetail, GenreItem, GenreSection, HomeFeed,
     MediaKind, Mixed, MusicApi, Page, Pages, PlayedFrom, Playlist, PlaylistDetail, Plays,
-    RadioSeed, SavedArtist, SearchPart, Track, TrackId, TrackNotes, UserProfile, order,
+    RadioSeed, ReleaseDate, SavedArtist, SearchPart, Track, TrackId, TrackNotes, UserProfile,
+    order,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -983,6 +985,54 @@ impl Reposts for SoundCloudClient {
             .await
             .context("cannot change the track's repost")?;
         Ok(())
+    }
+}
+
+impl SoundCloudClient {
+    /// The sets and single uploads of an artist from `since` onwards, and whether there are older
+    /// ones. The uploads come newest first and are read up to the page that ends before `since`.
+    async fn releases_of(&self, artist_id: &str, since: Date) -> Result<(ArtistCatalogue, bool)> {
+        let id = numeric(artist_id)?;
+        let sets = self
+            .all(&format!("users/{id}/albums"), &[], |page| {
+                wire::rows(page).to_vec()
+            })
+            .await
+            .context("cannot load the artist's sets")?;
+        let mut albums = releases(&sets);
+        let mut uploads = self.singles(id.to_owned());
+        while let Some(page) = uploads.recv().await {
+            let page = page.context("cannot load the artist's uploads")?;
+            let last = page.items.last().and_then(|single| single.release_date);
+            albums.extend(page.items);
+            let last = last.and_then(ReleaseDate::full_day);
+            if last.is_some_and(|day| day < since) {
+                break;
+            }
+        }
+        let catalogue = ArtistCatalogue {
+            albums,
+            ..ArtistCatalogue::default()
+        };
+        Ok(catalogue.released_since(since))
+    }
+}
+
+#[async_trait]
+impl NewReleases for SoundCloudClient {
+    /// SoundCloud lists nothing an artist guests on, so `appearances` reads nothing. The artists
+    /// are read one after another, since a listener may follow hundreds.
+    async fn releases_since(
+        &self,
+        artist_ids: &[String],
+        since: Date,
+        _appearances: bool,
+    ) -> Result<Vec<Result<(ArtistCatalogue, bool)>>> {
+        let mut answers = Vec::with_capacity(artist_ids.len());
+        for id in artist_ids {
+            answers.push(self.releases_of(id, since).await);
+        }
+        Ok(answers)
     }
 }
 

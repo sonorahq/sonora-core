@@ -11,6 +11,7 @@ base64.workspace = true
 bytes.workspace = true
 engine.workspace = true
 futures.workspace = true
+jiff.workspace = true
 log.workspace = true
 music.workspace = true
 percent-encoding.workspace = true

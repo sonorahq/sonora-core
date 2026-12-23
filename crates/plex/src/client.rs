@@ -1317,9 +1317,10 @@ impl MusicApi for PlexClient {
     }
 
     async fn home(&self) -> Result<HomeFeed> {
-        let (recent, newest, random) = tokio::join!(
+        let (recent, added, released, random) = tokio::join!(
             self.ordered(TRACKS, "lastViewedAt:desc", HOME_SONGS),
             self.ordered(ALBUMS, "addedAt:desc", HOME_ALBUMS),
+            self.ordered(ALBUMS, "originallyAvailableAt:desc", HOME_ALBUMS),
             self.random_tracks(HOME_SONGS),
         );
         let listen_again: Vec<GenreItem> = recent
@@ -1337,17 +1338,27 @@ impl MusicApi for PlexClient {
             .filter(|item| item.last_viewed_at.is_some())
             .map(|item| GenreItem::Album(self.album(item)))
             .collect::<Vec<_>>();
-        let newest: Vec<GenreItem> = newest
-            .unwrap_or_default()
-            .into_iter()
-            .map(|item| GenreItem::Album(self.album(item)))
-            .collect();
+        let albums = |items: Result<Vec<Item>>| -> Vec<GenreItem> {
+            items
+                .unwrap_or_default()
+                .into_iter()
+                .map(|item| GenreItem::Album(self.album(item)))
+                .collect()
+        };
+        let (added, released) = (albums(added), albums(released));
 
         let mut sections = Vec::new();
-        if !newest.is_empty() {
+        if !released.is_empty() {
+            sections.push(GenreSection {
+                title: "home-newest-releases".to_owned(),
+                items: released,
+                more: None,
+            });
+        }
+        if !added.is_empty() {
             sections.push(GenreSection {
                 title: "home-recently-added".to_owned(),
-                items: newest,
+                items: added,
                 more: None,
             });
         }

@@ -11,8 +11,12 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
 use engine::Loudness;
+use futures::stream::{self, StreamExt as _};
+use jiff::civil::Date;
 use music::cover::{self, CoverLimits};
-use music::features::{CollectionRadio, IsrcLookup, PlaylistCovers, PlaylistOrder, Radio};
+use music::features::{
+    CollectionRadio, IsrcLookup, NewReleases, PlaylistCovers, PlaylistOrder, Radio,
+};
 use music::{
     AccountChoice, Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile,
     ArtistRef, Encoding, Genre, GenreDetail, GenreItem, GenreSection, HomeFeed, Isrc, ItemId,
@@ -99,6 +103,8 @@ const TOP_SONGS: u32 = 100;
 /// The page sizes for releases and their embedded songs while building an artist's queue.
 const WHOLE_RELEASES: u32 = 100;
 const RELEASE_SONGS: u32 = 1000;
+/// How many artists of a batch are asked for their new releases at once.
+const RELEASES_AT_ONCE: usize = 2;
 /// How many releases an artist only features on the artist page asks for.
 const APPEARANCES: u32 = 100;
 /// The gateway's role for an artist who features on a release rather than leading it.
@@ -1945,6 +1951,64 @@ impl MusicApi for DeezerClient {
             featured: Vec::new(),
             sections,
         })
+    }
+}
+
+impl DeezerClient {
+    /// What an artist put out from `since` onwards, and whether there are older releases. Deezer
+    /// lists them in no order, so the whole list is read, which is one request.
+    async fn releases_of(
+        &self,
+        artist_id: &str,
+        since: Date,
+        appearances: bool,
+    ) -> Result<(ArtistCatalogue, bool)> {
+        let path = format!(
+            "/artist/{}/albums?limit={DISCOGRAPHY}",
+            escape::component(artist_id)
+        );
+        let albums = match self.public(&path).await {
+            Ok(page) => page["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(wire::album)
+                .collect(),
+            Err(error) if error.is::<Missing>() => Vec::new(),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("cannot load the releases of artist {artist_id}"));
+            }
+        };
+        let appears_on = match appearances {
+            true => self.artist_catalogue(artist_id, &[]).await?.appears_on,
+            false => Vec::new(),
+        };
+        let catalogue = ArtistCatalogue {
+            albums,
+            appears_on,
+            ..ArtistCatalogue::default()
+        };
+        Ok(catalogue.released_since(since))
+    }
+}
+
+#[async_trait]
+impl NewReleases for DeezerClient {
+    async fn releases_since(
+        &self,
+        artist_ids: &[String],
+        since: Date,
+        appearances: bool,
+    ) -> Result<Vec<Result<(ArtistCatalogue, bool)>>> {
+        let reads: Vec<_> = artist_ids
+            .iter()
+            .map(|id| self.releases_of(id, since, appearances))
+            .collect();
+        Ok(stream::iter(reads)
+            .buffered(RELEASES_AT_ONCE)
+            .collect()
+            .await)
     }
 }
 

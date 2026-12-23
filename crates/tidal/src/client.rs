@@ -15,11 +15,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use engine::Loudness;
 use futures::stream::{self, StreamExt as _};
+use jiff::civil::Date;
 use md5::{Digest as _, Md5};
 use music::cover::{self, CoverLimits};
 use music::features::{
-    CollectionRadio, FolderEdits, IsrcLookup, PlaylistCovers, PlaylistFolders, PlaylistOrder,
-    PlaylistVisibility, Radio,
+    CollectionRadio, FolderEdits, IsrcLookup, NewReleases, PlaylistCovers, PlaylistFolders,
+    PlaylistOrder, PlaylistVisibility, Radio,
 };
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Encoding, Filed,
@@ -40,6 +41,11 @@ const V1: &str = "https://api.tidal.com/v1";
 const V2: &str = "https://api.tidal.com/v2";
 /// Tidal's published api, which removes a playlist row by its id rather than its position.
 const OPENAPI: &str = "https://openapi.tidal.com/v2";
+/// How many releases one request for the new ones of an artist reads. Few artists put out more in
+/// the months the feed covers.
+const RELEASES_PAGE: usize = 25;
+/// How many artists of a batch are asked for their new releases at once.
+const RELEASES_AT_ONCE: usize = 2;
 /// How many of the tracks sharing an ISRC are read. Tidal lists every release of a recording,
 /// and the first few hold the album and the single it is shared from.
 const ISRC_TRACKS: usize = 5;
@@ -906,6 +912,68 @@ impl TidalClient {
             .collect();
         self.all(&releases_path(artist_id), &query, PAGE, wire::release_list)
             .await
+    }
+
+    /// An artist's releases of one kind from `since` onwards, and whether there are older ones.
+    /// `filter` is as [`Self::discography`] takes it.
+    async fn discography_since(
+        &self,
+        artist_id: &str,
+        filter: Option<&str>,
+        since: Date,
+    ) -> Result<(Vec<wire::Release>, bool)> {
+        let path = releases_path(artist_id);
+        let limit = RELEASES_PAGE.to_string();
+        let mut releases = Vec::new();
+        for page in 0..PAGES {
+            let offset = (page * RELEASES_PAGE).to_string();
+            let mut query = vec![("limit", limit.as_str()), ("offset", offset.as_str())];
+            query.extend(filter.map(|filter| ("filter", filter)));
+            let answer = self.get(&path, &query).await?;
+            let (new, older) = wire::released_since(wire::release_list(&answer), since);
+            releases.extend(new);
+            if older {
+                return Ok((releases, true));
+            }
+            if exhausted(&answer, page, RELEASES_PAGE) {
+                break;
+            }
+        }
+        Ok((releases, false))
+    }
+
+    /// What an artist put out from `since` onwards, and whether there are older releases. Any
+    /// kind that cannot be read fails the whole, so a gap is never taken for an artist with
+    /// nothing new.
+    async fn releases_of(
+        &self,
+        artist_id: &str,
+        since: Date,
+        appearances: bool,
+    ) -> Result<(ArtistCatalogue, bool)> {
+        let guest = async {
+            match appearances {
+                true => {
+                    self.discography_since(artist_id, Some("COMPILATIONS"), since)
+                        .await
+                }
+                false => Ok((Vec::new(), false)),
+            }
+        };
+        let ((mut albums, older), (singles, older_singles), (appears_on, older_guest)) =
+            tokio::try_join!(
+                self.discography_since(artist_id, None, since),
+                self.discography_since(artist_id, Some("EPSANDSINGLES"), since),
+                guest,
+            )
+            .with_context(|| format!("cannot load the new releases of artist {artist_id}"))?;
+        albums.extend(singles);
+        let catalogue = ArtistCatalogue {
+            albums: wire::distinct(albums),
+            appears_on: wire::distinct(appears_on),
+            ..ArtistCatalogue::default()
+        };
+        Ok((catalogue, older || older_singles || older_guest))
     }
 
     /// An artist's biography without Tidal's markup. Many artists have none, which Tidal answers
@@ -1783,6 +1851,25 @@ impl MusicApi for TidalClient {
             return Ok(None);
         }
         Ok(self.explore_page(genre_id).await?.cover())
+    }
+}
+
+#[async_trait]
+impl NewReleases for TidalClient {
+    async fn releases_since(
+        &self,
+        artist_ids: &[String],
+        since: Date,
+        appearances: bool,
+    ) -> Result<Vec<Result<(ArtistCatalogue, bool)>>> {
+        let reads: Vec<_> = artist_ids
+            .iter()
+            .map(|id| self.releases_of(id, since, appearances))
+            .collect();
+        Ok(stream::iter(reads)
+            .buffered(RELEASES_AT_ONCE)
+            .collect()
+            .await)
     }
 }
 

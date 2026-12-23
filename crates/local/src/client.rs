@@ -960,6 +960,24 @@ impl MusicApi for LocalClient {
 
         let mut sections = Vec::new();
 
+        // A date is spelled year first, so the text sorts by time.
+        let mut newest: Vec<(String, &Album)> = albums
+            .iter()
+            .filter_map(|album| Some((album.release_date?.to_string(), album)))
+            .collect();
+        newest.sort_by(|(left, _), (right, _)| right.cmp(left));
+        if !newest.is_empty() {
+            sections.push(GenreSection {
+                title: "home-newest-releases".to_owned(),
+                items: newest
+                    .into_iter()
+                    .take(15)
+                    .map(|(_, album)| GenreItem::Album(album.clone()))
+                    .collect(),
+                more: None,
+            });
+        }
+
         let mut recent_albums = albums.clone();
         recent_albums.sort_by_key(|album| std::cmp::Reverse(album.added_at.unwrap_or(i64::MIN)));
         let recent_items: Vec<GenreItem> = recent_albums

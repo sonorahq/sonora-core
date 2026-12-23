@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use jiff::civil::Date;
 use music::{
     Album, ArtistRef, Credit, Genre, GenreItem, GenreSection, ItemId, Playlist, ReleaseType,
     SavedArtist, Track, TrackId, calendar,
@@ -338,6 +339,19 @@ pub fn release(wrapper: &Value) -> Option<Release> {
 
 pub fn release_list(page: &Value) -> Vec<Release> {
     items(page).iter().filter_map(release).collect()
+}
+
+/// The part of a page of releases that came out from `since` onwards, and whether an older one
+/// follows it. Tidal lists releases newest first, so nothing after that one is new enough.
+pub fn released_since(mut releases: Vec<Release>, since: Date) -> (Vec<Release>, bool) {
+    let older = releases.iter().position(|release| {
+        let day = release.album.release_date.and_then(|date| date.full_day());
+        day.is_some_and(|day| day < since)
+    });
+    if let Some(older) = older {
+        releases.truncate(older);
+    }
+    (releases, older.is_some())
 }
 
 /// The releases without the album `album_id` and every twin of it, for a rail beside that
@@ -710,13 +724,30 @@ fn atmos_only(value: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use jiff::civil::date;
     use music::GenreItem;
     use serde_json::json;
 
     use super::{
         PORTRAIT, PORTRAIT_LARGE, artist, explore_links, genre, page_sections, portrait,
-        with_explore,
+        release_list, released_since, with_explore,
     };
+
+    #[test]
+    fn new_releases_end_at_the_first_older_one() {
+        let page = json!({"items": [
+            {"id": 1, "title": "New", "releaseDate": "2026-12-04"},
+            {"id": 2, "title": "On the day", "releaseDate": "2026-06-23"},
+            {"id": 3, "title": "Old", "releaseDate": "2026-06-22"},
+            {"id": 4, "title": "Older", "releaseDate": "2020-01-01"}
+        ]});
+        let kept = |since| {
+            let (releases, older) = released_since(release_list(&page), since);
+            (releases.len(), older)
+        };
+        assert_eq!(kept(date(2026, 6, 23)), (2, true));
+        assert_eq!(kept(date(2020, 1, 1)), (4, false));
+    }
 
     #[test]
     fn explore_links_follow_the_genres_with_each_id_once() {
