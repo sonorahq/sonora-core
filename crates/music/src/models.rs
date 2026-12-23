@@ -1163,7 +1163,8 @@ pub fn newest_first(mut albums: Vec<Album>) -> Vec<Album> {
 /// replaces what `MusicApi::artist` answered with, and an empty one leaves that part alone.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ArtistCatalogue {
-    /// Releases of every kind together, in the order [`newest_first`] gives.
+    /// Releases of every kind together. For an artist page they come in the order [`newest_first`]
+    /// gives, while the feed of new releases orders them itself.
     pub albums: Vec<Album>,
     pub top_tracks: Vec<Track>,
     /// What the artist guests on, from the provider's appears-on listing.

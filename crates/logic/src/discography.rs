@@ -28,7 +28,9 @@ impl Reach {
 
     /// How many of `releases`, newest first, the pages still to come leave in place. A list that
     /// mixes the kinds shows only these until the last page is in, so nothing slides in above
-    /// what the listener has scrolled to. All of them while no page is in yet.
+    /// what the listener has scrolled to. That holds for a listing that runs newest first, and a
+    /// release out of its turn still goes where its date puts it. All of them while no page is in
+    /// yet.
     pub fn settled(self, releases: &[Album]) -> usize {
         match self.0 {
             Some(_) => releases.partition_point(|album| album.release_date >= self.0),
