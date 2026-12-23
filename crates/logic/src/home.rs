@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use music::features::{AiMarks, Radio};
-use music::{Album, GenreDetail, GenreItem, GenreSection, ItemId, SectionLink, Track, TrackId};
+use music::{
+    Album, GenreDetail, GenreItem, GenreSection, ItemId, ReleaseType, SectionLink, Track, TrackId,
+};
 
 use crate::ai::drop_marked;
 use crate::matching::fold;
@@ -245,9 +247,9 @@ fn varied<'a>(
     selected
 }
 
-/// Up to [`ALBUM_COUNT`] albums, half of them saved ones and half the albums `similar` songs are
-/// on. Where one half is short the other fills it, and the albums of the library's own songs come
-/// last.
+/// Up to [`ALBUM_COUNT`] albums, half of them saved ones other than singles and half the albums
+/// `similar` songs are on. Where one half is short the other fills it, and the albums of the
+/// library's own songs come last.
 fn mixed_albums(
     saved: &[Album],
     similar: &[&Track],
@@ -256,21 +258,29 @@ fn mixed_albums(
 ) -> Vec<Album> {
     let mut seen: HashSet<ItemId> = HashSet::new();
     let mut kept: Vec<Album> = random
-        .choose_multiple(saved.iter(), ALBUM_COUNT)
+        .choose_multiple(
+            saved.iter().filter(|album| {
+                matches!(
+                    album.release_type,
+                    ReleaseType::Album | ReleaseType::Ep | ReleaseType::Compilation
+                )
+            }),
+            ALBUM_COUNT,
+        )
         .into_iter()
         .filter(|album| seen.insert(album.id.clone()))
         .cloned()
         .collect();
     random.shuffle(&mut kept);
     let owned: HashSet<&ItemId> = saved.iter().map(|album| &album.id).collect();
-    let mut fresh = similar
+    let fresh = similar
         .iter()
         .filter_map(|track| album_of(track))
         .filter(|album| !owned.contains(&album.id));
 
     let mut spare = kept.split_off(kept.len().min(ALBUM_COUNT / 2)).into_iter();
     let mut albums = kept;
-    for album in fresh.by_ref() {
+    for album in fresh {
         if albums.len() == ALBUM_COUNT {
             break;
         }
@@ -434,7 +444,7 @@ mod tests {
     use anyhow::Result;
     use async_trait::async_trait;
     use music::features::Radio;
-    use music::{Album, ArtistRef, GenreItem, ItemId, Track, TrackId};
+    use music::{Album, ArtistRef, GenreItem, ItemId, ReleaseType, Track, TrackId};
 
     use super::{ALBUM_COUNT, ALBUM_EVERY, LIMIT, SIMILAR_COUNT, library_mix, mixed, quick_picks};
 
@@ -569,7 +579,11 @@ mod tests {
             song.playable = index % 2 == 0;
             song.album = format!("{} - Single", song.name).into();
         }
-        let mix = mixed(&own, &[], &[], 7);
+        let mut saved = albums(3);
+        for album in &mut saved {
+            album.release_type = ReleaseType::Single;
+        }
+        let mix = mixed(&own, &saved, &[], 7);
         assert_eq!(songs(&mix, "own"), 20);
         assert!(album_ids(&mix).is_empty());
     }
