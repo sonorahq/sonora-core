@@ -1,0 +1,48 @@
+#!/bin/sh
+# Builds `mobile` for a phone and writes what the app takes into OUT: the library, its bindings and
+# crates.json with the licences of what it links.
+# usage: scripts/mobile android|ios|ios-sim [--debug] OUT
+#
+# Android needs cargo-ndk, ANDROID_NDK_HOME and libclang for bindgen. The iPhone needs Xcode, or on
+# another system the environment that points cargo at Apple's SDK.
+set -eu
+usage() { echo "usage: scripts/mobile android|ios|ios-sim [--debug] OUT" >&2; exit 2; }
+
+platform=${1:-}
+[ $# -gt 0 ] && shift
+profile=release
+flags=--release
+if [ "${1:-}" = --debug ]; then
+	profile=debug flags=
+	# Cargo leaves the crates of its own workspace unoptimised, and a phone plays through all of them.
+	export CARGO_PROFILE_DEV_OPT_LEVEL=2
+	shift
+fi
+[ $# -eq 1 ] || usage
+mkdir -p "$1"
+out=$(cd "$1" && pwd)
+cd "$(dirname "$0")/.."
+target=${CARGO_TARGET_DIR:-target}
+
+case $platform in
+android)
+	: "${ANDROID_NDK_HOME:?set ANDROID_NDK_HOME to the NDK folder}"
+	triple=aarch64-linux-android
+	language=kotlin
+	# shellcheck disable=SC2086
+	cargo ndk --platform 26 -t arm64-v8a -o "$out/jniLibs" build --locked $flags -p mobile
+	library=$target/$triple/$profile/libsonora_core.so
+	;;
+ios | ios-sim)
+	triple=aarch64-apple-$platform
+	language=swift
+	# shellcheck disable=SC2086
+	cargo rustc --locked $flags -p mobile --target "$triple" --crate-type staticlib
+	library=$target/$triple/$profile/libsonora_core.a
+	cp "$library" "$out/"
+	;;
+*) usage ;;
+esac
+
+cargo run --locked -q -p uniffi-bindgen -- generate --library "$library" --language "$language" --no-format --out-dir "$out/bindings"
+scripts/notices "$triple" "$out/crates.json"

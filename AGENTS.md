@@ -4,8 +4,8 @@ The part of Sonora every app shares: the providers, the sound path, lyrics, scro
 kept on disk and the rules of listening. No UI toolkit anywhere.
 
 [Sonora](https://github.com/sonorahq/sonora) for desktop wraps these crates in GPUI entities, and
-Sonora for iOS wraps them in one object that UniFFI turns into Swift. Each app pins one revision of
-this repository.
+Sonora for iOS and Android link `crates/mobile`, one object over the rest that UniFFI turns into Swift
+and Kotlin. Each app pins one revision of this repository.
 
 ## Crate layout
 
@@ -31,12 +31,17 @@ crates/
   storage/    the state.sqlite and cache.sqlite paths, schema and connection setup
   agent/      the version and user agents Sonora introduces itself to services with
   widevine/   the Widevine CDM host, pssh and CENC fMP4 parsing, for any DRM'd provider
+  mobile/     what the phone apps link: the accounts, the player task, downloads and the library behind one
+              object, with the shapes Swift and Kotlin see
+  uniffi-bindgen/
+              writes the bindings of `mobile` from its built library
   probe/      ignored live tests against real accounts, and the lyrics probing examples
 ```
 
 Dependency direction is strict. Do not create a back edge:
 
 ```
+mobile → rooms, providers, lyric-sources, scrobble, storage
 archive → logic, scrobble, storage
 rooms → logic → lyrics → music → sound
 providers → engine → music, sound
@@ -68,6 +73,10 @@ anything → agent
 - **No UI toolkit, no app state.** Nothing here depends on `gpui`, Swift or a view. A rule takes what
   it needs as arguments and returns what to do. The app redraws, saves its settings, shows toasts
   and holds the tasks. Text for a listener is a Fluent key of the desktop app, never a sentence.
+- **`mobile` wraps and translates.** It does for the phones what `state` does for the desktop. A rule the
+  desktop follows too belongs in `logic`, what both keep on disk in `archive`. Whatever only one of
+  the phones has sits behind `cfg(target_os)` or a UniFFI trait the app implements. The desktop never
+  depends on it, so it never compiles it.
 - **Work that blocks says so.** `archive` blocks on sqlite and files, so its docs name it and an app
   calls it off its main thread. Code that spawns takes a `tokio::runtime::Handle`.
 - **Several apps read the same files.** A change to a table, a cache key or a serialized type has to
@@ -107,8 +116,13 @@ cargo clippy --workspace --all-targets
 `--all-targets` included, and stays that way.
 
 `[patch.crates-io]` does not reach the workspaces that use these crates. When it changes here, copy
-it into the desktop's and the iOS app's `Cargo.toml` together with the new revision. The same goes
-for the `[profile.dev.package.…]` entries of the sound path.
+it into the desktop's `Cargo.toml` together with the new revision. The same goes for the
+`[profile.dev.package.…]` entries of the sound path. The phone apps build `mobile` in this workspace, so
+they follow by themselves. `vendor/rustls-platform-verifier` is there for Android alone and stays here.
+
+`scripts/mobile android|ios|ios-sim OUT` builds `mobile` and writes the library, its bindings and the
+licences of its crates. `.github/workflows/mobile.yml` runs it for every commit on main and adds the
+result to the release `mobile`, where the phone apps download the revision they pin.
 
 ## Code style
 

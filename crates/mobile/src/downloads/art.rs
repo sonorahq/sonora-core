@@ -1,0 +1,154 @@
+//! The covers of what is downloaded, as files the app shows without a network.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use anyhow::{Context as _, Result, ensure};
+use ring::digest;
+
+use super::store::Store;
+use crate::covers::{Covers, blank};
+
+/// Files are named after the cover's address without its sign-in values, so a new sign-in finds
+/// them again.
+pub(super) struct Art {
+    folder: PathBuf,
+    http: reqwest::Client,
+    covers: Arc<Covers>,
+    store: Arc<Store>,
+    held: Mutex<Held>,
+}
+
+#[derive(Default)]
+struct Held {
+    /// The large address of each cover, both without their sign-in values.
+    pairs: HashMap<String, String>,
+    files: HashSet<String>,
+}
+
+impl Art {
+    pub fn new(folder: PathBuf, covers: Arc<Covers>, store: Arc<Store>) -> Self {
+        if let Err(error) = std::fs::create_dir_all(&folder) {
+            log::error!("downloads: no folder for covers: {error}");
+        }
+        let names = std::fs::read_dir(&folder).into_iter().flatten().flatten();
+        let held = Held {
+            pairs: store.covers().into_iter().collect(),
+            files: names
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect(),
+        };
+        Self {
+            folder,
+            http: music::tls::client(),
+            covers,
+            store,
+            held: Mutex::new(held),
+        }
+    }
+
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The file with the picture at `address`, when it came with a download.
+    pub fn file(&self, address: &str) -> Option<PathBuf> {
+        let name = name(&blank(address));
+        self.held()
+            .files
+            .contains(&name)
+            .then(|| self.folder.join(name))
+    }
+
+    /// The large address that belongs to `cover` of the account `slug`, for when its service
+    /// cannot be asked.
+    pub fn large(&self, slug: &str, cover: &str) -> Option<String> {
+        let large = self.held().pairs.get(&blank(cover)).cloned()?;
+        Some(self.covers.signed(slug, &large).unwrap_or(large))
+    }
+
+    pub fn has(&self, cover: &str) -> bool {
+        self.held().pairs.contains_key(&blank(cover))
+    }
+
+    /// Fetches a cover and its large size.
+    pub async fn fetch(&self, cover: &str, large: &str) -> Result<()> {
+        for address in [cover, large] {
+            if self.file(address).is_none() {
+                self.save(address).await?;
+            }
+        }
+        let (cover, large) = (blank(cover), blank(large));
+        self.held().pairs.insert(cover.clone(), large.clone());
+        self.store.pair_covers(cover, large);
+        Ok(())
+    }
+
+    async fn save(&self, address: &str) -> Result<()> {
+        // The error of a request names its address, which may carry a sign-in.
+        let answer = self
+            .http
+            .get(address)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        let answer = answer
+            .error_for_status()
+            .map_err(reqwest::Error::without_url)?;
+        let bytes = answer.bytes().await.map_err(reqwest::Error::without_url)?;
+        ensure!(!bytes.is_empty(), "the cover is empty");
+        let name = name(&blank(address));
+        let (file, fresh) = (
+            self.folder.join(&name),
+            self.folder.join(format!("{name}.new")),
+        );
+        tokio::task::spawn_blocking(move || {
+            std::fs::write(&fresh, &bytes)?;
+            std::fs::rename(&fresh, &file)
+        })
+        .await?
+        .context("cannot write a cover")?;
+        self.held().files.insert(name);
+        Ok(())
+    }
+
+    /// Removes every cover that none of `used` needs. Waits for the disk.
+    pub fn sweep(&self, used: &[String]) {
+        let used: HashSet<String> = used.iter().map(|cover| blank(cover)).collect();
+        let (gone, files) = {
+            let mut held = self.held();
+            let gone: Vec<String> = held
+                .pairs
+                .keys()
+                .filter(|small| !used.contains(*small))
+                .cloned()
+                .collect();
+            for small in &gone {
+                held.pairs.remove(small);
+            }
+            let kept: HashSet<String> = held
+                .pairs
+                .iter()
+                .flat_map(|(small, large)| [name(small), name(large)])
+                .collect();
+            let files: Vec<String> = held.files.difference(&kept).cloned().collect();
+            held.files.retain(|file| kept.contains(file));
+            (gone, files)
+        };
+        if !gone.is_empty() {
+            self.store.unpair_covers(gone);
+        }
+        for file in files {
+            std::fs::remove_file(self.folder.join(file)).ok();
+        }
+    }
+}
+
+fn name(address: &str) -> String {
+    let hash = digest::digest(&digest::SHA256, address.as_bytes());
+    hash.as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.55.1"
@@ -165,6 +166,7 @@ tempfile = "3.27"
 unicode-normalization = "0.1"
 spotiffi = { git = "https://github.com/sonorahq/spotiffi", rev = "d0c63cfc24ceb468b56283e24fe16e2808450096" }
 ytmusic = { git = "https://github.com/sonorahq/ytmusic-rs", rev = "f625709" }
+uniffi = "0.33"
 
 percent-encoding = "2.3"
 prost = "0.14"
@@ -194,6 +196,10 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = [
 ] }
 
 [patch.crates-io]
+# The Android verifier rejects certificates that name no OCSP responder, so Android uses the same
+# webpki and system roots path as Linux. Other systems get the code of the release unchanged, which is
+# why the desktop app does without this line.
+rustls-platform-verifier = { path = "vendor/rustls-platform-verifier" }
 # Symphonia 0.6.1 plus a fix that decodes the 33-bit side channel of 32-bit stereo FLAC. Every
 # Symphonia crate comes from the fork, so the codec traits rodio and Sonora share stay one type.
 symphonia = { git = "https://github.com/sonorahq/Symphonia", rev = "b8600e881fdecd27a77925b7f74119efa8630c3a" }

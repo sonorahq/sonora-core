@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Writes the licences of every crate inside a phone app as JSON, for its Notices page.
+
+usage: scripts/notices TARGET OUTPUT
+
+It asks cargo which crates `mobile` links on the target and reads the licence files that
+came with their sources. Crates under the very same text share one entry. A crate that offers a
+choice of licences is listed under one of them, and a crate that ships no text gets the common text
+of its licence with its authors.
+"""
+
+import json
+import pathlib
+import re
+import subprocess
+import sys
+
+# Licences in the order one is picked when a crate leaves the choice open.
+PREFERRED = ["MIT", "ISC", "BSD-3-Clause", "BSD-2-Clause", "Zlib", "0BSD", "Unlicense", "Apache-2.0"]
+# How a licence file is recognised by its first words, whatever the file is called.
+MARKS = {
+    "MIT": "permission is hereby granted, free of charge",
+    "Apache-2.0": "apache license",
+    "ISC": "permission to use, copy, modify, and",
+    "BSD-3-Clause": "neither the name",
+    "BSD-2-Clause": "redistribution and use in source and binary",
+    "MPL-2.0": "mozilla public license",
+    "Unicode-3.0": "unicode license v3",
+    "Zlib": "this software is provided 'as-is'",
+    "CC0-1.0": "cc0 1.0 universal",
+    "Unlicense": "this is free and unencumbered software",
+    "CDLA-Permissive-2.0": "community data license agreement",
+    "BSL-1.0": "boost software license",
+}
+NAMED = re.compile(r"^(licen[sc]e|copying|copyright|unlicense)", re.I)
+
+
+def linked(metadata):
+    """The packages `mobile` links, without Sonora's own and those only the build runs."""
+    packages = {package["id"]: package for package in metadata["packages"]}
+    nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
+    start = next(p["id"] for p in packages.values() if p["name"] == "mobile")
+    seen, waiting = {start}, [start]
+    while waiting:
+        for dep in nodes[waiting.pop()]["deps"]:
+            if dep["pkg"] not in seen and any(kind["kind"] is None for kind in dep["dep_kinds"]):
+                seen.add(dep["pkg"])
+                waiting.append(dep["pkg"])
+    # A vendored crate has no source either, but its licence is not Sonora's.
+    ours = lambda p: "/crates/" in p["manifest_path"] if p["source"] is None else "github.com/sonorahq/" in p["source"]
+    return sorted((packages[i] for i in seen if not ours(packages[i])), key=lambda p: (p["name"].lower(), p["version"]))
+
+
+def chosen(expression):
+    """The licences a crate is taken under, one from each choice it offers."""
+    parts = re.split(r"\s+AND\s+", (expression or "").replace("/", " OR "))
+    picked = []
+    for part in parts:
+        options = [word.strip("() ") for word in re.split(r"\s+OR\s+", part)]
+        picked.append(next((name for name in PREFERRED if name in options), options[0]))
+    return picked
+
+
+def tidy(text):
+    """The text without the breaks inside its paragraphs, which a phone sets by itself."""
+    text = text.replace("\r\n", "\n").replace("\f", "\n")
+    blocks = re.split(r"\n\s*\n", text)
+    joined = (re.sub(r"[=\-*#_\s]*$|^[#=\s]+", "", " ".join(block.split())) for block in blocks)
+    return "\n\n".join(filter(None, joined))
+
+
+def files(package):
+    folder = pathlib.Path(package["manifest_path"]).parent
+    found = [path for path in sorted(folder.iterdir()) if path.is_file() and NAMED.match(path.name)]
+    named = package.get("license_file")
+    if named and (folder / named).is_file() and folder / named not in found:
+        found.append(folder / named)
+    texts = [path.read_text("utf-8", "replace") for path in found]
+    notices = [p.read_text("utf-8", "replace") for p in sorted(folder.glob("NOTICE*")) if p.is_file()]
+    return [tidy(text) for text in texts], [tidy(text) for text in notices]
+
+
+def matches(licence, text):
+    mark = MARKS.get(licence.split(" WITH ")[0])
+    return mark is not None and mark in text.lower()
+
+
+def main(target, output):
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target]))
+    packages = linked(metadata)
+    read = [(package, chosen(package["license"]), *files(package)) for package in packages]
+    common, entries, bare = {}, {}, 0
+    for _, wanted, texts, _ in read:
+        for licence in wanted:
+            text = next((text for text in texts if matches(licence, text)), None)
+            if text:
+                # Without its copyright line a text fits any crate under that licence.
+                blocks = [b for b in text.split("\n\n") if not re.match(r"(the mit license|copyright)", b, re.I)]
+                common.setdefault(licence, "\n\n".join(blocks))
+
+    for package, wanted, texts, notices in read:
+        kept, missing = [], []
+        for licence in wanted:
+            fitting = [text for text in texts if matches(licence, text)]
+            kept += [text for text in fitting if text not in kept]
+            if not fitting and licence in common:
+                missing.append(licence)
+        # A text of its own that no mark knows says more than the common one.
+        if not kept and texts:
+            kept, missing = texts, []
+        if missing:
+            bare += 1
+            if any(licence not in ("Apache-2.0", "MPL-2.0") for licence in missing):
+                holders = ", ".join(re.sub(r"\s*<[^>]*>", "", author) for author in package["authors"])
+                kept.append(f"Copyright {holders or 'the authors of ' + package['name']}")
+            kept += [common[licence] for licence in missing]
+        if not kept:
+            sys.exit(f"notices: no text for {package['name']} under {package['license']}")
+        entries.setdefault("\n\n".join(kept + notices), []).append(
+            {"name": package["name"], "version": package["version"], "licence": package["license"] or ""})
+
+    listed = [{"crates": crates, "text": text} for text, crates in entries.items()]
+    listed.sort(key=lambda entry: entry["crates"][0]["name"].lower())
+    pathlib.Path(output).write_text(json.dumps(listed, ensure_ascii=False, separators=(",", ":")), "utf-8")
+    print(f"notices: {len(packages)} crates, {len(listed)} texts, {bare} with a common one", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        sys.exit("usage: scripts/notices TARGET OUTPUT")
+    main(*sys.argv[1:])
