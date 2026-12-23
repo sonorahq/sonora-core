@@ -32,6 +32,8 @@ MARKS = {
     "CDLA-Permissive-2.0": "community data license agreement",
     "BSL-1.0": "boost software license",
 }
+# The repositories of Sonora's own crates outside the workspace. Its forks of other projects are not among them.
+OURS = ("github.com/sonorahq/spotiffi", "github.com/sonorahq/ytmusic-rs")
 NAMED = re.compile(r"^(licen[sc]e|copying|copyright|unlicense)", re.I)
 
 
@@ -46,8 +48,7 @@ def linked(metadata):
             if dep["pkg"] not in seen and any(kind["kind"] is None for kind in dep["dep_kinds"]):
                 seen.add(dep["pkg"])
                 waiting.append(dep["pkg"])
-    # A vendored crate has no source either, but its licence is not Sonora's.
-    ours = lambda p: "/crates/" in p["manifest_path"] if p["source"] is None else "github.com/sonorahq/" in p["source"]
+    ours = lambda p: p["id"] in metadata["workspace_members"] or any(repo in (p["source"] or "") for repo in OURS)
     return sorted((packages[i] for i in seen if not ours(packages[i])), key=lambda p: (p["name"].lower(), p["version"]))
 
 
