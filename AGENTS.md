@@ -110,6 +110,11 @@ cargo clippy --workspace --all-targets
 it into the desktop's and the iOS app's `Cargo.toml` together with the new revision. The same goes
 for the `[profile.dev.package.…]` entries of the sound path.
 
+`.github/workflows/cache.yml` builds every app at each push to main and uploads what sccache
+compiled to `ghcr.io/sonorahq/sonora-core-cache:<app>-<target>-<commit>`. An app that pins that
+commit pulls it into `SCCACHE_DIR` instead of compiling the core. A change to how an app builds its
+Rust goes into that workflow too, or the cache stops matching it.
+
 ## Code style
 
 - Every type and every function whose behaviour is not obvious from its name carries a `///`

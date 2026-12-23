@@ -1,0 +1,293 @@
+name: build cache
+
+# Builds each app workspace at the commit just pushed to main and uploads the sccache entries to
+# GitHub Packages as ghcr.io/sonorahq/sonora-core-cache:<app>-<target>-<commit>. An app that pins that
+# commit pulls the image with oras, points SCCACHE_DIR at it and downloads the core and its
+# dependencies instead of compiling them.
+#
+# sccache only hits when rustc sees the very same arguments, and a crate's arguments depend on the
+# workspace that builds it: a path crate here and a git crate in an app get different metadata, and
+# the features each app turns on reach every crate below. So nothing here builds this workspace.
+# Each app is checked out separately and pinned to the pushed core revision. APPS_READ_TOKEN
+# reads the private app repositories. Keep the package private because it holds app objects.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # sccache cannot cache an incremental compile.
+  CARGO_INCREMENTAL: "0"
+  RUSTC_WRAPPER: sccache
+  # Build scripts that stamp the build date into their crate read this instead of the clock, so
+  # their crate hashes the same in every run. The desktop app's CI sets the same value.
+  SOURCE_DATE_EPOCH: "315532800"
+  # One layer of a package holds at most 10 GB.
+  SCCACHE_CACHE_SIZE: 8G
+  IMAGE: ghcr.io/sonorahq/sonora-core-cache
+
+jobs:
+  warm:
+    name: ${{ matrix.app }} ${{ matrix.target }}
+    if: github.repository == 'sonorahq/sonora-core'
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The targets and the build of the desktop app's ci.yml `build` job.
+          - app: desktop
+            repo: sonorahq/sonora
+            target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - app: desktop
+            repo: sonorahq/sonora
+            target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+          - app: desktop
+            repo: sonorahq/sonora
+            target: aarch64-apple-darwin
+            os: macos-15
+          - app: desktop
+            repo: sonorahq/sonora
+            target: x86_64-apple-darwin
+            os: macos-15
+          - app: desktop
+            repo: sonorahq/sonora
+            target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - app: desktop
+            repo: sonorahq/sonora
+            target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+          # Android's scripts/core and the two targets in iOS's scripts/build.
+          - app: android
+            repo: sonorahq/sonora-android
+            target: aarch64-linux-android
+            os: ubuntu-latest
+          - app: ios
+            repo: sonorahq/sonora-ios
+            target: aarch64-apple-ios
+            os: macos-15
+          - app: ios
+            repo: sonorahq/sonora-ios
+            target: aarch64-apple-ios-sim
+            os: macos-15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The app lands where its own CI checks it out, so its own crates hash the same there too.
+      - name: check out ${{ matrix.repo }}
+        id: app
+        env:
+          REPO: ${{ matrix.repo }}
+          TOKEN: ${{ secrets.APPS_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          name="${REPO#*/}"
+          # Match the app checkout layout on hosted runners.
+          dir="$GITHUB_WORKSPACE/../../$name/$name"
+          mkdir -p "$GITHUB_WORKSPACE/../../$name"
+          # Keep the read token out of the clone URL and repository config.
+          if [ "${{ matrix.app }}" = desktop ]; then
+            git clone -q --depth 1 "https://github.com/$REPO.git" "$dir"
+          else
+            : "${TOKEN:?set APPS_READ_TOKEN with read access to the private app repositories}"
+            auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\r\n')
+            echo "::add-mask::$auth"
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+              GIT_CONFIG_VALUE_0="Authorization: Basic $auth" \
+              git clone -q --depth 1 "https://github.com/$REPO.git" "$dir"
+          fi
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      # Read the patches from the exact core revision being built. Cargo applies only the app's
+      # patch table, so keep app-specific entries such as Android's local TLS verifier.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: pin the app to the pushed core revision
+        working-directory: ${{ steps.app.outputs.dir }}
+        env:
+          APP: ${{ matrix.app }}
+        run: |
+          set -euo pipefail
+          python_command=python3
+          if [ "$RUNNER_OS" = Windows ]; then
+            python_command=python
+          fi
+          "$python_command" - <<'PYTHON'
+          import os
+          import re
+          from pathlib import Path
+
+          manifest = Path("Cargo.toml")
+          text = manifest.read_text(encoding="utf-8")
+          core = Path(os.environ["GITHUB_WORKSPACE"], "Cargo.toml").read_text(encoding="utf-8")
+          revision = os.environ["GITHUB_SHA"]
+          core_url = "https://github.com/sonorahq/sonora-core"
+          app = os.environ["APP"]
+
+          dependencies = re.compile(r'^\[workspace\.dependencies\]\n([\s\S]*?)(?=^\[|\Z)', re.M)
+          section = dependencies.search(text)
+          if section is None:
+              raise SystemExit("cannot find [workspace.dependencies] in the app manifest")
+          pattern = rf'git = "{re.escape(core_url)}", rev = "[0-9a-f]{{40}}"'
+          legacy_android = app == "android" and not re.search(pattern, section[1])
+          if legacy_android:
+              pattern = r'git = "https://github\.com/sonorahq/sonora", rev = "[0-9a-f]{40}"'
+          updated, count = re.subn(pattern, f'git = "{core_url}", rev = "{revision}"', section[1])
+          if not count:
+              raise SystemExit("cannot find the app's core dependencies")
+          text = text[:section.start(1)] + updated + text[section.end(1):]
+
+          patches = re.compile(r'^\[patch\.crates-io\]\n([\s\S]*?)(?=^\[|\Z)', re.M)
+          current = patches.search(text)
+          core_patches = patches.search(core)
+          if current is None or core_patches is None:
+              raise SystemExit("cannot find [patch.crates-io] in both manifests")
+          entries = re.compile(r'^([\w-]+)\s*=.*$', re.M)
+          shared = dict((line[1], line[0]) for line in entries.finditer(core_patches[1]))
+          app_entries = dict((line[1], line[0]) for line in entries.finditer(current[1]))
+          # Workspace-specific patches take precedence over a shared patch of the same crate.
+          local = {name: line for name, line in app_entries.items() if "path =" in line}
+          merged = app_entries | shared | local
+          text = text[:current.start(1)] + "\n".join(merged.values()) + "\n\n" + text[current.end(1):]
+          manifest.write_text(text, encoding="utf-8")
+
+          if legacy_android:
+              # The Android wrapper still calls the old desktop workspace's queue API. Keep its
+              # dependency graph and release profile while compiling only a placeholder wrapper.
+              Path("core/src/lib.rs").write_text("", encoding="utf-8")
+              print("::notice::warming Android dependencies while the wrapper uses the old queue API")
+          PYTHON
+          git diff --stat
+
+      - uses: samypr100/setup-dev-drive@562171fe8df7401fdf582d766cd3b6ab80d5b1a0 # v4.1.0
+        if: runner.os == 'Windows'
+        with:
+          drive-size: 40GB
+      - name: put the target directory on the Dev Drive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: ${{ steps.app.outputs.dir }}
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:DEV_DRIVE/target" | Out-Null
+          New-Item -ItemType Junction -Path target -Target "$env:DEV_DRIVE/target" | Out-Null
+
+      - name: system dependencies
+        if: matrix.app == 'desktop' && runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config cmake \
+            libasound2-dev libfontconfig1-dev libfreetype-dev \
+            libx11-dev libxcb1-dev libxcursor-dev libxi-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libvulkan-dev libdbus-1-dev
+
+      - name: rust toolchain
+        if: matrix.app != 'android'
+        working-directory: ${{ steps.app.outputs.dir }}
+        run: rustup toolchain install && rustup target add ${{ matrix.target }}
+
+      - name: free disk space for the Nix toolchain
+        if: matrix.app == 'android'
+        run: sudo rm -rf /usr/local/lib/android/sdk
+
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        if: matrix.app == 'android'
+        with:
+          github_access_token: ${{ github.token }}
+
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+
+      # sccache gives its server ten seconds to start, which the Windows arm64 runner sometimes
+      # misses, and the timeout can only be raised from a config file.
+      - name: start sccache
+        id: sccache
+        run: |
+          set -euo pipefail
+          conf="$RUNNER_TEMP/sccache.toml"
+          echo 'server_startup_timeout_ms = 120000' > "$conf"
+          {
+            echo "SCCACHE_CONF=$conf"
+            echo "SCCACHE_DIR=$RUNNER_TEMP/sccache"
+          } >> "$GITHUB_ENV"
+          SCCACHE_CONF="$conf" SCCACHE_DIR="$RUNNER_TEMP/sccache" sccache --start-server
+
+      # Cargo only resolves again what the new revision changed, so the rest of the app's lockfile
+      # stays as the app has it.
+      - name: update the lockfile
+        working-directory: ${{ steps.app.outputs.dir }}
+        run: |
+          case "${{ matrix.app }}" in
+            android) nix develop -c cargo metadata --format-version 1 > /dev/null ;;
+            *) cargo metadata --format-version 1 > /dev/null ;;
+          esac
+          git diff --stat Cargo.lock
+
+      # The same command and overrides as the desktop app's ci.yml, which reads this cache.
+      - name: build the desktop app
+        if: matrix.app == 'desktop'
+        working-directory: ${{ steps.app.outputs.dir }}
+        run: >-
+          cargo build --release --locked --package sonora --target ${{ matrix.target }}
+          --config profile.release.lto=false
+          --config profile.release.package.music.codegen-units=16
+          --config profile.release.package.state.codegen-units=16
+          --config profile.release.package.views.codegen-units=16
+
+      # The same build as the Android app's scripts/core, without copying the library into Gradle.
+      - name: build the Android core
+        if: matrix.app == 'android'
+        working-directory: ${{ steps.app.outputs.dir }}
+        run: |
+          nix develop -c env -u ANDROID_NDK_ROOT \
+            cargo ndk --platform 26 -t arm64-v8a build --release --locked -p sonora-core
+
+      - name: build the iOS core
+        if: matrix.app == 'ios'
+        working-directory: ${{ steps.app.outputs.dir }}
+        run: cargo build --release --locked -p sonora-core --target ${{ matrix.target }}
+
+      - name: sccache stats
+        if: always() && steps.sccache.outcome == 'success'
+        run: sccache --show-stats
+
+      - uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
+
+      # sccache stores every entry compressed already, so the archive is a plain tar. The source
+      # annotation links the package to this repository, which lets its token write there.
+      - name: upload the cache
+        working-directory: ${{ runner.temp }}
+        env:
+          TOKEN: ${{ github.token }}
+          TAG: ${{ matrix.app }}-${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          sccache --stop-server
+          tar -cf sccache.tar -C sccache .
+          ls -lh sccache.tar
+          echo "$TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          oras push "$IMAGE:$TAG-$GITHUB_SHA" \
+            --artifact-type application/vnd.sonora.sccache \
+            --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --annotation "org.opencontainers.image.revision=$GITHUB_SHA" \
+            sccache.tar:application/vnd.oci.image.layer.v1.tar
+          {
+            echo "### $TAG"
+            echo
+            echo '```sh'
+            echo "oras pull $IMAGE:$TAG-$GITHUB_SHA && mkdir -p \"\$SCCACHE_DIR\" && tar -xf sccache.tar -C \"\$SCCACHE_DIR\""
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
