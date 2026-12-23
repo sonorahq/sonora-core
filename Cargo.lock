@@ -3474,7 +3474,7 @@ dependencies = [
 [[package]]
 name = "spotiffi"
 version = "0.1.0"
-source = "git+https://github.com/sonorahq/spotiffi?rev=5e326999995696a60842d88f82d9f3154665b856#5e326999995696a60842d88f82d9f3154665b856"
+source = "git+https://github.com/sonorahq/spotiffi?rev=d0c63cfc24ceb468b56283e24fe16e2808450096#d0c63cfc24ceb468b56283e24fe16e2808450096"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

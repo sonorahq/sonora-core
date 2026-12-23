@@ -36,6 +36,7 @@ use music::{Features, MusicApi as _, MusicProvider, PlaybackFactory, ProviderSes
 pub use auth::AuthConfig;
 pub use client::SpotifyClient;
 pub use lyrics::SpotifyLyrics;
+pub use spotiffi::auth::finish_renewals;
 
 pub struct SpotifyProvider {
     account: Arc<auth::Account>,
