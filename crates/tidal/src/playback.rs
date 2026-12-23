@@ -6,6 +6,10 @@
 //! [`Timeline`] notes where each one lands in the stream, so a seek splices the init segment
 //! onto the segment that covers the position instead of decoding its way there.
 //!
+//! The high and low levels are AAC, whose encoder puts priming in front of the music and fills the
+//! last packet up behind it. [`edit`] reads from the file how much of both to drop, so one track
+//! ends where the next begins.
+//!
 //! A seek past what has arrived does not wait for the download to get there. It starts a second
 //! download at the target and decodes from that: an [`Ahead`] from the covering segment, or for
 //! a FLAC file a [`ranged::Reach`] download from a byte a little before the position.
@@ -20,11 +24,11 @@ use engine::{self, Fetch, Loudness};
 use music::vault::{Recording, Shelf};
 use music::{Ask, Encoding, PlaybackFactory, Quality, TrackId};
 use reqwest::header::HeaderMap;
-use rodio::Source as _;
 use serde::{Deserialize, Serialize};
 use sound::decode::{self, Decoded, Media};
 use sound::ranged::{self, Address, Backoff, Failure, Resuming, Span};
-use sound::stream::{self, Reader, Stream};
+use sound::stream::{self, Reader, Spool, Stream};
+use sound::trim::{self, Trim};
 
 use crate::client::TidalClient;
 use crate::lock;
@@ -45,7 +49,8 @@ const SEGMENT_CEILING: usize = 64 * 1024 * 1024;
 /// can count.
 const SPOOL_CEILING: u64 = 4 * 1024 * 1024 * 1024;
 
-/// Where the segments of a segmented track start, in the music and in the stream.
+/// Where the segments of a segmented track start, in the media and in the stream. The media of an
+/// AAC track starts with the priming, so it runs that much ahead of the music.
 struct Timeline {
     /// When each media segment starts, from the manifest.
     starts: Vec<Duration>,
@@ -470,8 +475,9 @@ impl Tidal {
         })
     }
 
-    /// Opens a segmented track on the segment covering `at`, out of the main download when it
-    /// has that segment or is about to, and out of a download started there when it is not.
+    /// Opens a segmented track on the segment covering `at`, a place in the music, out of the main
+    /// download when it has that segment or is about to, and out of a download started there when
+    /// it is not.
     fn open_segments(
         &self,
         id: &str,
@@ -479,31 +485,31 @@ impl Tidal {
         timeline: &Mutex<Timeline>,
         at: Duration,
     ) -> Option<(Decoded, Duration)> {
+        let Trim { skip, take } = edit(&loaded.stream);
         if at.is_zero() {
             let decoder = ranged::forward("tidal", id, loaded.stream.reader())?;
-            return Some((
-                Decoded::trimmed(decoder, Duration::ZERO, None),
-                Duration::ZERO,
-            ));
+            return Some((Decoded::trimmed(decoder, skip, take), at));
         }
-        let (reader, into, started) = match landing(&loaded.stream, timeline, at) {
+        let place = at + skip;
+        let (reader, into, started) = match landing(&loaded.stream, timeline, place) {
             Some(entry) => (
                 loaded.stream.spliced(entry.head, entry.graft),
                 entry.into,
                 None,
             ),
-            None => self.leap(id, loaded, timeline, at)?,
+            None => self.leap(id, loaded, timeline, place)?,
         };
         let decoder = ranged::forward("tidal", id, reader)?;
         if let (Some(reach), Some(ahead)) = (&loaded.reach, started) {
             *lock(&reach.ahead) = Some(ahead);
         }
-        Some((Decoded::trimmed(decoder, into, None), at))
+        let left = take.map(|take| take.saturating_sub(at));
+        Some((Decoded::trimmed(decoder, into, left), at))
     }
 
-    /// A reader on the segment covering `at` out of a download started for a seek: the last
-    /// one when it has that segment or is about to, and otherwise a new one from that segment
-    /// on, which comes back to be kept once a decoder over it opens.
+    /// A reader on the segment covering `at`, a place in the media, out of a download started for
+    /// a seek: the last one when it has that segment or is about to, and otherwise a new one from
+    /// that segment on, which comes back to be kept once a decoder over it opens.
     fn leap(
         &self,
         id: &str,
@@ -582,21 +588,20 @@ impl Tidal {
                 reach.enter(stream, span, at, |data| ranged::forward("tidal", id, data))?;
             return Some((Decoded::trimmed(decoder, Duration::ZERO, None), at));
         }
-        let mut decoder = file_decoder(id, stream)?;
-        if at.is_zero() {
-            return Some((
-                Decoded::trimmed(decoder, Duration::ZERO, None),
-                Duration::ZERO,
-            ));
-        }
-        if let Err(error) = decoder.try_seek(at) {
+        let decoder = file_decoder(id, stream)?;
+        // The decoder has read the header by now, so all of it is here.
+        let Trim { skip, take } = edit(stream);
+        let mut decoded = Decoded::trimmed(decoder, skip, take);
+        if !at.is_zero()
+            && let Err(error) = decoded.try_seek(at)
+        {
             log::warn!(
                 "playback: cannot start the tidal track {id} at {}s: {error}",
                 at.as_secs()
             );
             return None;
         }
-        Some((Decoded::trimmed(decoder, Duration::ZERO, None), at))
+        Some((decoded, at))
     }
 }
 
@@ -718,6 +723,34 @@ impl Fetch for Tidal {
             source.channels()
         );
         Some((source, start))
+    }
+}
+
+/// What to cut off a track so that only the music is heard, from the header at its front. A FLAC
+/// track has nothing to cut.
+fn edit(stream: &Stream<Long>) -> Trim {
+    stream
+        .with(|_, spool| header(spool))
+        .flatten()
+        .and_then(|header| trim::to_media_end(&header))
+        .unwrap_or_default()
+}
+
+/// An MP4 file up to the end of its `moov` box. `None` for any other file, and for one whose
+/// `moov` has not arrived or sits behind the music.
+fn header(spool: &Spool) -> Option<Vec<u8>> {
+    let mut at = 0;
+    loop {
+        let head = spool.bytes(at..at + 8).ok()?;
+        let (size, kind) = head.split_at(4);
+        let size = u32::from_be_bytes(size.try_into().ok()?) as usize;
+        if size < 8 || (at == 0 && kind != b"ftyp") || kind == b"mdat" {
+            return None;
+        }
+        at = at.checked_add(size)?;
+        if kind == b"moov" {
+            return spool.bytes(0..at).ok();
+        }
     }
 }
 
