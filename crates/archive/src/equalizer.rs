@@ -99,7 +99,7 @@ const PROFILE_EXTENSION: &str = "json";
 
 /// One stored equalizer curve, in plain numbers and strings, so a hand-edited mistake drops one
 /// filter instead of making the file unreadable. The name is empty for the profile Sonora made.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Profile {
     pub name: String,
     pub preamp: StoredPreamp,
@@ -116,9 +116,18 @@ pub struct Profile {
 
 /// The named profiles as files: what each file was last read or written as, by file stem, so a
 /// save writes only the profiles that changed and removes the files of the ones that are gone.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ProfileFiles {
-    written: HashMap<String, String>,
+    written: HashMap<String, Profile>,
+}
+
+/// What `ProfileFiles::reload` found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProfileReload {
+    /// Whether a file came, went or holds another curve or name.
+    pub changed: bool,
+    /// Whether something could not be read, which another try a moment later may fix.
+    pub retry: bool,
 }
 
 /// One device rule as the settings file holds it: the output, or `"other"`, and either a
@@ -140,14 +149,14 @@ enum StoredDevice<'a> {
 }
 
 /// `"auto"` or a number of decibels.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum StoredPreamp {
     Decibels(f64),
     Word(String),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StoredFilter {
     kind: String,
@@ -211,86 +220,189 @@ pub fn migrate_profiles(
 /// The named profiles in `directory`, sorted by name, with what each file reads as recorded so
 /// an unchanged profile is never written again. A missing folder holds none.
 pub fn load_profiles(directory: &Path) -> (Vec<Profile>, ProfileFiles) {
-    let mut files = ProfileFiles::default();
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return (Vec::new(), files);
-        }
-        Err(error) => {
-            log::warn!(
-                "settings: cannot read the equalizer folder {}: {error}",
-                directory.display()
-            );
-            return (Vec::new(), files);
-        }
-    };
-    let mut profiles = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path
-            .extension()
-            .is_none_or(|extension| extension != PROFILE_EXTENSION)
-        {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
-            continue;
-        };
-        let read = fs::read_to_string(&path)
-            .context("cannot read")
-            .and_then(|text| serde_json::from_str(&text).context("cannot parse"));
-        let profile = match read {
-            Ok(value) => Profile::read(value),
-            Err(error) => {
-                log::warn!(
-                    "settings: skipping equalizer profile {}: {error:#}",
-                    path.display()
-                );
-                continue;
-            }
-        };
-        let Some(mut profile) = profile else {
-            continue;
-        };
-        if profile.name.is_empty() {
-            profile.name = stem.to_owned();
-        }
-        files.written.insert(stem.to_owned(), profile.file(stem));
-        profiles.push(profile);
-    }
-    profiles.sort_by(|left, right| {
-        left.name
-            .to_lowercase()
-            .cmp(&right.name.to_lowercase())
-            .then_with(|| left.name.cmp(&right.name))
-    });
-    (profiles, files)
+    let (files, _) = ProfileFiles::default().read(directory);
+    (files.sorted(), files)
+}
+
+/// Whether `path` is named like a profile's file.
+pub fn is_profile_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == PROFILE_EXTENSION)
 }
 
 impl ProfileFiles {
+    /// Reads the folder again and takes into `profiles` what another program changed there. A
+    /// profile whose file is untouched keeps edits not saved yet, and one whose file does not read
+    /// keeps its last curve.
+    pub fn reload(&mut self, directory: &Path, profiles: &mut Vec<Profile>) -> ProfileReload {
+        let (files, retry) = self.read(directory);
+        if files.written == self.written {
+            return ProfileReload {
+                changed: false,
+                retry,
+            };
+        }
+        let previous = self.by_name();
+        let mut incoming = files.by_name();
+        profiles.retain_mut(|profile| {
+            let before = previous.get(profile.name());
+            let Some(next) = incoming.remove(profile.name()) else {
+                return before.is_none();
+            };
+            if before != Some(&next) {
+                *profile = next.clone();
+            }
+            true
+        });
+        // A file that did not change belongs to a profile removed here and not saved yet.
+        profiles.extend(files.sorted().into_iter().filter(|profile| {
+            incoming.contains_key(profile.name())
+                && previous.get(profile.name()).copied() != Some(profile)
+        }));
+        *self = files;
+        ProfileReload {
+            changed: true,
+            retry,
+        }
+    }
+
+    /// What the folder holds now, and whether something in it could not be read. A file that does
+    /// not read counts as what it last held. Of two files with one name, the one already known
+    /// under it wins, else the first by file name.
+    fn read(&self, directory: &Path) -> (Self, bool) {
+        let mut files = Self::default();
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries.collect::<std::io::Result<Vec<_>>>(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (files, false),
+            Err(error) => Err(error),
+        };
+        let mut entries = match entries {
+            Ok(entries) => entries,
+            Err(error) => {
+                log::warn!(
+                    "settings: cannot read the equalizer folder {}: {error}",
+                    directory.display()
+                );
+                return (self.clone(), true);
+            }
+        };
+        entries.sort_by_key(|entry| entry.file_name());
+        let mut names = HashMap::<String, String>::new();
+        let mut retry = false;
+        for entry in entries {
+            let path = entry.path();
+            if !is_profile_path(&path) {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            let profile = match self.read_profile(&path, stem) {
+                Ok(profile) => profile,
+                Err(error) => {
+                    log::warn!(
+                        "settings: cannot load equalizer profile {}: {error:#}",
+                        path.display()
+                    );
+                    retry = true;
+                    let Some(previous) = self.written.get(stem) else {
+                        continue;
+                    };
+                    previous.clone()
+                }
+            };
+            if let Some(other) = names.get(profile.name()) {
+                let known = self
+                    .written
+                    .get(stem)
+                    .is_some_and(|previous| previous.name == profile.name);
+                if !known {
+                    log::warn!(
+                        "settings: ignoring equalizer profile {}, another file has its name",
+                        path.display()
+                    );
+                    continue;
+                }
+                files.written.remove(other);
+            }
+            names.insert(profile.name.clone(), stem.to_owned());
+            files.written.insert(stem.to_owned(), profile);
+        }
+        (files, retry)
+    }
+
+    /// The profile in the file at `path`. A file still as Sonora wrote it returns the profile it
+    /// was written from, since a number can read back a hair off.
+    fn read_profile(&self, path: &Path, stem: &str) -> Result<Profile> {
+        let bytes = fs::read(path).context("cannot read")?;
+        if let Some(previous) = self.written.get(stem)
+            && previous.file(stem).as_bytes() == bytes
+        {
+            return Ok(previous.clone());
+        }
+        let value = serde_json::from_slice(&bytes).context("cannot parse")?;
+        let mut profile = Profile::read(value).context("expected an object")?;
+        if profile.is_unnamed() {
+            profile.name = stem.to_owned();
+        }
+        Ok(profile)
+    }
+
+    fn by_name(&self) -> HashMap<&str, &Profile> {
+        self.written
+            .values()
+            .map(|profile| (profile.name(), profile))
+            .collect()
+    }
+
+    fn sorted(&self) -> Vec<Profile> {
+        let mut profiles: Vec<_> = self.written.values().cloned().collect();
+        profiles.sort_by(|left, right| {
+            left.name
+                .to_lowercase()
+                .cmp(&right.name.to_lowercase())
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        profiles
+    }
+
     /// Writes every named profile in `profiles` whose file differs from what it was last read or
     /// written as, then removes the files of profiles that are gone or renamed, so a failed write
     /// never costs the old copy. A rename that only changes case removes first, which a file
     /// system that ignores case needs. A file this folder holds but Sonora did not load, such as
-    /// one that does not read, is never written over.
+    /// one that does not read, is never written over, and neither is one another program changed
+    /// since, which waits for `reload`.
     pub fn sync(&mut self, directory: &Path, profiles: &[Profile]) -> Result<()> {
         let managed: HashSet<String> = self
             .written
             .keys()
             .map(|stem| stem.to_lowercase())
             .collect();
+        let mut stems: HashMap<&str, &String> = self
+            .written
+            .iter()
+            .map(|(stem, profile)| (profile.name(), stem))
+            .collect();
         let mut wanted = HashMap::new();
         let mut taken = HashSet::new();
-        for profile in profiles.iter().filter(|profile| !profile.name.is_empty()) {
+        let mut added = Vec::new();
+        for profile in profiles.iter().filter(|profile| !profile.is_unnamed()) {
+            match stems.remove(profile.name()) {
+                Some(stem) => {
+                    taken.insert(stem.to_lowercase());
+                    wanted.insert(stem.clone(), profile);
+                }
+                None => added.push(profile),
+            }
+        }
+        for profile in added {
             let stem = free_stem(&profile.name, |candidate| {
                 let lower = candidate.to_lowercase();
                 taken.contains(&lower)
                     || (!managed.contains(&lower) && profile_path(directory, candidate).exists())
             });
             taken.insert(stem.to_lowercase());
-            let text = profile.file(&stem);
-            wanted.insert(stem, text);
+            wanted.insert(stem, profile);
         }
         if !wanted.is_empty() {
             fs::create_dir_all(directory)
@@ -303,20 +415,47 @@ impl ProfileFiles {
             .cloned()
             .partition(|stem| taken.contains(&stem.to_lowercase()));
         for stem in recased {
-            self.remove(directory, &stem)?;
-        }
-        for (stem, text) in &wanted {
-            if self.written.get(stem) == Some(text) {
+            if self.edited(directory, &stem) {
+                wanted.retain(|other, _| other.to_lowercase() != stem.to_lowercase());
                 continue;
             }
-            replace(&profile_path(directory, stem), text.as_bytes())
-                .with_context(|| format!("cannot write equalizer profile {stem}"))?;
-            self.written.insert(stem.clone(), text.clone());
-        }
-        for stem in gone {
             self.remove(directory, &stem)?;
         }
+        for (stem, profile) in wanted {
+            if self.written.get(&stem) == Some(profile) || self.edited(directory, &stem) {
+                continue;
+            }
+            replace(
+                &profile_path(directory, &stem),
+                profile.file(&stem).as_bytes(),
+            )
+            .with_context(|| format!("cannot write equalizer profile {stem}"))?;
+            self.written.insert(stem, profile.clone());
+        }
+        for stem in gone {
+            if !self.edited(directory, &stem) {
+                self.remove(directory, &stem)?;
+            }
+        }
         Ok(())
+    }
+
+    /// Whether another program changed the file `stem` since it was last read or written. A file
+    /// that is gone holds nothing to lose, so it does not count.
+    fn edited(&self, directory: &Path, stem: &str) -> bool {
+        let Some(previous) = self.written.get(stem) else {
+            return false;
+        };
+        let path = profile_path(directory, stem);
+        let edited =
+            path.exists() && self.read_profile(&path, stem).as_ref().ok() != Some(previous);
+        if edited {
+            log::warn!(
+                "settings: not saving equalizer profile {}, file changed on disk",
+                path.display()
+            );
+        }
+        edited
     }
 
     fn remove(&mut self, directory: &Path, stem: &str) -> Result<()> {
@@ -743,6 +882,107 @@ fn drop_stray_rules(rules: &mut Vec<DeviceRule>, profiles: &[Profile]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write(directory: &Path, stem: &str, text: &str) {
+        fs::write(profile_path(directory, stem), text).unwrap();
+    }
+
+    fn text(directory: &Path, stem: &str) -> String {
+        fs::read_to_string(profile_path(directory, stem)).unwrap()
+    }
+
+    #[test]
+    fn a_reload_takes_edits_from_outside_and_keeps_the_ones_made_here() {
+        let root = tempfile::tempdir().unwrap();
+        write(root.path(), "Amp", r#"{"preamp":-1}"#);
+        write(root.path(), "Desk", r#"{"preamp":-1}"#);
+        let (mut profiles, mut files) = load_profiles(root.path());
+        let preamp = |profiles: &[Profile], at: usize| profiles[at].curve().preamp();
+        profiles[0].store(&Curve::new(Preamp::Manual(-3.9000000953674316), vec![]).unwrap());
+        files.sync(root.path(), &profiles).unwrap();
+        assert_eq!(
+            files.reload(root.path(), &mut profiles),
+            ProfileReload::default()
+        );
+
+        profiles[0].preamp = StoredPreamp::Decibels(-2.);
+        write(root.path(), "Desk", r#"{"preamp":-5}"#);
+        write(root.path(), "Studio", r#"{"preamp":-4}"#);
+        assert!(files.reload(root.path(), &mut profiles).changed);
+        let names: Vec<_> = profiles.iter().map(Profile::name).collect();
+        assert_eq!(names, ["Amp", "Desk", "Studio"]);
+        assert_eq!(preamp(&profiles, 0), Preamp::Manual(-2.));
+        assert_eq!(preamp(&profiles, 1), Preamp::Manual(-5.));
+
+        write(root.path(), "Desk", "{");
+        let broken = files.reload(root.path(), &mut profiles);
+        assert!(broken.retry && !broken.changed);
+        assert_eq!(preamp(&profiles, 1), Preamp::Manual(-5.));
+
+        fs::remove_file(profile_path(root.path(), "Desk")).unwrap();
+        assert!(files.reload(root.path(), &mut profiles).changed);
+        assert_eq!(profiles.len(), 2);
+    }
+
+    #[test]
+    fn a_profile_edited_outside_survives_its_pending_removal() {
+        let root = tempfile::tempdir().unwrap();
+        write(root.path(), "Desk", r#"{"preamp":-2}"#);
+        write(root.path(), "Amp", r#"{"preamp":-2}"#);
+        let (_, mut files) = load_profiles(root.path());
+        let mut profiles = Vec::new();
+        write(root.path(), "Desk", r#"{"preamp":-5}"#);
+        files.reload(root.path(), &mut profiles);
+        files.sync(root.path(), &profiles).unwrap();
+        let names: Vec<_> = profiles.iter().map(Profile::name).collect();
+        assert_eq!(names, ["Desk"]);
+        assert_eq!(text(root.path(), "Desk"), r#"{"preamp":-5}"#);
+        assert!(!profile_path(root.path(), "Amp").exists());
+    }
+
+    #[test]
+    fn a_save_skips_the_file_changed_outside_and_writes_the_rest() {
+        let root = tempfile::tempdir().unwrap();
+        write(root.path(), "Amp", r#"{"preamp":-1}"#);
+        write(root.path(), "Desk", r#"{"preamp":-1}"#);
+        write(root.path(), "Old", r#"{"preamp":-1}"#);
+        write(
+            root.path(),
+            "controller",
+            r#"{"name":"Studio","preamp":-1}"#,
+        );
+        let (mut profiles, mut files) = load_profiles(root.path());
+        profiles.retain(|profile| profile.name() != "Old");
+        for profile in &mut profiles {
+            profile.preamp = StoredPreamp::Decibels(-2.);
+        }
+        let edited = r#"{"preamp":-4}"#;
+        write(root.path(), "Amp", edited);
+        files.sync(root.path(), &profiles).unwrap();
+        assert_eq!(text(root.path(), "Amp"), edited);
+        assert!(text(root.path(), "Desk").contains("-2"));
+        assert!(text(root.path(), "controller").contains("-2"));
+        assert!(!profile_path(root.path(), "Old").exists());
+        assert!(!profile_path(root.path(), "Studio").exists());
+
+        profiles[0].name = "amp".to_owned();
+        files.sync(root.path(), &profiles).unwrap();
+        assert_eq!(text(root.path(), "Amp"), edited);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn of_two_files_with_one_name_the_known_one_stays() {
+        let root = tempfile::tempdir().unwrap();
+        write(root.path(), "Studio", r#"{"preamp":-2}"#);
+        let (mut profiles, mut files) = load_profiles(root.path());
+        let other = r#"{"name":"Studio","preamp":-3}"#;
+        write(root.path(), "Backup", other);
+        assert!(!files.reload(root.path(), &mut profiles).changed);
+        files.sync(root.path(), &[]).unwrap();
+        assert_eq!(text(root.path(), "Backup"), other);
+        assert!(!profile_path(root.path(), "Studio").exists());
+    }
 
     #[test]
     fn profiles_round_trip_through_their_folder() {
