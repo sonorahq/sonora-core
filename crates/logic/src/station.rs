@@ -8,6 +8,7 @@ use music::features::{AiMarks, CollectionRadio, Radio};
 use music::{MusicApi, RadioSeed, Track, TrackId};
 
 use crate::ai::drop_marked;
+use crate::origin::{Origin, Provenance, Whence};
 
 /// How many more stretches a station fetches when every song of one is marked as made by AI and
 /// left out, so a station that opens on such a song still starts.
@@ -172,45 +173,74 @@ pub async fn unheard_radio(
     Ok(tracks)
 }
 
-/// A station a queue is following: the track it grew from, the continuation its next stretch is
-/// fetched with, and how many stretches in a row brought nothing new.
+/// A stretch of a station: its tracks and where the station goes on after them, or `None` at its
+/// end.
+pub type Stretch = (Vec<Track>, Option<Next>);
+
+/// The station a queue follows. [`crate::queue::Order`] holds it, asks for more of it once few
+/// songs are left and lets go of it when it ends or the queue is cleared.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Station {
-    seed: String,
-    next: Next,
+pub struct Station<O> {
+    pub(crate) origin: O,
+    source: Origin,
+    next: Option<Next>,
     dry: u8,
 }
 
-impl Station {
-    /// The station grown from `seed`, which goes on from `next`.
-    pub fn new(seed: impl Into<String>, next: Next) -> Self {
+impl<O> Station<O> {
+    /// The station of `source` that nothing has been asked of yet. Its songs are queued with
+    /// `origin`, which is how the app names the same collection.
+    pub fn opening(origin: O, source: Origin) -> Self {
         Self {
-            seed: seed.into(),
-            next,
+            origin,
+            source,
+            next: None,
             dry: 0,
         }
     }
 
-    /// The id of the track the station grew from.
-    pub fn seed(&self) -> &str {
-        &self.seed
+    /// The station of `source` that goes on from `next`, once its first stretch is in the queue.
+    pub fn from(origin: O, source: Origin, next: Next) -> Self {
+        Self {
+            next: Some(next),
+            ..Self::opening(origin, source)
+        }
     }
 
-    /// Where the next stretch goes on from.
-    pub fn next(&self) -> &Next {
-        &self.next
+    /// The collection its stretches are fetched from.
+    pub fn source(&self) -> &Origin {
+        &self.source
+    }
+
+    /// Where the next stretch goes on from, or `None` while the station has yet to start.
+    pub fn next(&self) -> Option<&Next> {
+        self.next.as_ref()
     }
 
     /// The station after a stretch landed with `fresh` tracks the queue had not heard and the
     /// continuation `next`. It is gone when the provider has no more of it, or when it came back
     /// empty [`DRY_LIMIT`] times in a row.
-    pub fn landed(self, fresh: usize, next: Option<Next>) -> Option<Self> {
+    pub(crate) fn landed(self, fresh: usize, next: Option<Next>) -> Option<Self> {
         let dry = dry_after(self.dry, fresh);
-        next.filter(|_| !ran_dry(dry)).map(|next| Self {
-            seed: self.seed,
-            next,
+        let next = next.filter(|_| !ran_dry(dry))?;
+        Some(Self {
+            next: Some(next),
             dry,
+            ..self
         })
+    }
+}
+
+impl<O: Provenance> Station<O> {
+    /// The station `origin` goes on as when it is a provider's own, which always continues from
+    /// its own id as [`music::features::Stations::stretch`] promises. Its continuation needs nothing
+    /// from the launch it started in, so a saved queue follows it again.
+    pub fn lasting(origin: &O) -> Option<Self> {
+        let source = origin
+            .source()
+            .filter(|source| source.whence == Whence::Station)?;
+        let next = Next::Provider(source.id.to_string());
+        Some(Self::from(origin.clone(), source, next))
     }
 }
 

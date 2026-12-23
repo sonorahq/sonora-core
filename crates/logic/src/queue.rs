@@ -2,18 +2,27 @@
 //!
 //! [`Order`] is the whole model. It knows where a hand-queued song goes, how shuffle mixes and
 //! restores a collection, what a selection does to the songs it skips, and what is saved for the
-//! next launch. It holds no UI state, so the desktop app wraps it in an entity and a phone can
+//! next launch. It also follows a station, asks for similar songs and says how the queue goes on
+//! once it runs out. It holds no UI state, so the desktop app wraps it in an entity and a phone can
 //! drive it from another player.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use music::connect::{QueuedTrack, Shuffle};
+use music::connect::{QueuedTrack, Repeat, Shuffle};
 use music::{ArtistRef, ItemId, ReleaseDate, Track, TrackId, TrackMeta};
 use serde::{Deserialize, Serialize};
 
+use crate::origin::Provenance;
+use crate::smart::Supply;
+use crate::station::Station;
+
+mod onward;
+mod refill;
 mod sections;
+pub use onward::{Onward, opener};
+pub use refill::{Fetched, Landing, Request, Want};
 pub use sections::{QueuePosition, QueueSections, QueueSlot};
 
 const PAST_LIMIT: usize = 500;
@@ -225,9 +234,8 @@ impl<O> Entry<O> {
     }
 }
 
-/// A track removed from the queue on its own, and where it sat. Handing it back to
-/// [`Order::put_back`] undoes the removal.
-pub struct Removed<O> {
+/// One song taken out of the queue, and where it sat.
+struct Removed<O> {
     entry: Entry<O>,
     index: usize,
     batch: u64,
@@ -235,10 +243,33 @@ pub struct Removed<O> {
     played: bool,
 }
 
-impl<O> Removed<O> {
-    /// The name of the removed track.
-    pub fn name(&self) -> &str {
-        &self.entry.track.name
+/// What was taken out of the queue: songs, and the station a clear let go of. Handing it back to
+/// [`Order::put_back`] undoes that.
+pub struct Taken<O> {
+    songs: Vec<Removed<O>>,
+    station: Option<Station<O>>,
+}
+
+impl<O> Taken<O> {
+    /// Whether there is nothing to put back.
+    pub fn is_empty(&self) -> bool {
+        self.songs.is_empty() && self.station.is_none()
+    }
+
+    /// How many songs it holds.
+    pub fn len(&self) -> usize {
+        self.songs.len()
+    }
+
+    /// The name of the song taken last.
+    pub fn name(&self) -> Option<&str> {
+        self.songs.last().map(|song| song.entry.track.name.as_str())
+    }
+
+    /// Adds what was taken after this, so both go back together.
+    pub fn join(&mut self, later: Self) {
+        self.songs.extend(later.songs);
+        self.station = later.station.or_else(|| self.station.take());
     }
 }
 
@@ -516,11 +547,22 @@ pub struct Order<O> {
     round: u64,
     /// Counts the times the suggestions were replaced or dropped.
     suggested: u64,
-    /// The collection the owner keeps this order going from as a provider's station.
-    following: Option<O>,
+    /// The station the queue is kept going from, while the provider has more of it.
+    station: Option<Station<O>>,
+    repeat: Repeat,
+    autoplay: bool,
+    /// The song the similar songs were last asked for by, so one song asks once.
+    seeded: Option<TrackId>,
+    asked: Option<refill::Asked>,
+    /// How far smart shuffle's recommendations have been drawn, and for which round.
+    supply: Option<(u64, Supply)>,
+    /// The revision at which a draw failed, so only a change of the queue tries again.
+    dry: Option<u64>,
+    /// Whether the queue ran out and goes on as soon as more songs arrive.
+    waiting: bool,
 }
 
-impl<O: Clone + PartialEq> Order<O> {
+impl<O: Provenance> Order<O> {
     /// An empty order that shuffles what it is given the way `shuffle` says.
     pub fn new(shuffle: impl Into<Shuffle>) -> Self {
         Self {
@@ -533,8 +575,27 @@ impl<O: Clone + PartialEq> Order<O> {
             revision: 0,
             round: 0,
             suggested: 0,
-            following: None,
+            station: None,
+            repeat: Repeat::Off,
+            autoplay: false,
+            seeded: None,
+            asked: None,
+            supply: None,
+            dry: None,
+            waiting: false,
         }
+    }
+
+    /// Drops the whole queue and keeps how it shuffles, repeats and goes on.
+    pub fn clear(&mut self) {
+        self.past.clear();
+        self.current = None;
+        self.upcoming.clear();
+        self.source.clear();
+        self.suggested += 1;
+        self.forget_supply();
+        self.waiting = false;
+        self.changed();
     }
 
     /// Whether what is ahead is shuffled, smartly or not.
@@ -564,6 +625,7 @@ impl<O: Clone + PartialEq> Order<O> {
         let reorders = self.shuffle() != mode.shuffles();
         self.shuffle = mode;
         if mode != Shuffle::Smart {
+            self.forget_recommendations();
             self.upcoming
                 .retain(|entry| !entry.recommended || entry.kind == QueueKind::Queued);
         }
@@ -628,7 +690,12 @@ impl<O: Clone + PartialEq> Order<O> {
     /// What to save of this order for the next launch of `provider`, or nothing when it is empty.
     pub fn record(&self, provider: &str) -> Option<Resume<O>> {
         (!self.blank()).then(|| Resume {
-            station: self.following.clone(),
+            station: self
+                .station
+                .as_ref()
+                .map(|station| &station.origin)
+                .filter(|origin| Station::lasting(*origin).is_some())
+                .cloned(),
             ..record(
                 provider,
                 &self.past,
@@ -636,21 +703,6 @@ impl<O: Clone + PartialEq> Order<O> {
                 self.upcoming.iter(),
             )
         })
-    }
-
-    /// The collection this order is kept going from as a provider's station, if any.
-    pub fn following(&self) -> Option<&O> {
-        self.following.as_ref()
-    }
-
-    /// Notes the provider's station this order is kept going from, or that it has none, so a
-    /// saved queue brings it back. The owner fetches the stretches. This only remembers.
-    pub fn follow(&mut self, origin: Option<O>) {
-        if self.following == origin {
-            return;
-        }
-        self.following = origin;
-        self.changed();
     }
 
     /// Restores a saved queue. A queue saved by an older version has one origin for all of it,
@@ -697,7 +749,9 @@ impl<O: Clone + PartialEq> Order<O> {
         );
         // The saved station is taken as it is: its tracks may all be in the past by now, while
         // a hand-queued song plays, and it still goes on after that.
-        self.following = resume.station;
+        self.forget_supply();
+        self.station = resume.station.as_ref().and_then(Station::lasting);
+        self.moved();
         self.changed();
         self.current().cloned()
     }
@@ -713,6 +767,7 @@ impl<O: Clone + PartialEq> Order<O> {
     /// Drops everything but the listener's own files and radio stations, as when the account
     /// signs out.
     pub fn purge(&mut self) {
+        self.forget_supply();
         let suggested = self.drop_suggested();
         self.suggested += 1;
         let sifted = sift(
@@ -722,6 +777,7 @@ impl<O: Clone + PartialEq> Order<O> {
             &mut self.source,
             |entry| local(&entry.track),
         );
+        self.waiting &= self.current.is_some();
         if suggested || sifted {
             self.changed();
         }
@@ -893,34 +949,6 @@ impl<O: Clone + PartialEq> Order<O> {
         self.entry(position).map(|entry| entry.uid.as_str())
     }
 
-    /// Replaces the suggestions with `tracks` from the radio `origin`.
-    pub fn suggest(&mut self, tracks: Vec<Track>, origin: O) {
-        self.drop_suggested();
-        self.suggested += 1;
-        self.upcoming
-            .extend(tagged(tracks, Some(origin), QueueKind::Suggested));
-        self.changed();
-    }
-
-    /// Adds suggestions after the ones already there, for a station topped up before the queue
-    /// has played through it.
-    pub fn extend_similar(&mut self, tracks: Vec<Track>, origin: O) {
-        if tracks.is_empty() {
-            return;
-        }
-        self.upcoming
-            .extend(tagged(tracks, Some(origin), QueueKind::Suggested));
-        self.changed();
-    }
-
-    pub fn clear_similar(&mut self) {
-        if !self.drop_suggested() {
-            return;
-        }
-        self.suggested += 1;
-        self.changed();
-    }
-
     pub fn ids(&self) -> HashSet<TrackId> {
         self.past
             .iter()
@@ -930,24 +958,20 @@ impl<O: Clone + PartialEq> Order<O> {
             .collect()
     }
 
-    /// Drops every occurrence of `ids` that is still to come, keeping the current track and what
-    /// already played, so the rest of the queue leaves a song out without its history changing.
-    pub fn remove_upcoming(&mut self, ids: &[TrackId]) {
-        if ids.is_empty() {
-            return;
-        }
+    /// Drops the coming songs `uids` for good, so neither a shuffle nor a reset brings them back. The
+    /// current song and what already played stay.
+    pub fn leave_out(&mut self, uids: &[String]) {
         let heard: HashSet<String> = self
             .past
             .iter()
             .chain(self.current.as_ref())
             .map(|entry| entry.uid.clone())
             .collect();
-        let marked = |entry: &Entry<O>| entry.id().is_some_and(|id| ids.contains(id));
         let before = self.upcoming.len() + self.source.len();
         // shuffle lines up played songs again under their own uid, so upcoming is sifted alone
-        self.upcoming.retain(|entry| !marked(entry));
+        self.upcoming.retain(|entry| !uids.contains(&entry.uid));
         self.source
-            .retain(|entry| heard.contains(&entry.uid) || !marked(entry));
+            .retain(|entry| heard.contains(&entry.uid) || !uids.contains(&entry.uid));
         if before != self.upcoming.len() + self.source.len() {
             self.changed();
         }
@@ -991,17 +1015,23 @@ impl<O: Clone + PartialEq> Order<O> {
         !self.past.is_empty()
     }
 
-    /// Drops everything queued, keeping the suggestions, and answers what it dropped so the
+    /// Whether [`Order::clear_upcoming`] has a song to drop or a station to let go of.
+    pub fn can_clear(&self) -> bool {
+        self.station.is_some() || self.chosen_upcoming().next().is_some()
+    }
+
+    /// Drops everything queued and lets go of the station that would fill the queue again. The
+    /// similar songs stay, since autoplay has a switch of its own. Answers what it dropped, so the
     /// owner can offer to put it back.
-    pub fn clear_upcoming(&mut self) -> Vec<Removed<O>> {
-        let mut removed = Vec::new();
+    pub fn clear_upcoming(&mut self) -> Taken<O> {
+        let mut songs = Vec::new();
         let mut kept = 0;
         self.upcoming.retain(|entry| {
             if entry.kind == QueueKind::Suggested {
                 kept += 1;
                 return true;
             }
-            removed.push(Removed {
+            songs.push(Removed {
                 entry: entry.clone(),
                 index: kept,
                 batch: self.suggested,
@@ -1009,10 +1039,18 @@ impl<O: Clone + PartialEq> Order<O> {
             });
             false
         });
-        if !removed.is_empty() {
+        if !songs.is_empty() {
             self.changed();
         }
-        removed
+        if kept == 0 {
+            // the last answer left out what the queue held then
+            self.seeded = None;
+        }
+        self.call_off_draw();
+        Taken {
+            songs,
+            station: self.leave_station(),
+        }
     }
 
     /// Whether the play order differs from the collection's, which is what Reset undoes. A
@@ -1034,6 +1072,8 @@ impl<O: Clone + PartialEq> Order<O> {
             return None;
         }
 
+        // the similar songs go too, so the playing one asks for them again
+        self.seeded = None;
         let source = self.source.clone();
         match self.place() {
             Some(index) => self.fill(source, index),
@@ -1043,6 +1083,8 @@ impl<O: Clone + PartialEq> Order<O> {
     }
 
     /// Plays the track at `index` and queues the collection from `origin`, leaving out preview slots.
+    /// Songs of a provider's station play on as that station once they run low. Any other one is
+    /// followed with [`Order::follow`].
     pub fn start(&mut self, tracks: Vec<Track>, index: usize, origin: Option<O>) -> Option<Track> {
         let included = |track: &Track| track.playable || track.id.is_some();
         if !included(tracks.get(index)?) {
@@ -1053,6 +1095,8 @@ impl<O: Clone + PartialEq> Order<O> {
             .filter(|track| included(track))
             .count();
         let tracks = tracks.into_iter().filter(included);
+        self.forget_supply();
+        self.station = origin.as_ref().and_then(Station::lasting);
         self.fill(tagged(tracks, origin, QueueKind::Context).collect(), index)
     }
 
@@ -1070,11 +1114,13 @@ impl<O: Clone + PartialEq> Order<O> {
         let listening =
             crate::live::ListenMode::of(self.current.as_ref().map(|entry| entry.track.as_ref()));
         self.round += 1;
+        self.call_off_draw();
         if self.shuffle() && listening.reorders() {
             self.reorder();
             past.clear();
         }
         self.past = past;
+        self.moved();
         self.changed();
         self.current().cloned()
     }
@@ -1091,6 +1137,7 @@ impl<O: Clone + PartialEq> Order<O> {
         self.upcoming = past.split_off(split).into();
         self.suggested += 1;
         self.round += 1;
+        self.call_off_draw();
         if self.shuffle() {
             self.reorder();
             past.clear();
@@ -1341,25 +1388,15 @@ impl<O: Clone + PartialEq> Order<O> {
             .map_or(0, |at| at + 1)
     }
 
-    /// Adds the next stretch of the station the queue was started from, both to the source and
-    /// after what is queued.
-    pub fn extend_context(&mut self, tracks: Vec<Track>, origin: O) {
-        let at = self.context_end();
-        let entries: Vec<Entry<O>> = tagged(tracks, Some(origin), QueueKind::Context).collect();
-        self.source.extend(entries.iter().cloned());
-        self.insert_entries(at, entries);
-        self.changed();
-    }
-
     /// Counts the times the order was laid out afresh from a collection, by a start, a reset or
     /// a new loop. None of them keeps a recommendation, so each needs new ones.
-    pub fn round(&self) -> u64 {
+    fn round(&self) -> u64 {
         self.round
     }
 
     /// Whether smart shuffle needs more recommendations: the ones ahead reach fewer than
     /// [`SMART_REACH`] songs, and enough of the collection follows them to take another.
-    pub fn wants_recommendations(&self) -> bool {
+    fn wants_recommendations(&self) -> bool {
         self.shuffle == Shuffle::Smart
             && self.mixed_end() < SMART_REACH
             && self.unmixed() >= SMART_SPACING
@@ -1368,7 +1405,7 @@ impl<O: Clone + PartialEq> Order<O> {
     /// Mixes `tracks` into what is ahead as smart shuffle's recommendations, one after every
     /// [`SMART_SPACING`] of the collection's songs, carrying on after the ones mixed in before.
     /// Only smart shuffle takes them, and what does not fit before the suggestions is dropped.
-    pub fn recommend(&mut self, tracks: Vec<Track>, origin: O) {
+    fn recommend(&mut self, tracks: Vec<Track>, origin: O) {
         if self.shuffle != Shuffle::Smart {
             return;
         }
@@ -1553,7 +1590,7 @@ impl<O: Clone + PartialEq> Order<O> {
 
     /// Removes a played or upcoming song or suggestion and answers it with its position, for
     /// Undo. The current song cannot be removed this way.
-    pub fn remove(&mut self, position: QueuePosition) -> Option<Removed<O>> {
+    pub fn remove(&mut self, position: QueuePosition) -> Option<Taken<O>> {
         let (entry, index, played) = match position {
             QueuePosition::Past(index) if index < self.past.len() => {
                 (self.past.remove(index), index, true)
@@ -1562,18 +1599,26 @@ impl<O: Clone + PartialEq> Order<O> {
             QueuePosition::Past(_) | QueuePosition::Current => return None,
         };
         self.changed();
-        Some(Removed {
-            entry,
-            index,
-            batch: self.suggested,
-            played,
+        Some(Taken {
+            songs: vec![Removed {
+                entry,
+                index,
+                batch: self.suggested,
+                played,
+            }],
+            station: None,
         })
     }
 
     /// Restores removals newest first, clamping positions to today's queue. Occurrences already
     /// played and recommendations from a replaced batch are not restored. A song taken from the
-    /// history goes back there unless the queue holds that occurrence again by then.
-    pub fn put_back(&mut self, removed: Vec<Removed<O>>) {
+    /// history goes back there unless the queue holds that occurrence again by then. A station that
+    /// went with them is followed again unless another collection plays by now.
+    pub fn put_back(&mut self, taken: Taken<O>) {
+        let Taken {
+            songs: removed,
+            station,
+        } = taken;
         // A reset or shuffle may have restored the same occurrence already. Identities
         // distinguish those from separate additions of the same song.
         let restoring: HashSet<_> = removed
@@ -1606,6 +1651,9 @@ impl<O: Clone + PartialEq> Order<O> {
             self.upcoming.insert(index.min(self.upcoming.len()), entry);
         }
         self.changed();
+        if let Some(station) = station.filter(|_| self.station.is_none()) {
+            self.follow(station);
+        }
     }
 
     /// Moves on to the next song and answers it, or nothing when the queue has run out.
@@ -1614,6 +1662,7 @@ impl<O: Clone + PartialEq> Order<O> {
         if let Some(played) = self.current.replace(next) {
             self.past.push(played);
         }
+        self.moved();
         self.changed();
         self.current().cloned()
     }
@@ -1624,6 +1673,7 @@ impl<O: Clone + PartialEq> Order<O> {
             return;
         };
         self.past.push(last);
+        self.moved();
         self.changed();
     }
 
@@ -1644,11 +1694,6 @@ impl<O: Clone + PartialEq> Order<O> {
             entry.kind = QueueKind::Context;
         }
         self.fill(entries, 0)
-    }
-
-    pub fn previous(&mut self) -> Option<Track> {
-        let index = self.past.iter().rposition(|entry| entry.track.playable)?;
-        self.select(QueuePosition::Past(index))
     }
 
     /// Selects a song in play order. Replaying history queues the interrupted songs first;
@@ -1672,6 +1717,7 @@ impl<O: Clone + PartialEq> Order<O> {
             }
             _ => return None,
         }
+        self.moved();
         self.changed();
         self.current().cloned()
     }
@@ -1787,6 +1833,14 @@ mod tests {
         Entry, Order, QueuePlacement, QueuePosition, gap_target, hydrate, in_order, local,
         move_item, record, restore, scramble, select_past, select_upcoming, sift, stub, trim,
     };
+
+    impl crate::origin::Provenance for () {
+        fn source(&self) -> Option<crate::origin::Origin> {
+            None
+        }
+
+        fn radio_of(_: &Track) -> Self {}
+    }
 
     fn track(id: &str) -> Track {
         Track {
@@ -2281,7 +2335,7 @@ mod tests {
         let tracks = ["a", "b", "c", "d"].map(track).to_vec();
         order.start(tracks, 3, None);
 
-        let first = order.remove(super::QueuePosition::Past(1)).unwrap();
+        let mut taken = order.remove(super::QueuePosition::Past(1)).unwrap();
         let second = order.remove(super::QueuePosition::Past(1)).unwrap();
         let names = |order: &super::Order<()>| {
             order
@@ -2292,7 +2346,8 @@ mod tests {
         assert_eq!(names(&order), ["a"]);
         assert!(order.remove(super::QueuePosition::Past(1)).is_none());
 
-        order.put_back(vec![first, second]);
+        taken.join(second);
+        order.put_back(taken);
         assert_eq!(names(&order), ["a", "b", "c"]);
         assert_eq!(order.current().unwrap().name, "d");
     }
@@ -2388,7 +2443,7 @@ mod tests {
             .unwrap();
         let removed = order.remove(QueuePosition::Upcoming(at)).unwrap();
         order.set_shuffle(false);
-        order.put_back(vec![removed]);
+        order.put_back(removed);
         assert!(!held(&order).iter().any(|name| name == "pick"));
     }
 

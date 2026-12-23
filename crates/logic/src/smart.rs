@@ -48,6 +48,14 @@ impl Default for Supply {
 }
 
 impl Supply {
+    /// A supply there is nothing to draw from.
+    pub fn spent() -> Self {
+        Self {
+            next: None,
+            ..Self::default()
+        }
+    }
+
     /// What to draw from next, or `None` once nothing new is left.
     pub fn next(&self) -> Option<&Source> {
         self.next.as_ref()

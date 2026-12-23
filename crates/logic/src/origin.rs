@@ -165,6 +165,16 @@ impl Origin {
         Ok((tracks, next))
     }
 
+    /// Whether a provider with `features` can go on from this collection, which only a radio or a
+    /// station does.
+    pub fn goes_on(&self, features: &Features) -> bool {
+        match self.whence {
+            Whence::Station => features.has::<dyn Stations>(),
+            Whence::Radio | Whence::CollectionRadio(_) => features.has::<dyn Radio>(),
+            _ => false,
+        }
+    }
+
     async fn stretch(
         &self,
         client: &dyn MusicApi,
@@ -218,30 +228,24 @@ impl Origin {
     }
 }
 
-/// A station the queue was started from: the collection its tracks are tagged with, and the
-/// continuation its next stretch is fetched with.
-#[derive(Clone, PartialEq)]
-pub struct Station {
-    pub origin: Origin,
-    pub rest: station::Station,
+/// How an app names the collection a queued song came from. The play order tags its songs with it
+/// and reads from it which collections go on by themselves.
+pub trait Provenance: Clone + PartialEq {
+    /// The collection this names, or `None` for one the queue could not go on from, such as a
+    /// search.
+    fn source(&self) -> Option<Origin>;
+
+    /// The radio of `seed`, which the similar songs behind a queue are tagged with.
+    fn radio_of(seed: &Track) -> Self;
 }
 
-impl Station {
-    /// The station of `origin`, a radio, that the provider continues at `next`.
-    pub fn of(origin: Origin, next: station::Next) -> Self {
-        Self {
-            rest: station::Station::new(origin.id.to_string(), next),
-            origin,
-        }
+impl Provenance for Origin {
+    fn source(&self) -> Option<Origin> {
+        Some(self.clone())
     }
 
-    /// The station `origin` goes on as when it is a provider's station, which always continues
-    /// from its own id as [`Stations::stretch`] promises. Its continuation needs nothing from
-    /// the launch it started in, so a saved queue follows it again.
-    pub fn lasting(origin: &Origin) -> Option<Self> {
-        (origin.whence == Whence::Station).then(|| {
-            let next = station::Next::Provider(origin.id.to_string());
-            Self::of(origin.clone(), next)
-        })
+    fn radio_of(seed: &Track) -> Self {
+        let id = seed.id.clone().unwrap_or_default();
+        Self::radio(&id).named(seed.name.clone())
     }
 }
