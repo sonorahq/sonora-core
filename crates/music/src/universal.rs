@@ -76,6 +76,8 @@ async fn ask((route, query): (&'static str, Vec<(&'static str, &str)>)) -> Resul
         .get(format!("{API}/{route}"))
         .timeout(TIMEOUT)
         .query(&query)
+        // the whole answer waits for the slowest service, the page is known long before
+        .query(&[("only", "page")])
         .send()
         .await?
         .error_for_status()?
