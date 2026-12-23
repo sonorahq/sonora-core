@@ -747,7 +747,8 @@ fn header(spool: &Spool) -> Option<Vec<u8>> {
         if size < 8 || (at == 0 && kind != b"ftyp") || kind == b"mdat" {
             return None;
         }
-        at = at.checked_add(size)?;
+        // A broken size must not have the spool set aside room for bytes that never come.
+        at = at.checked_add(size).filter(|end| *end <= spool.len())?;
         if kind == b"moov" {
             return spool.bytes(0..at).ok();
         }

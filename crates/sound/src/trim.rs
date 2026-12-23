@@ -25,8 +25,11 @@ pub fn from_mp4(data: &[u8]) -> Option<Trim> {
     let (segment, at) = edit(elst)?;
 
     Some(Trim {
-        skip: Duration::from_secs_f64(at as f64 / media as f64),
-        take: (segment > 0).then(|| Duration::from_secs_f64(segment as f64 / movie as f64)),
+        skip: span(at, media)?,
+        take: match segment {
+            0 => None,
+            _ => Some(span(segment, movie)?),
+        },
     })
 }
 
@@ -54,7 +57,13 @@ fn media_length(data: &[u8]) -> Option<Duration> {
         }
         ticks => (ticks, timescale(mdhd)?),
     };
-    Some(Duration::from_secs_f64(ticks as f64 / scale as f64))
+    span(ticks, scale)
+}
+
+/// How long `ticks` last at `scale` of them a second. `None` for more than a `Duration` holds, as
+/// a broken header can claim.
+fn span(ticks: u64, scale: u64) -> Option<Duration> {
+    Duration::try_from_secs_f64(ticks as f64 / scale as f64).ok()
 }
 
 /// A number that is 32 bits wide at `short` in version 0 of a box and 64 at `long` in version 1.
@@ -79,7 +88,7 @@ fn child<'a>(data: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
             _ => (8usize, size),
         };
         let size = usize::try_from(size).ok()?;
-        if size < head || at + size > data.len() {
+        if size < head || size > data.len() - at {
             return None;
         }
         if name == kind {
@@ -184,5 +193,28 @@ mod tests {
     fn a_file_that_says_no_length_keeps_its_end() {
         let trim = to_media_end(&file(44_100, 0, 0, None)).unwrap();
         assert_eq!((frames(trim.skip), trim.take), (2048, None));
+    }
+
+    #[test]
+    fn a_length_no_clock_can_hold_cuts_nothing() {
+        let elst = [words(&[1 << 24, 1]), vec![0xff; 8], vec![0; 12]].concat();
+        let trak = [
+            atom(b"edts", &atom(b"elst", &elst)),
+            atom(b"mdia", &atom(b"mdhd", &words(&[0, 0, 0, 1, 0, 0]))),
+        ]
+        .concat();
+        let moov = [
+            atom(b"mvhd", &words(&[0, 0, 0, 1, 0])),
+            atom(b"trak", &trak),
+        ]
+        .concat();
+        assert_eq!(to_media_end(&atom(b"moov", &moov)), None);
+    }
+
+    #[test]
+    fn a_box_larger_than_any_file_ends_the_search() {
+        let endless = [&words(&[1])[..], b"moov", &[0xff; 8]].concat();
+        let data = [atom(b"ftyp", b"isom"), endless].concat();
+        assert_eq!(to_media_end(&data), None);
     }
 }
