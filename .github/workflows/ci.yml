@@ -91,3 +91,36 @@ jobs:
           cargo test --workspace --locked
           --config 'profile.dev.package.engine.opt-level=0'
           --config 'profile.dev.package.sound.opt-level=0'
+
+  # What only a phone compiles, such as the bindings of QuickJS and the code behind `cfg(target_os)`.
+  phones:
+    name: clippy on ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-linux-android
+            os: ubuntu-24.04
+            clippy: cargo ndk --platform 26 -t arm64-v8a clippy
+          - target: aarch64-apple-ios
+            os: macos-15
+            clippy: cargo clippy --target aarch64-apple-ios
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: rust toolchain
+        run: rustup toolchain install && rustup target add ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: phone-${{ matrix.target }}
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: android ndk
+        if: matrix.target == 'aarch64-linux-android'
+        uses: ./.github/actions/ndk
+
+      - name: clippy
+        run: ${{ matrix.clippy }} --locked -p mobile -- -D warnings

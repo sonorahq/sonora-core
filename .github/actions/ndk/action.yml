@@ -1,0 +1,19 @@
+name: android ndk
+description: Installs what scripts/mobile needs to build for Android
+
+runs:
+  using: composite
+  steps:
+    - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      with:
+        tool: cargo-ndk
+
+    # The NDK 30 of the runner refuses the target bindgen names when it reads the headers of QuickJS.
+    - shell: bash
+      run: |
+        ndk=27.2.12479018
+        yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk" > /dev/null || true
+        test -d "$ANDROID_HOME/ndk/$ndk"
+        echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends libclang-dev

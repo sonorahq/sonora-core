@@ -1,18 +1,13 @@
 name: mobile
 
-# Builds the library the phone apps link. A commit on main also publishes it to the release `mobile`
-# as <platform>-<commit>.tar.gz, where the apps look for the revision they pin before they compile it
-# themselves.
+# Builds the library the phone apps link and publishes it as a release. A tag `mobile-v<number>` starts it.
+# The apps name that tag and the checksums of its files in their core.lock.
 on:
   push:
-    branches: [main]
-  pull_request:
-    paths-ignore: ["**/*.md"]
-  workflow_dispatch:
+    tags: ["mobile-v*"]
 
 concurrency:
-  group: mobile-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: mobile-${{ github.ref }}
 
 permissions:
   contents: read
@@ -25,7 +20,6 @@ jobs:
     name: ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: false
       matrix:
         include:
           - platform: android
@@ -50,42 +44,26 @@ jobs:
       - name: rust toolchain
         run: rustup toolchain install && rustup target add ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: mobile-${{ matrix.platform }}
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      - name: android ndk
         if: matrix.platform == 'android'
-        with:
-          tool: cargo-ndk
-
-      # bindgen reads the headers of QuickJS with it.
-      - name: libclang
-        if: matrix.platform == 'android'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libclang-dev
+        uses: ./.github/actions/ndk
 
       - name: build
         run: |
-          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-}"
           scripts/mobile ${{ matrix.platform }} ${{ matrix.flags }} out
-          tar -czf ${{ matrix.platform }}-${{ github.sha }}.tar.gz -C out .
+          tar -czf ${{ matrix.platform }}.tar.gz -C out .
           ls -lh ./*.tar.gz
 
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.platform }}
-          path: ${{ matrix.platform }}-${{ github.sha }}.tar.gz
+          path: ${{ matrix.platform }}.tar.gz
           compression-level: 0
           retention-days: 7
           if-no-files-found: error
 
   publish:
     name: publish
-    if: github.ref == 'refs/heads/main' && github.repository == 'sonorahq/sonora-core'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -98,20 +76,8 @@ jobs:
         with:
           merge-multiple: true
 
-      - name: upload
+      - name: release
         run: |
-          set -euo pipefail
-          gh release view mobile > /dev/null 2>&1 || gh release create mobile --prerelease --latest=false \
-            --title "Builds for the phone apps" \
-            --notes "The library Sonora for iOS and Android link, by commit. The apps download it themselves."
-          gh release upload mobile --clobber ./*.tar.gz
-
-      # A release holds at most a thousand files. An app that pins an older commit compiles it. The
-      # run of another commit may have dropped a file already.
-      - name: drop the oldest builds
-        run: |
-          set -euo pipefail
-          gh api --paginate "repos/$GH_REPO/releases/tags/mobile" --jq .id > id
-          gh api --paginate "repos/$GH_REPO/releases/$(cat id)/assets?per_page=100" \
-            --jq '.[] | [.created_at, .id] | @tsv' | sort -r | tail -n +301 | cut -f2 |
-            while read -r asset; do gh api -X DELETE "repos/$GH_REPO/releases/assets/$asset" || true; done
+          gh release create "$GITHUB_REF_NAME" --verify-tag --latest=false --title "$GITHUB_REF_NAME" \
+            --notes "The library Sonora for iOS and Android link, with its bindings. The apps download it themselves." \
+            ./*.tar.gz

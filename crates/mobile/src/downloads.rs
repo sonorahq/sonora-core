@@ -4,7 +4,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -659,11 +658,11 @@ fn master(vault: &Vault, file: &Path) -> Result<Vec<u8>> {
 fn write_key(file: &Path, key: &[u8]) -> std::io::Result<()> {
     let fresh = file.with_extension("new");
     std::fs::remove_file(&fresh).ok();
-    let mut out = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&fresh)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut out = options.open(&fresh)?;
     out.write_all(key)?;
     out.sync_all()?;
     std::fs::rename(&fresh, file)
