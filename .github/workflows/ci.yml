@@ -104,7 +104,7 @@ jobs:
             os: ubuntu-24.04
             clippy: cargo ndk --platform 26 -t arm64-v8a clippy
           - target: aarch64-apple-ios
-            os: macos-15
+            os: macos-15-intel
             clippy: cargo clippy --target aarch64-apple-ios
     steps:
       - uses: actions/checkout@v7

@@ -25,13 +25,14 @@ jobs:
           - platform: android
             target: aarch64-linux-android
             os: ubuntu-24.04
+          # Both only cross-compile, and Intel runners are free when the arm ones have a queue.
           - platform: ios
             target: aarch64-apple-ios
-            os: macos-15
+            os: macos-15-intel
           # The simulator runs debug builds of the app, which want the debug assertions of the core.
           - platform: ios-sim
             target: aarch64-apple-ios-sim
-            os: macos-15
+            os: macos-15-intel
             flags: --debug
     env:
       # What the iPhone app asks for as well.
