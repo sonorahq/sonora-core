@@ -40,6 +40,16 @@ pub fn contributor(track: &Track) -> &str {
         .unwrap_or_default()
 }
 
+/// The heading a row stands under in a list ordered by `text`: its first letter in upper case, or
+/// "#" for a text that starts with anything else.
+pub fn initial(text: &str) -> String {
+    text.chars()
+        .next()
+        .filter(|first| first.is_alphabetic())
+        .map(|first| first.to_uppercase().collect())
+        .unwrap_or_else(|| "#".to_owned())
+}
+
 /// Whether an in-page search for `query`, already lowercased, finds the track by its name, artists,
 /// album or who added it.
 pub fn hits(track: &Track, query: &str) -> bool {
@@ -56,4 +66,23 @@ pub fn hits(track: &Track, query: &str) -> bool {
 /// Whether `value` lies within a range filter, both ends kept.
 pub fn within(value: f32, (low, high): (f32, f32)) -> bool {
     value >= low - ROOM && value <= high + ROOM
+}
+
+#[cfg(test)]
+mod tests {
+    use super::initial;
+
+    #[test]
+    fn a_letter_of_any_alphabet_heads_its_rows_in_upper_case() {
+        assert_eq!(initial("bark at the moon"), "B");
+        assert_eq!(initial("прощай"), "П");
+        assert_eq!(initial("ßeta"), "SS");
+    }
+
+    #[test]
+    fn whatever_starts_with_no_letter_shares_one_heading() {
+        for text in ["99 Luftballons", "!!!", " leading space", ""] {
+            assert_eq!(initial(text), "#");
+        }
+    }
 }
