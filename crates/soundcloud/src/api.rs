@@ -297,7 +297,7 @@ impl MusicApi for SoundCloudClient {
             monthly_listeners: None,
             followers: user["followers_count"].as_u64(),
             top_tracks,
-            albums: releases(wire::rows(&sets)),
+            albums: music::newest_first(releases(wire::rows(&sets))),
             upcoming_release: None,
         })
     }
@@ -320,7 +320,7 @@ impl MusicApi for SoundCloudClient {
         )
         .context("cannot load the artist's releases")?;
         Ok(ArtistCatalogue {
-            albums: releases(&sets),
+            albums: music::newest_first(releases(&sets)),
             playlists,
             ..ArtistCatalogue::default()
         })

@@ -843,7 +843,7 @@ impl MusicApi for PlexClient {
             name: item.title,
             monthly_listeners: None,
             top_tracks: top_tracks.unwrap_or_default(),
-            albums: albums.context("cannot load the albums of the artist")?,
+            albums: music::newest_first(albums.context("cannot load the albums of the artist")?),
         })
     }
 

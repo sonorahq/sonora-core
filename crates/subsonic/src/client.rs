@@ -1113,7 +1113,7 @@ impl MusicApi for SubsonicClient {
             monthly_listeners: None,
             followers: None,
             top_tracks,
-            albums,
+            albums: music::newest_first(albums),
         })
     }
 
@@ -1121,9 +1121,7 @@ impl MusicApi for SubsonicClient {
     /// popularity ranking. Albums that fail to load are omitted.
     async fn artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
         let artist = self.artist(artist_id).await?;
-        let mut albums = artist.albums;
-        albums.sort_by_key(|album| std::cmp::Reverse(album.year));
-        let reads: Vec<_> = stream::iter(albums)
+        let reads: Vec<_> = stream::iter(artist.albums)
             .map(|album| async move { (self.album_tracks(album.id.as_str()).await, album.name) })
             .buffered(ALBUM_READS)
             .collect()

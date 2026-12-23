@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -1137,6 +1138,7 @@ pub struct Artist {
     /// listeners. Left empty rather than zero when the provider does not say.
     pub followers: Option<u64>,
     pub top_tracks: Vec<Track>,
+    /// Releases of every kind together, in the order [`newest_first`] gives.
     pub albums: Vec<Album>,
     pub upcoming_release: Option<UpcomingRelease>,
 }
@@ -1149,10 +1151,19 @@ pub struct UpcomingRelease {
     pub release_at: i64,
 }
 
+/// Orders releases by release date, newest first. Releases of one day keep the order they came in
+/// and those without a date go last. A provider runs an artist's releases through it once every
+/// listing it read them from is put together.
+pub fn newest_first(mut albums: Vec<Album>) -> Vec<Album> {
+    albums.sort_by_key(|album| Reverse(album.release_date));
+    albums
+}
+
 /// What an artist page fills in once its overview is already on screen. Every list
 /// replaces what `MusicApi::artist` answered with, and an empty one leaves that part alone.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ArtistCatalogue {
+    /// Releases of every kind together, in the order [`newest_first`] gives.
     pub albums: Vec<Album>,
     pub top_tracks: Vec<Track>,
     /// What the artist guests on, from the provider's appears-on listing.

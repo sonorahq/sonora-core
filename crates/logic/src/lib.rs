@@ -5,6 +5,7 @@
 
 pub mod ai;
 pub mod connect;
+pub mod discography;
 pub mod downloads;
 pub mod history;
 pub mod home;

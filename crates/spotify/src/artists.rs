@@ -495,12 +495,11 @@ pub(super) async fn album_catalogue(
 /// Keeps one edition per title and release type, in newest-first order.
 fn newest_first(releases: impl Iterator<Item = Album>) -> Vec<Album> {
     let mut seen = HashSet::new();
-    let mut releases: Vec<_> = releases
-        .filter(|album| seen.insert((album.name.to_lowercase(), album.release_type)))
-        .collect();
-
-    releases.sort_by_key(|release| std::cmp::Reverse(release.release_date));
-    releases
+    music::newest_first(
+        releases
+            .filter(|album| seen.insert((album.name.to_lowercase(), album.release_type)))
+            .collect(),
+    )
 }
 
 async fn metadata(session: &Session, artist_id: &str) -> Result<ArtistMessage> {

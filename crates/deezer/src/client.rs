@@ -1310,7 +1310,7 @@ impl MusicApi for DeezerClient {
             monthly_listeners: wire::number(&detail, &["nb_fan"]),
             followers: None,
             top_tracks: top.map(|page| wire::track_list(&page)).unwrap_or_default(),
-            albums,
+            albums: music::newest_first(albums),
         })
     }
 

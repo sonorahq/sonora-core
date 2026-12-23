@@ -160,7 +160,7 @@ pub fn artist(source: ytmusic::Artist) -> Artist {
         monthly_listeners: None,
         followers: None,
         top_tracks,
-        albums,
+        albums: music::newest_first(albums),
     }
 }
 

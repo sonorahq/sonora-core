@@ -1241,7 +1241,7 @@ pub fn artist(value: &Resource, root: &str) -> Option<Artist> {
             .iter()
             .filter_map(|row| song(row, root))
             .collect(),
-        albums: newest_first(
+        albums: music::newest_first(
             DISCOGRAPHY
                 .iter()
                 .flat_map(|name| view(value, name))
@@ -1254,7 +1254,7 @@ pub fn artist(value: &Resource, root: &str) -> Option<Artist> {
 /// A library artist page built from the albums and tracks the listener has by them.
 pub fn library_artist_page(value: &Resource, root: &str) -> Option<Artist> {
     let attributes = value.attributes.as_ref()?;
-    let albums = newest_first(
+    let albums = music::newest_first(
         value
             .relationships
             .albums
@@ -1290,13 +1290,6 @@ pub fn library_artist_page(value: &Resource, root: &str) -> Option<Artist> {
     })
 }
 
-/// Orders releases by release date, newest first, keeping the order Apple gave for releases on
-/// the same day.
-pub fn newest_first(mut albums: Vec<Album>) -> Vec<Album> {
-    albums.sort_by_key(|album| std::cmp::Reverse(album.release_date));
-    albums
-}
-
 /// Combines catalog and library releases, deduplicating by id and ordering newest first.
 pub fn merge_albums(mut albums: Vec<Album>, additions: Vec<Album>) -> Vec<Album> {
     let mut seen: HashSet<ItemId> = albums.iter().map(|album| album.id.clone()).collect();
@@ -1305,7 +1298,7 @@ pub fn merge_albums(mut albums: Vec<Album>, additions: Vec<Album>) -> Vec<Album>
             .into_iter()
             .filter(|album| seen.insert(album.id.clone())),
     );
-    newest_first(albums)
+    music::newest_first(albums)
 }
 
 pub fn artist_profile(value: &Resource) -> Option<ArtistProfile> {

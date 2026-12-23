@@ -197,7 +197,7 @@ impl MusicApi for YouTubeClient {
             .await
             .with_context(|| format!("cannot load the discography of artist {artist_id}"))?;
         Ok(ArtistCatalogue {
-            albums: albums.into_iter().map(wire::album).collect(),
+            albums: music::newest_first(albums.into_iter().map(wire::album).collect()),
             ..ArtistCatalogue::default()
         })
     }
@@ -223,8 +223,7 @@ impl MusicApi for YouTubeClient {
                 artist.albums.into_iter().chain(artist.singles).collect()
             }
         };
-        let mut albums: Vec<Album> = albums.into_iter().map(wire::album).collect();
-        albums.sort_by_key(|album| std::cmp::Reverse(album.release_date));
+        let albums = music::newest_first(albums.into_iter().map(wire::album).collect());
         let releases = stream::iter(albums)
             .map(|album| async move { (self.album_tracks(album.id.as_str()).await, album.id) })
             .buffered(ALBUM_READS)

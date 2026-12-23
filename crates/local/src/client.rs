@@ -465,7 +465,7 @@ impl MusicApi for LocalClient {
             .artist_by_id(artist_id)
             .cloned()
             .ok_or_else(|| anyhow!("cannot find local artist {artist_id}"))?;
-        let mut albums: Vec<Album> = scanned
+        let albums: Vec<Album> = scanned
             .albums
             .iter()
             .filter(|album| {
@@ -476,7 +476,6 @@ impl MusicApi for LocalClient {
             })
             .cloned()
             .collect();
-        albums.sort_by_key(|album| std::cmp::Reverse(album.release_date));
         Ok(Artist {
             upcoming_release: None,
             name: artist.name,
@@ -495,7 +494,7 @@ impl MusicApi for LocalClient {
                 })
                 .cloned()
                 .collect(),
-            albums,
+            albums: music::newest_first(albums),
         })
     }
 
@@ -513,15 +512,14 @@ impl MusicApi for LocalClient {
             .filter(|track| credits(&track.artist_refs))
             .filter_map(|track| track.album_id.as_ref().map(ItemId::as_str))
             .collect();
-        let mut appears_on: Vec<Album> = scanned
+        let appears_on: Vec<Album> = scanned
             .albums
             .iter()
             .filter(|album| guested.contains(album.id.as_str()) && !credits(&album.artist_refs))
             .cloned()
             .collect();
-        appears_on.sort_by_key(|album| std::cmp::Reverse(album.release_date));
         Ok(ArtistCatalogue {
-            appears_on,
+            appears_on: music::newest_first(appears_on),
             ..ArtistCatalogue::default()
         })
     }

@@ -1353,12 +1353,13 @@ impl MusicApi for TidalClient {
             monthly_listeners: None,
             followers,
             top_tracks: top.map(|page| wire::track_list(&page)).unwrap_or_default(),
-            albums: wire::distinct(albums.unwrap_or_default()),
+            albums: music::newest_first(wire::distinct(albums.unwrap_or_default())),
         })
     }
 
     /// The releases the overview leaves out, which are the EPs and singles beside the albums
-    /// and what Tidal lists the artist as appearing on.
+    /// and what Tidal lists the artist as appearing on. Tidal answers each listing newest first, so
+    /// put together they are ordered again.
     async fn artist_catalogue(&self, artist_id: &str, _known: &[Track]) -> Result<ArtistCatalogue> {
         let (albums, singles, appears_on) = tokio::join!(
             self.discography(artist_id, None),
@@ -1368,7 +1369,7 @@ impl MusicApi for TidalClient {
         let mut albums = albums.context("cannot load the artist's albums")?;
         albums.extend(singles.unwrap_or_default());
         Ok(ArtistCatalogue {
-            albums: wire::distinct(albums),
+            albums: music::newest_first(wire::distinct(albums)),
             top_tracks: Vec::new(),
             appears_on: wire::distinct(appears_on.unwrap_or_default()),
             ..ArtistCatalogue::default()
