@@ -824,7 +824,7 @@ impl MusicApi for JellyfinClient {
             monthly_listeners: None,
             followers: None,
             top_tracks,
-            albums,
+            albums: music::newest_first(albums),
         })
     }
 
