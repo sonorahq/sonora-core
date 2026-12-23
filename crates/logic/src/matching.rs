@@ -360,7 +360,7 @@ fn alike(left: &str, right: &str) -> bool {
 
 /// `text` folded for comparison: transliterated to ASCII, so an accent or a script does not
 /// tell two spellings apart, and kept to lowercase letters and digits.
-fn fold(text: &str) -> String {
+pub(crate) fn fold(text: &str) -> String {
     deunicode::deunicode(text)
         .chars()
         .filter(char::is_ascii_alphanumeric)

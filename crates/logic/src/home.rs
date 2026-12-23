@@ -1,13 +1,30 @@
 //! What the home page is made of: the provider's shelves without their empty cards, the shelves
 //! Sonora adds among them and the Quick picks mixed from the library.
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
+use music::features::{AiMarks, Radio};
 use music::{Album, GenreDetail, GenreItem, GenreSection, ItemId, SectionLink, Track, TrackId};
 
-const GROUP_SIZE: usize = 10;
-const LIMIT: usize = GROUP_SIZE * 3;
+use crate::ai::drop_marked;
+use crate::matching::fold;
+use crate::station;
+
+/// How many rows a mix of the library has at most.
+const LIMIT: usize = PICKS_LIMIT;
+/// How many rows of a mix share one album, which is a column of the deck.
+const ALBUM_EVERY: usize = 5;
+/// How many of a mix's rows are albums.
+const ALBUM_COUNT: usize = LIMIT / ALBUM_EVERY;
+/// How many of a mix's rows are songs the library does not have.
+const SIMILAR_COUNT: usize = 12;
+/// How many stretches of radio a mix reads at most to find songs the library does not have.
+const SIMILAR_STRETCHES: usize = 3;
+/// How long a mix waits for the radio before it makes do with what came.
+const SIMILAR_WAIT: Duration = Duration::from_secs(6);
 
 /// How long to wait before asking for the feed again after nothing of it arrived, per try;
 /// a provider that answers 503 for a moment is usually back by the second one.
@@ -88,51 +105,231 @@ pub fn editors_shelf(detail: GenreDetail) -> Option<GenreSection> {
     })
 }
 
-/// A mix of the library for a provider that picks nothing itself: the latest songs, some at random
-/// and some by artists not among them yet. The same `seed` gives the same mix.
-pub fn mixed_tracks(tracks: &[Track], seed: u64) -> Vec<Track> {
+/// A mix for a provider that picks nothing itself: songs of the library, songs like them that are
+/// not in it, and albums of both. What is not in the library comes from the radios of a few of its
+/// `songs`. Without a `radio`, or when it brings nothing within [`SIMILAR_WAIT`], the library fills
+/// the mix alone. Songs `marks` says are made by AI are left out of what the radio brought.
+pub async fn library_mix(
+    songs: &[Track],
+    albums: &[Album],
+    radio: Option<&dyn Radio>,
+    marks: Option<Arc<dyn AiMarks>>,
+) -> Vec<GenreItem> {
+    let similar = match radio {
+        Some(radio) => similar(radio, songs, marks).await,
+        None => Vec::new(),
+    };
+    mixed(songs, albums, &similar, fastrand::u64(..))
+}
+
+/// Songs from the radios of a few of `songs` that are not among them.
+async fn similar(
+    radio: &dyn Radio,
+    songs: &[Track],
+    marks: Option<Arc<dyn AiMarks>>,
+) -> Vec<Track> {
+    let seeds: Vec<String> = songs
+        .iter()
+        .filter(|song| song.playable)
+        .filter_map(|song| song.provider_id().map(str::to_owned))
+        .collect();
+    if seeds.is_empty() {
+        return Vec::new();
+    }
+    let mut known: HashSet<TrackId> = songs.iter().filter_map(|song| song.id.clone()).collect();
+    let mut titles: HashSet<(String, String)> = songs.iter().map(title_key).collect();
+    let mut found = Vec::new();
+    let search = async {
+        let mut from = None;
+        for _ in 0..SIMILAR_STRETCHES {
+            let (mut tracks, next) = match station::songs_radio(radio, &seeds, from.as_ref()).await
+            {
+                Ok(stretch) => stretch,
+                Err(error) => {
+                    log::warn!("home: no radio to mix from: {error:#}");
+                    return;
+                }
+            };
+            station::unheard(&mut tracks, &known);
+            tracks.retain(|track| titles.insert(title_key(track)));
+            drop_marked(marks.clone(), &mut tracks).await;
+            known.extend(tracks.iter().filter_map(|track| track.id.clone()));
+            found.extend(tracks);
+            if found.len() >= SIMILAR_COUNT || next.is_none() {
+                return;
+            }
+            from = next;
+        }
+    };
+    if tokio::time::timeout(SIMILAR_WAIT, search).await.is_err() {
+        log::warn!("home: the radio took too long, mixing with what it brought");
+    }
+    found
+}
+
+/// The mix of the library's `songs` and `albums` with the songs `similar` to them. Every five rows
+/// hold an album as long as there are any. The same `seed` gives the same mix.
+fn mixed(songs: &[Track], albums: &[Album], similar: &[Track], seed: u64) -> Vec<GenreItem> {
     let mut random = fastrand::Rng::with_seed(seed);
-    let mut selected = tracks
+    let mut songs: Vec<&Track> = songs
         .iter()
-        .enumerate()
-        .filter(|(_, track)| track.playable && track.id.is_some())
-        .map(|(index, _)| index)
-        .take(GROUP_SIZE)
-        .collect::<Vec<_>>();
-    let recent = selected.iter().copied().collect::<HashSet<_>>();
-    let mut remaining = tracks
-        .iter()
-        .enumerate()
-        .filter(|(index, track)| track.playable && track.id.is_some() && !recent.contains(index))
-        .map(|(index, _)| index)
-        .collect::<Vec<_>>();
-    random.shuffle(&mut remaining);
+        .filter(|track| track.playable && track.id.is_some())
+        .collect();
+    // Deezer lists its songs by name. A list without dates comes newest first and stays as it is.
+    songs.sort_by_key(|track| Reverse(track.added_at));
+    let mut similar: Vec<&Track> = similar.iter().collect();
+    random.shuffle(&mut similar);
 
-    let random_count = GROUP_SIZE.min(remaining.len());
-    selected.extend(remaining.drain(..random_count));
+    let albums = mixed_albums(albums, &similar, &songs, &mut random);
+    let room = LIMIT - albums.len();
+    let mut artists = HashSet::new();
+    let mut tracks = own_tracks(
+        &songs,
+        room - SIMILAR_COUNT.min(similar.len()),
+        &mut artists,
+        &mut random,
+    );
+    let left = room - tracks.len();
+    tracks.extend(varied(similar, left, &mut artists));
+    random.shuffle(&mut tracks);
 
-    let mut artists = selected
-        .iter()
-        .map(|index| artist_key(&tracks[*index]))
-        .collect::<HashSet<_>>();
-    let mut fallback = Vec::new();
-    let mut diverse_count = 0;
-    for index in remaining {
-        if diverse_count < GROUP_SIZE && artists.insert(artist_key(&tracks[index])) {
-            selected.push(index);
-            diverse_count += 1;
-        } else {
-            fallback.push(index);
+    let mut tracks = tracks.into_iter().cloned().map(GenreItem::Track);
+    let mut mix = Vec::with_capacity(LIMIT);
+    for album in albums {
+        let mut rows: Vec<GenreItem> = tracks.by_ref().take(ALBUM_EVERY - 1).collect();
+        rows.insert(random.usize(..=rows.len()), GenreItem::Album(album));
+        mix.append(&mut rows);
+    }
+    mix.extend(tracks);
+    mix
+}
+
+/// Up to `count` of the library's songs: a third the latest, a third at random and the rest by
+/// artists not among them yet.
+fn own_tracks<'a>(
+    songs: &[&'a Track],
+    count: usize,
+    artists: &mut HashSet<&'a str>,
+    random: &mut fastrand::Rng,
+) -> Vec<&'a Track> {
+    let group = count.div_ceil(3);
+    let (latest, rest) = songs.split_at(group.min(songs.len()));
+    let mut rest = rest.to_vec();
+    random.shuffle(&mut rest);
+    let mut selected = latest.to_vec();
+    selected.extend(rest.drain(..group.min(rest.len())));
+    selected.truncate(count);
+    artists.extend(selected.iter().map(|track| artist_key(track)));
+    let left = count - selected.len();
+    selected.extend(varied(rest, left, artists));
+    selected
+}
+
+/// Up to `count` tracks of `pool`, the ones by artists not among `artists` first. The artists of
+/// those are added to `artists`.
+fn varied<'a>(
+    pool: Vec<&'a Track>,
+    count: usize,
+    artists: &mut HashSet<&'a str>,
+) -> Vec<&'a Track> {
+    let mut selected = Vec::new();
+    let mut others = Vec::new();
+    for track in pool {
+        match selected.len() < count && artists.insert(artist_key(track)) {
+            true => selected.push(track),
+            false => others.push(track),
         }
     }
+    others.truncate(count - selected.len());
+    selected.extend(others);
+    selected
+}
 
-    selected.extend(fallback.into_iter().take(LIMIT - selected.len()));
-    let mut mixed = selected
+/// Up to [`ALBUM_COUNT`] albums, half of them saved ones and half the albums `similar` songs are
+/// on. Where one half is short the other fills it, and the albums of the library's own songs come
+/// last.
+fn mixed_albums(
+    saved: &[Album],
+    similar: &[&Track],
+    songs: &[&Track],
+    random: &mut fastrand::Rng,
+) -> Vec<Album> {
+    let mut seen: HashSet<ItemId> = HashSet::new();
+    let mut kept: Vec<Album> = random
+        .choose_multiple(saved.iter(), ALBUM_COUNT)
         .into_iter()
-        .map(|index| tracks[index].clone())
-        .collect::<Vec<_>>();
-    random.shuffle(&mut mixed);
-    mixed
+        .filter(|album| seen.insert(album.id.clone()))
+        .cloned()
+        .collect();
+    random.shuffle(&mut kept);
+    let owned: HashSet<&ItemId> = saved.iter().map(|album| &album.id).collect();
+    let mut fresh = similar
+        .iter()
+        .filter_map(|track| album_of(track))
+        .filter(|album| !owned.contains(&album.id));
+
+    let mut spare = kept.split_off(kept.len().min(ALBUM_COUNT / 2)).into_iter();
+    let mut albums = kept;
+    for album in fresh.by_ref() {
+        if albums.len() == ALBUM_COUNT {
+            break;
+        }
+        if seen.insert(album.id.clone()) {
+            albums.push(album);
+        }
+    }
+    while albums.len() < ALBUM_COUNT
+        && let Some(album) = spare.next()
+    {
+        albums.push(album);
+    }
+    if albums.len() < ALBUM_COUNT {
+        let mut own: Vec<Album> = songs.iter().filter_map(|track| album_of(track)).collect();
+        random.shuffle(&mut own);
+        own.retain(|album| seen.insert(album.id.clone()));
+        own.truncate(ALBUM_COUNT - albums.len());
+        albums.append(&mut own);
+    }
+    random.shuffle(&mut albums);
+    albums
+}
+
+/// The album `track` is on, as far as the track tells. `None` when it names none, and when the
+/// album is called like the song, since that is mostly a single.
+fn album_of(track: &Track) -> Option<Album> {
+    let id = track.album_id.clone()?;
+    let (title, _) = track.title_parts();
+    let (name, title) = (fold(&track.album), fold(title));
+    if name.is_empty() || (!title.is_empty() && name.starts_with(&title)) {
+        return None;
+    }
+    let credited = !track.album_artist.is_empty() && track.album_artist != track.artists;
+    Some(Album {
+        id,
+        name: track.album.to_string(),
+        artists: match credited {
+            true => track.album_artist.to_string(),
+            false => track.artists.to_string(),
+        },
+        artist_refs: match credited {
+            true => Vec::new(),
+            false => track.artist_refs.to_vec(),
+        },
+        cover: track.cover.as_deref().map(str::to_owned),
+        year: track.release_date.map_or(0, |date| date.year() as i32),
+        release_date: track.release_date,
+        ..Album::default()
+    })
+}
+
+/// What tells a song by its name: the same song often has one id in the library and another in the
+/// catalog a radio draws from.
+fn title_key(track: &Track) -> (String, String) {
+    let artist = track
+        .artist_refs
+        .first()
+        .map_or(&*track.artists, |artist| &artist.name);
+    (fold(&track.name), fold(artist))
 }
 
 fn artist_key(track: &Track) -> &str {
@@ -210,99 +407,216 @@ pub fn composed(
 
 /// What Quick picks shows: the recent items, then the picks that are not among them already, up to
 /// [`PICKS_LIMIT`].
-pub fn quick_picks(recent: &[GenreItem], picks: &[Track]) -> Vec<GenreItem> {
-    let mut quick_picks = recent.to_vec();
-    let played: HashSet<&TrackId> = recent
-        .iter()
-        .filter_map(|item| match item {
-            GenreItem::Track(track) => track.id.as_ref(),
-            _ => None,
+pub fn quick_picks(recent: &[GenreItem], picks: &[GenreItem]) -> Vec<GenreItem> {
+    let fresh = picks.iter().filter(|pick| {
+        !recent.iter().any(|item| match (item, pick) {
+            (GenreItem::Track(played), GenreItem::Track(pick)) => {
+                pick.id.is_some() && played.id == pick.id
+            }
+            (GenreItem::Album(played), GenreItem::Album(pick)) => played.id == pick.id,
+            _ => false,
         })
-        .collect();
-    let room = PICKS_LIMIT.saturating_sub(quick_picks.len());
-    let picks: Vec<GenreItem> = picks
+    });
+    recent
         .iter()
-        .filter(|track| track.id.as_ref().is_none_or(|id| !played.contains(id)))
-        .take(room)
+        .chain(fresh)
+        .take(PICKS_LIMIT)
         .cloned()
-        .map(GenreItem::Track)
-        .collect();
-    quick_picks.extend(picks);
-    quick_picks.truncate(PICKS_LIMIT);
-    quick_picks
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::sync::Arc;
     use std::time::Duration;
 
-    use music::{ArtistRef, ItemId, Track, TrackId};
+    use anyhow::Result;
+    use async_trait::async_trait;
+    use music::features::Radio;
+    use music::{Album, ArtistRef, GenreItem, ItemId, Track, TrackId};
 
-    use super::{GROUP_SIZE, LIMIT, mixed_tracks};
+    use super::{ALBUM_COUNT, ALBUM_EVERY, LIMIT, SIMILAR_COUNT, library_mix, mixed, quick_picks};
 
-    fn track(index: usize, artist: usize, playable: bool) -> Track {
+    fn track(name: &str, index: usize, artist: usize) -> Track {
         Track {
-            id: Some(TrackId::from(format!("track-{index}"))),
-            name: format!("Track {index}"),
-            playable,
+            id: Some(TrackId::from(format!("{name}-{index}"))),
+            name: format!("{name} {index}"),
+            playable: true,
             artists: format!("Artist {artist}").into(),
-            artist_refs: std::sync::Arc::from([ArtistRef {
+            artist_refs: Arc::from([ArtistRef {
                 name: format!("Artist {artist}"),
                 id: Some(ItemId::provider(format!("artist-{artist}"))),
                 channel: false,
             }]),
+            album: format!("Record of {name} {index}").into(),
+            album_id: Some(ItemId::provider(format!("album-{name}-{index}"))),
             duration: Duration::from_secs(180),
             ..Default::default()
         }
     }
 
+    fn tracks(name: &str, count: usize) -> Vec<Track> {
+        (0..count).map(|index| track(name, index, index)).collect()
+    }
+
+    fn albums(count: usize) -> Vec<Album> {
+        (0..count)
+            .map(|index| Album {
+                id: ItemId::provider(format!("saved-{index}")),
+                ..Album::default()
+            })
+            .collect()
+    }
+
+    fn songs(mix: &[GenreItem], name: &str) -> usize {
+        let id = format!("{name}-");
+        mix.iter()
+            .filter(|item| match item {
+                GenreItem::Track(track) => {
+                    track.provider_id().is_some_and(|own| own.starts_with(&id))
+                }
+                _ => false,
+            })
+            .count()
+    }
+
+    fn album_ids(mix: &[GenreItem]) -> HashSet<&str> {
+        mix.iter()
+            .filter_map(|item| match item {
+                GenreItem::Album(album) => Some(album.id.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
-    fn mixed_selection_is_stable_and_has_no_duplicates() {
-        let tracks = (0..60)
-            .map(|index| track(index, index, true))
-            .collect::<Vec<_>>();
+    fn a_mix_holds_the_library_songs_like_it_and_albums_of_both() {
+        let (own, like) = (tracks("own", 60), tracks("like", 40));
+        let mix = mixed(&own, &albums(20), &like, 42);
 
-        let first = mixed_tracks(&tracks, 42);
-        let second = mixed_tracks(&tracks, 42);
-        let ids = first
-            .iter()
-            .filter_map(|track| track.id.as_ref())
-            .collect::<HashSet<_>>();
-
-        assert_eq!(first, second);
-        assert_eq!(first.len(), LIMIT);
-        assert_eq!(ids.len(), LIMIT);
-        for index in 0..GROUP_SIZE {
-            let expected = format!("track-{index}");
-            assert!(first.iter().any(|track| track.has_id(&expected)));
+        assert_eq!(mix, mixed(&own, &albums(20), &like, 42));
+        assert_eq!(mix.len(), LIMIT);
+        assert_eq!(songs(&mix, "like"), SIMILAR_COUNT);
+        assert_eq!(songs(&mix, "own"), LIMIT - SIMILAR_COUNT - ALBUM_COUNT);
+        let ids = album_ids(&mix);
+        assert_eq!(ids.len(), ALBUM_COUNT);
+        let saved = ids.iter().filter(|id| id.starts_with("saved-")).count();
+        assert_eq!(saved, ALBUM_COUNT / 2);
+        for rows in mix.chunks(ALBUM_EVERY) {
+            assert_eq!(album_ids(rows).len(), 1, "every column has an album");
+        }
+        for latest in own.into_iter().take(4) {
+            assert!(
+                mix.contains(&GenreItem::Track(latest)),
+                "the latest songs are always there"
+            );
         }
     }
 
     #[test]
-    fn mixed_selection_excludes_unavailable_tracks() {
-        let tracks = (0..50)
-            .map(|index| track(index, index, index % 2 == 0))
-            .collect::<Vec<_>>();
+    fn what_is_missing_is_made_up_for() {
+        let alone = mixed(&tracks("own", 60), &[], &[], 7);
+        assert_eq!(alone.len(), LIMIT);
+        assert_eq!(album_ids(&alone).len(), ALBUM_COUNT);
+        assert_eq!(songs(&alone, "own"), LIMIT - ALBUM_COUNT);
 
-        let selected = mixed_tracks(&tracks, 7);
+        let few = mixed(&tracks("own", 3), &[], &tracks("like", 40), 7);
+        assert_eq!(few.len(), LIMIT);
+        assert_eq!(songs(&few, "own"), 3);
 
-        assert_eq!(selected.len(), 25);
-        assert!(selected.iter().all(|track| track.playable));
+        assert!(mixed(&[], &[], &[], 7).is_empty());
+        assert_eq!(mixed(&[], &albums(2), &[], 7).len(), 2);
     }
 
     #[test]
-    fn mixed_selection_adds_artist_variety() {
-        let tracks = (0..64)
-            .map(|index| track(index, index.saturating_sub(23), true))
-            .collect::<Vec<_>>();
+    fn songs_like_the_library_come_from_as_many_artists_as_they_can() {
+        let own = tracks("own", 60);
+        // Two songs each by artists 30 to 53, whom the library knows but the mix may not show.
+        let like: Vec<Track> = (0..48)
+            .map(|index| track("like", index, 30 + index / 2))
+            .collect();
+        for seed in 0..20 {
+            let mix = mixed(&own, &[], &like, seed);
+            let artists: Vec<&str> = mix
+                .iter()
+                .filter_map(|item| match item {
+                    GenreItem::Track(track) => Some(&*track.artists),
+                    _ => None,
+                })
+                .collect();
+            let unique: HashSet<&str> = artists.iter().copied().collect();
+            assert_eq!(unique.len(), artists.len());
+        }
+    }
 
-        let selected = mixed_tracks(&tracks, 99);
-        let artists = selected
-            .iter()
-            .map(|track| &track.artists)
-            .collect::<HashSet<_>>();
+    #[test]
+    fn the_latest_songs_are_told_by_their_dates() {
+        let mut own = tracks("own", 60);
+        for (index, song) in own.iter_mut().enumerate() {
+            song.added_at = Some(index as i64);
+        }
+        let mix = mixed(&own, &[], &[], 7);
+        for latest in own.into_iter().rev().take(LIMIT.div_ceil(3) - 2) {
+            assert!(mix.contains(&GenreItem::Track(latest)));
+        }
+    }
 
-        assert!(artists.len() > GROUP_SIZE);
+    #[test]
+    fn unplayable_songs_and_singles_stay_out() {
+        let mut own = tracks("own", 40);
+        for (index, song) in own.iter_mut().enumerate() {
+            song.playable = index % 2 == 0;
+            song.album = format!("{} - Single", song.name).into();
+        }
+        let mix = mixed(&own, &[], &[], 7);
+        assert_eq!(songs(&mix, "own"), 20);
+        assert!(album_ids(&mix).is_empty());
+    }
+
+    /// A radio of the same songs whatever it is seeded with, or one that never answers.
+    struct Fake(Option<Vec<Track>>);
+
+    #[async_trait]
+    impl Radio for Fake {
+        async fn track_radio(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<(Vec<Track>, Option<String>)> {
+            match &self.0 {
+                Some(tracks) => Ok((tracks.clone(), None)),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_radio_brings_no_song_the_library_has() {
+        let own = tracks("own", 30);
+        let mut radio = own[..10].to_vec();
+        // The catalog's copy of a song in the library, under an id of its own.
+        radio.push(Track {
+            id: Some(TrackId::from("like-twin".to_owned())),
+            ..own[0].clone()
+        });
+        radio.extend(tracks("like", 2));
+
+        let mix = library_mix(&own, &[], Some(&Fake(Some(radio))), None).await;
+        assert_eq!(songs(&mix, "like"), 2);
+        assert_eq!(mix.len(), LIMIT);
+
+        let silent = library_mix(&own, &[], Some(&Fake(None)), None).await;
+        assert_eq!(silent.len(), LIMIT, "the library fills in for the radio");
+    }
+
+    #[test]
+    fn picks_leave_out_what_was_played_lately() {
+        let song = GenreItem::Track(track("own", 1, 1));
+        let album = GenreItem::Album(albums(1).remove(0));
+        let other = GenreItem::Track(track("own", 2, 2));
+        let picks = [song.clone(), other.clone(), album.clone()];
+        let shown = quick_picks(&[album.clone(), song.clone()], &picks);
+        assert_eq!(shown, [album, song, other]);
     }
 }
