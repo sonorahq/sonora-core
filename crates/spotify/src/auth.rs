@@ -6,8 +6,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::Deserialize;
-use spotifyapis::access_point::AudioKeyError;
-use spotifyapis::auth::{AuthError, OAuth};
+use spotiffi::access_point::AudioKeyError;
+use spotiffi::auth::{AuthError, OAuth};
 use tokio::sync::Mutex;
 
 use music::{PromptSink, SignInFailure, SignInProblem, SignInPrompt, credentials};

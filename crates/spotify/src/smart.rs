@@ -5,8 +5,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use music::Track;
 use music::features::SmartShuffle;
-use spotifyapis::proto::connect_state::ContextTrack;
-use spotifyapis::proto::sequence_proxy::ResolvedSequence;
+use spotiffi::proto::connect_state::ContextTrack;
+use spotiffi::proto::sequence_proxy::ResolvedSequence;
 
 use crate::collection;
 use crate::connect::sequence;

@@ -15,9 +15,9 @@ use bytes::Bytes;
 use http::HeaderMap;
 use rodio::Source as _;
 use serde::{Deserialize, Serialize};
-use spotifyapis::access_point::AudioKeyError;
-use spotifyapis::proto::extended_metadata::Track as TrackMessage;
-use spotifyapis::proto::extended_metadata::{ExtensionKind, MetadataPayload};
+use spotiffi::access_point::AudioKeyError;
+use spotiffi::proto::extended_metadata::Track as TrackMessage;
+use spotiffi::proto::extended_metadata::{ExtensionKind, MetadataPayload};
 use tokio::sync::watch;
 
 use engine::{self, Fetch, Loudness};
@@ -640,7 +640,7 @@ async fn fetch_later(
 /// The head file of `file_id`, when Spotify serves one that looks like the start of an Ogg
 /// file. Anything else answers `None`, and the track starts the usual way.
 async fn head_file(file_id: &str) -> Option<Bytes> {
-    let http = spotifyapis::media_client().ok()?;
+    let http = spotiffi::media_client().ok()?;
     let fetched = async {
         http.get(format!("{HEADS}{file_id}"))
             .timeout(HEAD_TIMEOUT)
@@ -674,7 +674,7 @@ async fn resolve_media(session: &Session, id: &str, quality: Quality) -> Result<
             let alternatives: Vec<_> = track
                 .alternative
                 .iter()
-                .filter_map(|track| spotifyapis::id::base62(track.gid()))
+                .filter_map(|track| spotiffi::id::base62(track.gid()))
                 .map(|id| format!("spotify:track:{id}"))
                 .collect();
             metadata(session, &alternatives)
@@ -704,7 +704,7 @@ async fn resolve_media(session: &Session, id: &str, quality: Quality) -> Result<
 
 /// Opens the first working signed CDN URL and returns its address.
 async fn open_file(session: &Session, file_id: &str) -> Result<(Resuming, Address)> {
-    let http = spotifyapis::media_client()?;
+    let http = spotiffi::media_client()?;
     let renewal: Arc<dyn ranged::Renew> = Arc::new(Renewal {
         session: session.clone(),
         file_id: file_id.to_owned(),

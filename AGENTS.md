@@ -22,8 +22,6 @@ crates/
   engine/     the one playback engine every provider plays through, Spotify included
   spotify/ youtube/ apple/ tidal/ deezer/ soundcloud/ subsonic/ jellyfin/ plex/ local/
               one crate per provider
-  spotifyapis/
-              Spotify's own protocol: OAuth, access point, spclient, dealer websocket and protobufs
   soloist/    Spotify's headless player: its download, pairing and the engine that drives it
   scrobble/   scrobbling to Last.fm, Libre.fm, ListenBrainz, Maloja and teal.fm
   lyrics/     LRC and TTML parsing, romanisation and the ranking of what every source found
@@ -46,7 +44,7 @@ providers → lyrics
 lyric-sources → lyrics
 artwork, scrobble → music
 spotify → soloist → music
-spotify → spotifyapis
+spotify → spotiffi
 local → storage
 music → widevine
 anything → agent
@@ -75,7 +73,7 @@ anything → agent
 - **Several apps read the same files.** A change to a table, a cache key or a serialized type has to
   read what the last release wrote.
 - **Never call the Spotify Web API.** No `reqwest` to `api.spotify.com`, no client secret, no
-  `rspotify`. Spotify data comes from spclient through `spotifyapis`, and auth uses Spotify's own
+  `rspotify`. Spotify data comes from spclient through `spotiffi`, and auth uses Spotify's own
   client id in `crates/spotify/src/auth.rs`.
 - **Never read `CARGO_PKG_VERSION`.** Services are told the version of the app through
   `agent::version`, which the app sets with `agent::introduce`.

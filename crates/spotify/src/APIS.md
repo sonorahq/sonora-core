@@ -1,6 +1,6 @@
 # Spotify APIs
 
-Wire schemas and endpoint constants live in [spotifyapis](../../../spotifyapis/src/proto).
+Wire schemas and endpoint constants live in [spotiffi](https://github.com/sonorahq/spotiffi).
 
 Relative HTTP paths use Spotify’s regional API host. Search and Lyrics send `app-platform: Linux`. Lyrics also requires a User-Agent, and Profile uses an Accept header to request protobuf.
 

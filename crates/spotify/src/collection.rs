@@ -5,12 +5,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::session::Session;
 use anyhow::{Context as _, Result};
 use futures::{Stream, StreamExt as _, TryStreamExt as _, stream};
-use spotifyapis::id::{base62, raw_id};
-use spotifyapis::proto::extended_metadata::ImageSize;
-use spotifyapis::proto::extended_metadata::{
+use spotiffi::id::{base62, raw_id};
+use spotiffi::proto::extended_metadata::ImageSize;
+use spotiffi::proto::extended_metadata::{
     Album as AlbumMessage, Artist as ArtistMessage, Track as TrackMessage,
 };
-use spotifyapis::proto::extended_metadata::{MetadataMessage, MetadataPayload};
+use spotiffi::proto::extended_metadata::{MetadataMessage, MetadataPayload};
 use tokio::sync::mpsc;
 
 use super::albums::{ALBUM_PREFIX, hydrate_saved_albums};
@@ -19,13 +19,13 @@ use music::{
     ArtistRef, GenreItem, ItemId, Page, PinTarget, PinTargetKind, SavedCollectionPages, Track,
     TrackId, TrackMeta,
 };
-use spotifyapis::proto::collection::{CollectionItem, DeltaRequest, PageRequest, WriteRequest};
-use spotifyapis::proto::extended_metadata::{
+use spotiffi::proto::collection::{CollectionItem, DeltaRequest, PageRequest, WriteRequest};
+use spotiffi::proto::extended_metadata::{
     AudioAttributes, ExtensionKind, MetadataKey, Reputation, TrackDescriptors,
 };
 
 const LIKED_TRACKS: &str = "spotify:collection:tracks";
-pub(super) use spotifyapis::id::TRACK_PREFIX;
+pub(super) use spotiffi::id::TRACK_PREFIX;
 const UNKNOWN: &str = "Unknown";
 pub(super) const BATCH: usize = 500;
 pub(super) const TRACK_DETAILS: &[ExtensionKind] = &[
@@ -155,10 +155,7 @@ pub(super) async fn available_tracks(
     session: &Session,
     ids: &[String],
 ) -> Result<HashMap<String, Track>> {
-    let uris: Vec<_> = ids
-        .iter()
-        .map(|id| spotifyapis::id::track_uri(id))
-        .collect();
+    let uris: Vec<_> = ids.iter().map(|id| spotiffi::id::track_uri(id)).collect();
     Ok(
         project_batch(session, &uris, TRACK_DETAILS, BATCH, true, take_track)
             .await?

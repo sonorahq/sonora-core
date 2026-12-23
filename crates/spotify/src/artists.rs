@@ -4,7 +4,7 @@ use crate::session::Session;
 use anyhow::{Context as _, Result};
 use futures::{StreamExt as _, stream};
 use jiff::civil::Date;
-use spotifyapis::proto::extended_metadata::{
+use spotiffi::proto::extended_metadata::{
     Album as AlbumMessage, AlbumGroup, AlbumType, Artist as ArtistMessage, ArtistHeadline, Image,
     RelatedCreators, RelatedEntities, Reputation, VisualIdentity,
 };
@@ -14,7 +14,7 @@ use music::{
     Album, AlbumCatalogue, Artist, ArtistCatalogue, ArtistProfile, ItemId, ReleaseDate,
     SUGGESTIONS, SavedArtist, Track, UpcomingRelease,
 };
-use spotifyapis::proto::extended_metadata::{ExtensionKind, MetadataKey, MetadataPayload};
+use spotiffi::proto::extended_metadata::{ExtensionKind, MetadataKey, MetadataPayload};
 
 const ARTIST_PREFIX: &str = "spotify:artist:";
 const ALBUM_PREFIX: &str = "spotify:album:";
@@ -58,7 +58,7 @@ pub async fn artist(session: &Session, artist_id: &str) -> Result<Artist> {
         .map(|release| release.uri)
         .filter(|uri| {
             uri.strip_prefix(ALBUM_PREFIX)
-                .and_then(spotifyapis::id::raw_id)
+                .and_then(spotiffi::id::raw_id)
                 .is_some()
         });
     let ranked = ranked_tracks(session, &artist).await;
@@ -348,7 +348,7 @@ async fn ranked_tracks(session: &Session, artist: &ArtistMessage) -> Vec<String>
         let tracks: Vec<_> = group
             .tracks
             .iter()
-            .filter_map(|track| spotifyapis::id::base62(track.gid()))
+            .filter_map(|track| spotiffi::id::base62(track.gid()))
             .map(|id| format!("spotify:track:{id}"))
             .filter(|uri| seen.insert(uri.clone()))
             .collect();
@@ -647,7 +647,7 @@ fn group_uris<'a>(
     groups
         .into_iter()
         .flat_map(|group| group.album.iter())
-        .filter_map(|album| spotifyapis::id::base62(album.gid()))
+        .filter_map(|album| spotiffi::id::base62(album.gid()))
         .filter(move |id| seen.insert(id.clone()))
         .map(|id| format!("{ALBUM_PREFIX}{id}"))
 }

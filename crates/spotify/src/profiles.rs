@@ -5,8 +5,8 @@ use anyhow::{Context as _, Result};
 
 use crate::{auth::sign_in_error, collection, wire};
 use music::{Contributor, ItemId, Playlist, UserDetail, UserProfile};
-use spotifyapis::proto::extended_metadata::{ExtensionKind, IdentityProfile};
-use spotifyapis::proto::user_profile_view::PublicPlaylist;
+use spotiffi::proto::extended_metadata::{ExtensionKind, IdentityProfile};
+use spotiffi::proto::user_profile_view::PublicPlaylist;
 
 const USER_PREFIX: &str = "spotify:user:";
 const PLAYLIST_PREFIX: &str = "spotify:playlist:";

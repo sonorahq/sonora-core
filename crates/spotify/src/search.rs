@@ -6,7 +6,7 @@ use super::{auth::sign_in_error, collection, session::Session, wire};
 use music::{
     Album, ArtistRef, CoverSize, Isrc, ItemId, Playlist, ReleaseType, SavedArtist, Track, TrackId,
 };
-use spotifyapis::proto::searchview::{AlbumType, Entity, SearchKind};
+use spotiffi::proto::searchview::{AlbumType, Entity, SearchKind};
 
 const LIMIT: usize = 20;
 
@@ -44,7 +44,7 @@ pub(super) async fn tracks(session: &Session, term: &str) -> Result<Vec<Track>> 
     collection::ordered_tracks(
         session,
         &uris,
-        &[spotifyapis::proto::extended_metadata::ExtensionKind::TrackV4],
+        &[spotiffi::proto::extended_metadata::ExtensionKind::TrackV4],
     )
     .await
 }

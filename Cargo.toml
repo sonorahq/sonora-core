@@ -9,9 +9,6 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/sonorahq/sonora-core"
 
 [workspace.dependencies]
-num-bigint = "0.5"
-shannon = "0.2"
-tokio-util = { version = "0.7", features = ["codec"] }
 aes = "0.9"
 ctr = "0.10"
 agent = { path = "crates/agent" }
@@ -33,7 +30,6 @@ soloist = { path = "crates/soloist" }
 soundcloud = { path = "crates/soundcloud" }
 sound = { path = "crates/sound" }
 spotify = { path = "crates/spotify" }
-spotifyapis = { path = "crates/spotifyapis" }
 storage = { path = "crates/storage" }
 subsonic = { path = "crates/subsonic" }
 tidal = { path = "crates/tidal" }
@@ -167,11 +163,11 @@ symphonia = { version = "0.6.1", default-features = false, features = [
 symphonia-adapter-libopus = "0.3"
 tempfile = "3.27"
 unicode-normalization = "0.1"
+spotiffi = { git = "https://github.com/sonorahq/spotiffi", rev = "5e326999995696a60842d88f82d9f3154665b856" }
 ytmusic = { git = "https://github.com/sonorahq/ytmusic-rs", rev = "f625709" }
 
 percent-encoding = "2.3"
 prost = "0.14"
-prost-types = "0.14"
 pulseaudio = "0.3.2"
 # Without a provider of its own, so reqwest stops compiling aws-lc-rs beside the ring every client
 # uses. The fork's sonora branch adds the feature, which upstream PR #12 (branch tls-features)

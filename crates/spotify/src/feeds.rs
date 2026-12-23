@@ -4,7 +4,7 @@ use anyhow::{Context as _, Result, ensure};
 
 use super::{albums, artists, auth::sign_in_error, collection, playlists, session::Session, wire};
 use music::{Genre, GenreDetail, GenreItem, GenreSection, HomeFeed, ItemId, Playlist};
-use spotifyapis::proto::{
+use spotiffi::proto::{
     casita::{Heading, Shelf},
     extended_metadata::{
         Album as AlbumMessage, Artist as ArtistMessage, ExtensionKind, SearchGenreMetadata,
@@ -326,7 +326,7 @@ pub(super) async fn cards(
                 .and_then(|data| genre_card(&uri, data))
                 .map(GenreItem::Genre),
             ExtensionKind::TrackV4 => raw
-                .decode::<spotifyapis::proto::extended_metadata::Track>()
+                .decode::<spotiffi::proto::extended_metadata::Track>()
                 .ok()
                 .map(|track| GenreItem::Track(collection::track_from(&uri, &track))),
             ExtensionKind::ListMetadataV2 => uri

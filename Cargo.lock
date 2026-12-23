@@ -3472,6 +3472,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "spotiffi"
+version = "0.1.0"
+source = "git+https://github.com/sonorahq/spotiffi?rev=5e326999995696a60842d88f82d9f3154665b856#5e326999995696a60842d88f82d9f3154665b856"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "bytes",
+ "fastrand",
+ "flate2",
+ "futures",
+ "log",
+ "num-bigint",
+ "percent-encoding",
+ "prost",
+ "prost-types",
+ "reqwest 0.13.5",
+ "ring",
+ "roxmltree",
+ "rustls",
+ "serde",
+ "serde_json",
+ "shannon",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+]
+
+[[package]]
 name = "spotify"
 version = "0.55.1"
 dependencies = [
@@ -3503,37 +3532,8 @@ dependencies = [
  "sha1 0.11.0",
  "soloist",
  "sound",
- "spotifyapis",
+ "spotiffi",
  "tokio",
-]
-
-[[package]]
-name = "spotifyapis"
-version = "0.55.1"
-dependencies = [
- "agent",
- "anyhow",
- "base64 0.23.1",
- "bytes",
- "fastrand",
- "flate2",
- "futures",
- "log",
- "num-bigint",
- "percent-encoding",
- "prost",
- "prost-types",
- "reqwest 0.13.5",
- "ring",
- "roxmltree",
- "rustls",
- "serde",
- "serde_json",
- "shannon",
- "tempfile",
- "tokio",
- "tokio-tungstenite",
- "tokio-util",
 ]
 
 [[package]]

@@ -5,7 +5,7 @@ pub(super) mod sequence;
 
 pub(super) use jam::INVITE;
 use jam::Read;
-use spotifyapis::proto::social_connect::JAM_TOPIC;
+use spotiffi::proto::social_connect::JAM_TOPIC;
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -20,18 +20,18 @@ use crate::smart::{self, PLAYLIST_PREFIX, RECOMMENDED};
 use crate::{auth::sign_in_error, session::Session, wire};
 use futures::future::BoxFuture;
 use sha1::{Digest as _, Sha1};
-use spotifyapis::dealer::{self, Command as Wire, Dealer, Message, PlayCommand, Reply, Request};
-use spotifyapis::id::{CatalogueId, TRACK_PREFIX, track_id as uri_id, track_uri};
-use spotifyapis::player_command::{ConnectDevice, Play};
-use spotifyapis::proto::collection::{CollectionUpdate, UPDATE_TOPIC as COLLECTION_TOPIC};
-use spotifyapis::proto::connect_state::{
+use spotiffi::dealer::{self, Command as Wire, Dealer, Message, PlayCommand, Reply, Request};
+use spotiffi::id::{CatalogueId, TRACK_PREFIX, track_id as uri_id, track_uri};
+use spotiffi::player_command::{ConnectDevice, Play};
+use spotiffi::proto::collection::{CollectionUpdate, UPDATE_TOPIC as COLLECTION_TOPIC};
+use spotiffi::proto::connect_state::{
     CLUSTER_TOPIC, Capabilities, Cluster, ClusterUpdate, ContextIndex, ContextPlayerOptions,
     Device as WireDevice, DeviceInfo, DeviceType, PlayerState, ProvidedTrack, PutStateReason,
     PutStateRequest, SetVolumeCommand, Suppressions, VOLUME_TOPIC,
 };
-use spotifyapis::proto::connect_state::{ContextTrack, TransferState};
-use spotifyapis::proto::playlist_v2::{PLAYLIST_TOPIC, PlaylistModificationInfo, USER_TOPIC};
-use spotifyapis::proto::sequence_proxy::ResolvedSequence;
+use spotiffi::proto::connect_state::{ContextTrack, TransferState};
+use spotiffi::proto::playlist_v2::{PLAYLIST_TOPIC, PlaylistModificationInfo, USER_TOPIC};
+use spotiffi::proto::sequence_proxy::ResolvedSequence;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::Instant;
 
@@ -699,9 +699,7 @@ impl Worker {
                 self.observe_clock(&cluster);
                 Some(cluster)
             }
-            Err(error)
-                if spotifyapis::http_status(&error) == Some(StatusCode::TOO_MANY_REQUESTS) =>
-            {
+            Err(error) if spotiffi::http_status(&error) == Some(StatusCode::TOO_MANY_REQUESTS) => {
                 let delay = self.retry_put(reason);
                 log::warn!(
                     "connect: Spotify asked for fewer state updates, waiting {}s",
@@ -711,7 +709,7 @@ impl Worker {
             }
             Err(error)
                 if self.transient_put_retries < TRANSIENT_PUT_RETRIES
-                    && spotifyapis::transient_http(&error) =>
+                    && spotiffi::transient_http(&error) =>
             {
                 self.transient_put_retries += 1;
                 let delay = self.retry_put(reason);
@@ -2198,7 +2196,7 @@ fn millis(time: SystemTime) -> u64 {
 /// Track deltas and invalidations for other saved collections reported by Dealer.
 fn collection_changes(update: CollectionUpdate) -> impl Iterator<Item = Event> {
     update.items.into_iter().filter_map(|item| match item.kind {
-        0 => spotifyapis::id::base62(item.gid.as_ref()?).map(|id| Event::Liked {
+        0 => spotiffi::id::base62(item.gid.as_ref()?).map(|id| Event::Liked {
             track: id,
             liked: !item.removed,
         }),
@@ -2209,7 +2207,7 @@ fn collection_changes(update: CollectionUpdate) -> impl Iterator<Item = Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spotifyapis::proto::connect_state::ContextPage;
+    use spotiffi::proto::connect_state::ContextPage;
 
     #[test]
     fn remote_queue_resolves_an_occurrence_before_the_last_page() {

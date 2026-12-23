@@ -1,8 +1,8 @@
 use music::ItemId;
 use std::fmt::Write as _;
 
-use spotifyapis::proto::extended_metadata::Image;
-use spotifyapis::proto::extended_metadata::ImageSize;
+use spotiffi::proto::extended_metadata::Image;
+use spotiffi::proto::extended_metadata::ImageSize;
 
 pub const UNKNOWN: &str = "Unknown";
 const IMAGE_CDN: &str = "https://image-cdn-fa.spotifycdn.com/image/";
@@ -193,7 +193,7 @@ fn cover_from<'a>(
 /// Maps a GetLists summary with the same cover preference as a playlist snapshot.
 pub(super) fn playlist_summary(
     id: String,
-    attrs: spotifyapis::proto::list_read_service::Attributes,
+    attrs: spotiffi::proto::list_read_service::Attributes,
     username: &str,
 ) -> music::Playlist {
     let cover = cover_from(

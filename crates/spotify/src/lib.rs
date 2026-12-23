@@ -125,7 +125,7 @@ impl MusicProvider for SpotifyProvider {
     }
 
     fn network_probe(&self) -> Option<futures::future::BoxFuture<'static, bool>> {
-        Some(Box::pin(spotifyapis::reachable()))
+        Some(Box::pin(spotiffi::reachable()))
     }
 
     fn public_art(&self) -> bool {

@@ -5,7 +5,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use music::features::AiMarks;
 use music::{Track, TrackId};
-use spotifyapis::proto::extended_metadata::{ExtensionKind, Reputation};
+use spotiffi::proto::extended_metadata::{ExtensionKind, Reputation};
 
 use crate::collection::{self, BATCH};
 use crate::session::Session;

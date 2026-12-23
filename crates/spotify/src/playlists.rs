@@ -5,11 +5,11 @@ use crate::session::Session;
 use anyhow::{Context as _, Result, anyhow};
 use bytes::Bytes;
 use futures::StreamExt as _;
-use spotifyapis::proto::extended_metadata::ExtensionKind;
-use spotifyapis::proto::list_read_service::{
+use spotiffi::proto::extended_metadata::ExtensionKind;
+use spotiffi::proto::list_read_service::{
     AttributeKind, Attributes, ListEntity, ListProjection, ListQuery,
 };
-use spotifyapis::proto::playlist_v2::{self, ListChanges, Op, RegisterPlaylistImageRequest};
+use spotiffi::proto::playlist_v2::{self, ListChanges, Op, RegisterPlaylistImageRequest};
 use tokio::sync::mpsc;
 
 use crate::{auth::sign_in_error, collection, profiles, wire};
@@ -553,7 +553,7 @@ async fn track_lists<'a>(
             let tracks = if preview_limit.is_none() {
                 uris.iter()
                     .filter_map(|uri| {
-                        spotifyapis::id::track_id(uri).map(|id| TrackId::Provider(id.to_owned()))
+                        spotiffi::id::track_id(uri).map(|id| TrackId::Provider(id.to_owned()))
                     })
                     .collect()
             } else {

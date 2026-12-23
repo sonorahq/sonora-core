@@ -5,8 +5,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use music::{Cause, Stream};
-use spotifyapis::id::track_uri;
-use spotifyapis::proto::event_sender::{self, RawCoreStream};
+use spotiffi::id::track_uri;
+use spotiffi::proto::event_sender::{self, RawCoreStream};
 
 use crate::connect::collection_uri;
 use crate::session::Session;

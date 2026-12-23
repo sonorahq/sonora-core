@@ -5,8 +5,8 @@ use http::StatusCode;
 use super::Worker;
 use crate::{auth::sign_in_error, session::Session};
 use music::connect::{Event, Invite, Jam, JamMember, Mode};
-use spotifyapis::dealer::Message;
-use spotifyapis::proto::social_connect::{SessionUpdate, SessionUpdateReason, SocialSession};
+use spotiffi::dealer::Message;
+use spotiffi::proto::social_connect::{SessionUpdate, SessionUpdateReason, SocialSession};
 
 /// Base URL for shareable Jam invites.
 pub(crate) const INVITE: &str = "https://open.spotify.com/socialsession/";
@@ -82,9 +82,7 @@ impl Worker {
         {
             Ok(Some(read)) => Ok(Some(read_social(read, session.username()))),
             Ok(None) => Err(anyhow::anyhow!("the jam answer cannot be read")),
-            Err(error) if spotifyapis::http_status(&error) == Some(StatusCode::NOT_FOUND) => {
-                Ok(None)
-            }
+            Err(error) if spotiffi::http_status(&error) == Some(StatusCode::NOT_FOUND) => Ok(None),
             Err(error) => Err(error),
         }
     }

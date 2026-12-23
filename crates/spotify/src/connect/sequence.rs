@@ -1,7 +1,7 @@
 use anyhow::{Context as _, Result};
 
 use crate::{auth::sign_in_error, collection, session::Session};
-use spotifyapis::proto::sequence_proxy::ResolvedSequence;
+use spotiffi::proto::sequence_proxy::ResolvedSequence;
 
 const RADIO_TRACKS: usize = 50;
 

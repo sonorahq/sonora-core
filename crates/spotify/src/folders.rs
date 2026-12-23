@@ -3,8 +3,8 @@ use std::ops::RangeInclusive;
 use anyhow::{Context as _, Result, bail};
 use music::{Filed, ItemId, OutlineEntry, PlaylistFolder, escape};
 use percent_encoding::percent_decode_str;
-use spotifyapis::proto::list_read_service::{AttributeKind, ListProjection, ListQuery};
-use spotifyapis::proto::playlist_v2::{self, Add, Item, Kind, Mov, Op, Rem};
+use spotiffi::proto::list_read_service::{AttributeKind, ListProjection, ListQuery};
+use spotiffi::proto::playlist_v2::{self, Add, Item, Kind, Mov, Op, Rem};
 
 use crate::auth::sign_in_error;
 use crate::playlists::{projected_snapshot, rootlist_edit};

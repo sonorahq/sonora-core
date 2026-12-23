@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use tokio::sync::{OnceCell, watch};
 
-use spotifyapis::auth::OAuth;
+use spotiffi::auth::OAuth;
 
-use spotifyapis::access_point::AudioKeys;
+use spotiffi::access_point::AudioKeys;
 
 /// How long songs ask for their key before playing after Spotify refused one asked for behind a
 /// head file, so the next refusal fails the load and the app can say so and retry.
@@ -18,7 +18,7 @@ pub struct Session(Arc<Inner>);
 
 /// Account state, service discovery and the optional native audio connection.
 struct Inner {
-    api: Arc<spotifyapis::Session>,
+    api: Arc<spotiffi::Session>,
     audio_keys: AudioKeys,
     device_id: String,
     session_id: String,
@@ -34,7 +34,7 @@ struct Inner {
 
 impl Session {
     pub(super) fn new(oauth: Arc<OAuth>, device_id: String) -> Self {
-        let api = Arc::new(spotifyapis::Session::new(oauth));
+        let api = Arc::new(spotiffi::Session::new(oauth));
         Self(Arc::new(Inner {
             audio_keys: AudioKeys::new(api.clone(), device_id.clone()),
             api,
@@ -144,7 +144,7 @@ impl Session {
             .expect("Spotify Dealer identity lock poisoned") = id.into();
     }
 
-    pub(super) fn api(&self) -> &Arc<spotifyapis::Session> {
+    pub(super) fn api(&self) -> &Arc<spotiffi::Session> {
         &self.0.api
     }
 }
