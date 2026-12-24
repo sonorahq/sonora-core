@@ -1576,9 +1576,45 @@ impl Desk {
         self.played = entries(previous.as_array().map_or(&[], Vec::as_slice))
             .filter(|entry| entry.id().is_some())
             .collect();
-        let next: Vec<_> = entries(upcoming)
+        let mut next: Vec<_> = entries(upcoming)
             .filter(|entry| entry.source != Source::Autoplay)
             .collect();
+        let loose = self.loose();
+        // Soloist reports what Sonora set through Connect as queued by hand, even when Sonora
+        // took it from the playing collection. A queue that still lines up with Sonora's own
+        // keeps Sonora's provenance instead of passing that mark on.
+        let lining_up = self
+            .want
+            .as_ref()
+            .filter(|want| want.started())
+            .is_some_and(|want| lined_up(want, &next, self.repeat, &self.bindings));
+        if lining_up && let Some(want) = &self.want {
+            for (entry, track) in next.iter_mut().zip(&want.lineup.upcoming) {
+                entry.source = match track.queued {
+                    true => Source::Queue,
+                    false => Source::Context,
+                };
+            }
+            // A published queue can come back with fresh occurrence IDs for the same lined-up
+            // tracks, so replace a binding whose old ID is gone from the report.
+            for (entry, track) in next.iter().zip(&want.lineup.upcoming) {
+                let Some(uid) = &entry.uid else {
+                    continue;
+                };
+                if track.uid.is_empty() || self.bindings.get(&track.uid) == Some(uid) {
+                    continue;
+                }
+                if self
+                    .bindings
+                    .get(&track.uid)
+                    .is_some_and(|bound| next.iter().any(|other| other.uid.as_ref() == Some(bound)))
+                    || self.bindings.values().any(|bound| bound == uid)
+                {
+                    continue;
+                }
+                self.bindings.insert(track.uid.clone(), uid.clone());
+            }
+        }
         let under = self.heard.as_ref().map(|heard| heard.uri.clone());
         let same = under == self.queue_under;
         let listed: Vec<String> = next.iter().map(|entry| entry.uri.clone()).collect();
@@ -1587,7 +1623,6 @@ impl Desk {
                 .queue
                 .as_ref()
                 .is_some_and(|before| self.edited(before, &next));
-        let loose = self.loose();
         if let Some(want) = self.want.as_mut().filter(|want| want.started()) {
             bind(
                 &mut self.bindings,
@@ -1996,10 +2031,14 @@ fn matched<'a>(
         .take_while(|(local, entry)| entry.id() == Some(&local.id))
 }
 
-/// Reads the entries of a queue report.
+/// Reads the track entries of a queue report, leaving out hidden markers such as the delimiter
+/// Spotify places after the last song and other non-track placeholders.
 fn entries(list: &[Value]) -> impl Iterator<Item = Queued> + '_ {
     list.iter().filter_map(|entry| {
         let uri = entry["item"]["uri"].as_str()?;
+        if !uri.starts_with(TRACK_PREFIX) {
+            return None;
+        }
         let uid = entry["uid"]
             .as_str()
             .filter(|uid| !uid.is_empty() && *uid != uri);
@@ -2643,6 +2682,148 @@ mod tests {
         };
         let uids: Vec<_> = next.iter().map(|entry| entry.uid.as_deref()).collect();
         assert_eq!(uids, [Some("context1"), Some("context2")]);
+    }
+
+    /// Replays #2532: a playlist context start where Sonora publishes its order through Connect
+    /// and Soloist echoes the entries as manual queue entries with new occurrence ids and its
+    /// hidden delimiter after each auto-advance. The desk must keep the playlist context instead
+    /// of adopting those echoes as queued tracks or emitting `SetQueue` with fake queued entries.
+    #[test]
+    fn published_playlist_queue_keeps_context() {
+        let context = "spotify:playlist:list";
+        let playlist = ["start", "one", "two", "three"];
+        let song = |id: &str| QueuedTrack {
+            uid: format!("sonora-{id}"),
+            ..QueuedTrack::new(id.to_owned(), false)
+        };
+        let window = |at: usize| QueueWindow {
+            previous: playlist[..at].iter().map(|id| song(id)).collect(),
+            current_uid: Some(format!("sonora-{}", playlist[at])),
+            upcoming: playlist[at + 1..].iter().map(|id| song(id)).collect(),
+        };
+        let queue_report = |songs: &[&str], source: &str, tag: &str, delimiter: bool| -> Value {
+            let mut entries: Vec<Value> = songs
+                .iter()
+                .enumerate()
+                .map(|(at, id)| {
+                    json!({
+                        "uid": format!("{tag}{at}"),
+                        "source": source,
+                        "item": {"uri": format!("spotify:track:{id}")},
+                    })
+                })
+                .collect();
+            if delimiter {
+                entries.push(json!({
+                    "uid": "delimiter0",
+                    "source": "context",
+                    "item": {"uri": "spotify:delimiter"},
+                }));
+            }
+            json!({
+                "type": "queue_changed",
+                "is_active": true,
+                "previous": [],
+                "upcoming": entries,
+            })
+        };
+
+        let (events, mut received) = unbounded_channel();
+        let mut desk = Desk::new(events, Arc::new(ReplayBridge), 50);
+        desk.ready = true;
+        desk.order(Order::Context(Some(Collection::Playlist("list".into()))));
+        desk.order(Order::Lineup(window(0)));
+        desk.order(Order::Load {
+            id: TrackId::Provider(playlist[0].into()),
+            at: Duration::ZERO,
+            playing: true,
+        });
+        desk.write.take();
+        report(&mut desk, playlist[0], context);
+        desk.message(r#"{"type":"playback_changed","status":"playing"}"#);
+        desk.message(r#"{"type":"position_sync","position":{"position_ms":3000,"speed":1}}"#);
+        desk.message(&queue_report(&playlist[1..], "context", "context", false).to_string());
+        while received.try_recv().is_ok() {}
+        let mut sounding_uid = "context0".to_owned();
+
+        for step in 1..playlist.len() {
+            desk.message(
+                &json!({"type":"position_sync","position":{"position_ms":68_500,"speed":1}})
+                    .to_string(),
+            );
+            report_occurrence(&mut desk, playlist[step], context, Some(&sounding_uid));
+            desk.order(Order::Lineup(window(step)));
+            desk.order(Order::Load {
+                id: TrackId::Provider(playlist[step].into()),
+                at: Duration::ZERO,
+                playing: true,
+            });
+            desk.message(r#"{"type":"playback_changed","status":"playing"}"#);
+            desk.message(
+                &json!({"type":"position_sync","position":{"position_ms":3000,"speed":1}})
+                    .to_string(),
+            );
+
+            // Soloist reports the playlist context, then Sonora publishes it and Soloist echoes
+            // it back as the manual queue with new ids and the hidden delimiter.
+            desk.read();
+            desk.message(
+                &queue_report(&playlist[step + 1..], "context", "context", false).to_string(),
+            );
+            let published = desk.write.take();
+            assert!(
+                matches!(published, Some((_, Write::Queue { .. }))),
+                "step {step}: expected Sonora to publish the queue"
+            );
+            let echo = queue_report(
+                &playlist[step + 1..],
+                "queue",
+                &format!("echo{step}-"),
+                true,
+            );
+            desk.read();
+            desk.message(&echo.to_string());
+            if let Some((_, since)) = &mut desk.suspect {
+                *since -= EDIT_SETTLE;
+            }
+            desk.tick();
+            if desk.reading {
+                desk.message(&echo.to_string());
+            }
+
+            let want = desk.want.as_ref().expect("a playing track");
+            let ids: Vec<_> = want
+                .lineup
+                .upcoming
+                .iter()
+                .map(|track| track.id.as_str())
+                .collect();
+            assert_eq!(ids, playlist[step + 1..], "step {step}");
+            assert!(
+                want.lineup.upcoming.iter().all(|track| !track.queued),
+                "step {step}: playlist tracks turned queued"
+            );
+            assert!(
+                desk.queue
+                    .as_ref()
+                    .is_some_and(|queue| queue.iter().all(|entry| !entry.by_hand())),
+                "step {step}: Soloist echo was kept as a manual queue"
+            );
+            let adopted: Vec<_> = std::iter::from_fn(|| received.try_recv().ok())
+                .filter_map(|event| match event {
+                    PlaybackEvent::Commanded(Command::SetQueue { upcoming }) => Some(upcoming),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                adopted.is_empty(),
+                "step {step}: adopted the echo as {adopted:?}"
+            );
+            if step + 1 < playlist.len() {
+                sounding_uid = format!("echo{step}-0");
+            }
+            desk.write = None;
+        }
     }
 
     /// Another app swapping two copies of a song is an edit Sonora's queue takes over, rather
