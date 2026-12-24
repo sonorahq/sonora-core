@@ -945,7 +945,8 @@ impl Deck {
         self.refill();
         self.carry_on();
         self.keep_together();
-        self.streams.listening(self.status == Status::Playing);
+        self.streams
+            .listening(self.status == Status::Playing, self.now());
         let playing = match self.status {
             Status::Playing => Some(true),
             Status::Paused => Some(false),

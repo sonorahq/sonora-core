@@ -158,6 +158,15 @@ pub enum Cause {
     Skipped,
 }
 
+/// A part of a track heard without a pause or a seek.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stretch {
+    pub from: Duration,
+    pub to: Duration,
+    pub began: SystemTime,
+    pub ended: SystemTime,
+}
+
 /// One track playing from the moment it started until playback left it. A pause or a seek in the
 /// middle stays inside the same stream.
 #[derive(Clone, Debug)]
@@ -169,6 +178,8 @@ pub struct Stream {
     pub ended: SystemTime,
     /// How long it actually played. Pauses and the distance a seek jumped are not counted.
     pub played: Duration,
+    /// The parts of the track that were heard, in the order they were. Empty when nothing was.
+    pub stretches: Vec<Stretch>,
     pub began: Cause,
     pub stopped: Cause,
     pub shuffle: bool,

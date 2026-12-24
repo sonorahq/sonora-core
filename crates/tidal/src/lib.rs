@@ -12,6 +12,7 @@ mod client;
 mod links;
 mod manifest;
 mod playback;
+mod plays;
 mod wire;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

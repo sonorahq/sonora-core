@@ -4368,11 +4368,13 @@ dependencies = [
 name = "tidal"
 version = "0.55.1"
 dependencies = [
+ "agent",
  "anyhow",
  "async-trait",
  "base64 0.23.1",
  "bytes",
  "engine",
+ "fastrand",
  "futures",
  "jiff",
  "log",

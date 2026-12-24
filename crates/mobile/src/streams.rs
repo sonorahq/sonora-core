@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant, SystemTime};
 
+use logic::heard::Heard;
 use music::connect::Collection;
 use music::{Cause, Stream};
 
@@ -30,6 +31,8 @@ struct Playing {
     listened: Duration,
     /// When the stretch playing now began, or nothing during a pause.
     since: Option<Instant>,
+    /// The parts of the track it played.
+    heard: Heard,
 }
 
 impl Streams {
@@ -59,14 +62,16 @@ impl Streams {
             shuffle,
             listened: Duration::ZERO,
             since: None,
+            heard: Heard::default(),
         });
     }
 
-    /// Runs or stops the clock of the play under way.
-    pub fn listening(&mut self, on: bool) {
+    /// Runs or stops the clock of the play under way, which is at `position` in the track.
+    pub fn listening(&mut self, on: bool, position: Duration) {
         let Some(playing) = &mut self.playing else {
             return;
         };
+        playing.heard.follow(on, position, SystemTime::now());
         match (on, playing.since) {
             (true, None) => playing.since = Some(Instant::now()),
             (false, Some(since)) => {
@@ -103,8 +108,8 @@ impl Streams {
         position: Duration,
         length: Duration,
     ) -> Option<(String, Stream)> {
-        self.listening(false);
-        let playing = self.playing.take()?;
+        self.listening(false, position);
+        let mut playing = self.playing.take()?;
         self.left = match !length.is_zero() && position + NEAR_END >= length {
             true => Cause::Finished,
             false => left,
@@ -115,6 +120,7 @@ impl Streams {
             started: playing.started,
             ended: SystemTime::now(),
             played: playing.listened,
+            stretches: playing.heard.finish(),
             began: playing.began,
             stopped: self.left,
             shuffle: playing.shuffle,
@@ -166,7 +172,7 @@ mod tests {
     fn a_play_left_early_was_skipped_and_the_next_one_says_so() {
         let mut streams = Streams::new();
         streams.begin("spotify", "one", Some(&origin(OriginKind::Album)), true);
-        streams.listening(true);
+        streams.listening(true, Duration::ZERO);
         std::thread::sleep(Duration::from_millis(20));
         let (_, first) = streams
             .end(Cause::Skipped, Duration::from_secs(40), LENGTH)
@@ -207,11 +213,11 @@ mod tests {
     fn a_pause_adds_nothing_and_keeps_the_play() {
         let mut streams = Streams::new();
         streams.begin("spotify", "one", Some(&origin(OriginKind::Library)), false);
-        streams.listening(true);
-        streams.listening(false);
+        streams.listening(true, Duration::ZERO);
+        streams.listening(false, Duration::ZERO);
         std::thread::sleep(Duration::from_millis(50));
         streams.begin("spotify", "one", None, false);
-        streams.listening(true);
+        streams.listening(true, Duration::ZERO);
         let (_, stream) = streams
             .end(Cause::Listener, Duration::from_secs(1), LENGTH)
             .unwrap();

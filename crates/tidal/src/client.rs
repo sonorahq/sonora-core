@@ -26,8 +26,8 @@ use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Encoding, Filed,
     Genre, GenreDetail, GenreItem, GenreSection, HomeFeed, Isrc, ItemId, MediaKind, MusicApi,
     Offer, OutlineEntry, Page, Pages, Playlist, PlaylistDetail, PlaylistFolder, Quality, RadioSeed,
-    SUGGESTIONS, SavedArtist, SignInFailure, SignInProblem, Track, UserProfile, distinct_covers,
-    escape,
+    SUGGESTIONS, SavedArtist, SignInFailure, SignInProblem, Stream, Track, UserProfile,
+    distinct_covers, escape,
 };
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -35,7 +35,7 @@ use tokio::sync::RwLock;
 
 use crate::auth::{self, Credentials, Lane};
 use crate::manifest::Manifest;
-use crate::{lock, wire};
+use crate::{lock, plays, wire};
 
 const V1: &str = "https://api.tidal.com/v1";
 const V2: &str = "https://api.tidal.com/v2";
@@ -298,7 +298,7 @@ impl TidalClient {
     /// the token Tidal has just refused. With `demote` the renewal moves the session to the
     /// device client for good. A token another call or another session already renewed is used
     /// as it is.
-    async fn token(&self, rejected: Option<&str>, demote: bool) -> Result<String> {
+    pub(crate) async fn token(&self, rejected: Option<&str>, demote: bool) -> Result<String> {
         let usable = |credentials: &Credentials| {
             !credentials.stale()
                 && rejected != Some(credentials.access_token.as_str())
@@ -1278,6 +1278,13 @@ impl MusicApi for TidalClient {
     /// rather than reporting every track as unplayable.
     fn alive(&self) -> bool {
         !self.inner.revoked.load(Ordering::Relaxed)
+    }
+
+    async fn streamed(&self, stream: Stream) -> Result<()> {
+        match plays::event(&stream) {
+            Some(event) => plays::send(self, &event).await,
+            None => Ok(()),
+        }
     }
 
     fn share_url(&self, kind: MediaKind, id: &str) -> Option<String> {
