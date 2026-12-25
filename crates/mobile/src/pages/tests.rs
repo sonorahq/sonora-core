@@ -819,6 +819,35 @@ async fn an_empty_home_is_mixed_from_the_library_and_asked_for_again() {
     assert_eq!(feeds.last().unwrap().quick_picks.len(), 2);
 }
 
+#[tokio::test]
+async fn a_home_says_that_quick_picks_are_on_their_way_until_the_mix_is_in() {
+    for (liked, picks) in [(vec!["a", "b"], 2), (Vec::new(), 0)] {
+        let rig = Rig::new(Made {
+            homes: Mutex::new(VecDeque::from([music::HomeFeed {
+                sections: vec![shelf("first")],
+                ..Default::default()
+            }])),
+            liked: Mutex::new(vec![Some(liked)]),
+            ..Made::default()
+        });
+        let sink = Arc::new(Feeds::default());
+        let (accounts, signed) = (rig.accounts.clone(), rig.signed.clone());
+        let homes = &rig.pages.homes;
+        homes
+            .read(accounts, SLUG.to_owned(), signed, sink.clone())
+            .await
+            .unwrap();
+        {
+            let feeds = sink.0.lock().unwrap();
+            assert!(feeds[0].picking && feeds[0].quick_picks.is_empty());
+        }
+        eventually(|| !sink.0.lock().unwrap().last().unwrap().picking).await;
+        let feeds = sink.0.lock().unwrap();
+        assert_eq!(feeds.last().unwrap().quick_picks.len(), picks);
+        assert_eq!(feeds.last().unwrap().shelves.len(), 1);
+    }
+}
+
 #[derive(Default)]
 struct Hits(Mutex<Vec<SearchResults>>);
 

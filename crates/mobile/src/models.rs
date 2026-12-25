@@ -140,6 +140,10 @@ pub struct Shelf {
 pub struct HomeFeed {
     /// What the account played lately and then what the provider picks for it.
     pub quick_picks: Vec<Item>,
+    /// Whether `quick_picks` is empty only because they are still on their way. A later feed has
+    /// them, or says that none come.
+    #[uniffi(default = false)]
+    pub picking: bool,
     pub shelves: Vec<Shelf>,
 }
 
