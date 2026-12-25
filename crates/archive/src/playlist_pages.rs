@@ -116,6 +116,14 @@ impl PlaylistPages {
         }
     }
 
+    /// Drops every kept page of the provider.
+    pub fn clear(&self) {
+        let pages = format!("{}/{PART}/", self.provider);
+        if let Err(error) = self.cache.forget(&pages) {
+            log::warn!("catalog: cannot drop the kept playlists: {error:#}");
+        }
+    }
+
     fn key(&self, id: &ItemId) -> String {
         format!("{}/{PART}/{}", self.provider, id.as_str())
     }
@@ -156,6 +164,9 @@ mod tests {
             vec![Some(Stamp::of(&newer)), None]
         );
         pages.remove(&newer.id);
+        assert!(pages.read(&newer.id).is_none());
+        pages.keep(Stamp::of(&newer), &newer, &[], 30);
+        pages.clear();
         assert!(pages.read(&newer.id).is_none());
     }
 }

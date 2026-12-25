@@ -31,7 +31,10 @@ impl BrowsePage {
     /// What the page is held under.
     fn key(&self) -> String {
         match self {
-            Self::Genre { id, .. } => format!("genre {id}"),
+            // A service that does not name its genres gives the page the title it was asked with.
+            Self::Genre { id, title } => {
+                format!("genre {id} {}", title.as_deref().unwrap_or_default())
+            }
             Self::Picks => "picks".to_owned(),
             Self::Shelf { id } => format!("shelf {id}"),
         }
@@ -238,9 +241,12 @@ impl Sonora {
                 }
             };
             let answer = detail(&accounts.copier(&provider), &read);
-            if !answer.featured.is_empty() || !answer.shelves.is_empty() {
-                let read = Read::new(&signed, Arc::new(read));
-                browsed.pages.put(&provider, &page.key(), read);
+            match answer.featured.is_empty() && answer.shelves.is_empty() {
+                true => drop(browsed.pages.take(&provider, &page.key())),
+                false => {
+                    let read = Read::new(&signed, Arc::new(read));
+                    browsed.pages.put(&provider, &page.key(), read);
+                }
             }
             Ok(answer)
         })

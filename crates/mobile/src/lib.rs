@@ -41,6 +41,7 @@ mod scrobbling;
 mod search;
 mod session;
 mod settings;
+mod shelved;
 mod streams;
 mod systemplayer;
 mod webplayer;
@@ -473,8 +474,9 @@ impl Sonora {
         if let Some((_, search)) = search {
             search.abort();
         }
-        self.pages.forget(&slug);
+        // Whatever reads for the account ends up nowhere once it is gone, so the pages go after it.
         self.accounts.sign_out(&slug);
+        self.pages.forget(&slug);
         self.covers.forget(&slug);
     }
 

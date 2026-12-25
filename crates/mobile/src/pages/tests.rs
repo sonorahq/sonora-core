@@ -618,14 +618,73 @@ async fn a_playlist_changed_while_it_is_renewed_stays_as_the_change_left_it() {
 }
 
 #[tokio::test]
+async fn a_signed_out_account_leaves_no_playlist_behind() {
+    let gate = Arc::new(Notify::new());
+    let rig = Rig::new(Made {
+        short: Mutex::new(Some(vec!["a"])),
+        gate: Some(gate.clone()),
+        ..Made::default()
+    });
+    let opened = &rig.pages.opened;
+    let read = || opened.playlist(&rig.accounts, SLUG, &rig.signed, "p");
+    gate.notify_one();
+    read().await.unwrap();
+    // The write of what was just read may still wait.
+    rig.pages.forget(SLUG);
+    assert!(!opened.recall(&rig.accounts, SLUG, "p").await.unwrap());
+    let left = async {
+        rig.pages.forget(SLUG);
+        gate.notify_one();
+    };
+    let (late, ()) = futures::join!(read(), left);
+    late.unwrap();
+    assert!(!opened.recall(&rig.accounts, SLUG, "p").await.unwrap());
+}
+
+#[tokio::test]
+async fn a_change_to_a_part_of_a_playlist_takes_its_old_copy_off_the_disk() {
+    let rig = Rig::new(Made::default());
+    let opened = &rig.pages.opened;
+    opened
+        .finish(&rig.accounts, SLUG, &rig.signed, "p")
+        .await
+        .unwrap();
+    // The page is opened again and only its first songs are in when the name changes.
+    opened
+        .playlist(&rig.accounts, SLUG, &rig.signed, "p")
+        .await
+        .unwrap();
+    opened.amend(SLUG, "p", |list| list.name = "New".to_owned());
+    on_disk(&rig.folder, None).await;
+}
+
+#[tokio::test]
+async fn what_follows_an_album_is_told_apart_by_its_artist() {
+    let rig = Rig::new(Made::default());
+    let catalog = rig.pages.opened.catalog(SLUG, &rig.signed);
+    catalog.beside("one", None).await.unwrap();
+    assert!(catalog.peek_beside("one", None).is_some());
+    assert!(catalog.peek_beside("one", Some("ada")).is_none());
+    catalog.similar("ada", Some("one")).await.unwrap();
+    assert!(catalog.peek_similar("ada").is_some());
+    assert!(catalog.peek_beside("one", Some("ada")).is_some());
+}
+
+#[tokio::test]
 async fn an_album_is_read_once_for_each_session() {
     let rig = Rig::new(Made::default());
     let opened = &rig.pages.opened;
-    let kept = |signed: &Arc<Signed>| opened.catalog(SLUG, signed).peek_album("one").is_some();
+    let kept = |signed: &Arc<Signed>| {
+        opened
+            .catalog(SLUG, signed)
+            .pages
+            .peek_album("one")
+            .is_some()
+    };
     assert!(!kept(&rig.signed));
     for _ in 0..2 {
         let catalog = opened.catalog(SLUG, &rig.signed);
-        catalog.album("one").await.unwrap();
+        catalog.pages.album("one").await.unwrap();
     }
     assert!(kept(&rig.signed));
     assert_eq!(rig.api.asked.load(Ordering::Relaxed), 1);

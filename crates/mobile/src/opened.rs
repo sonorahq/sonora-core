@@ -7,26 +7,30 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result, ensure};
-use archive::catalog::CatalogSource;
-use archive::playlist_pages::{self, PlaylistPages, Stamp};
+use archive::catalog::{CatalogCache, CatalogSource};
 use logic::discography::Reach;
 use music::features::PlaylistArrival;
-use music::{Album, Arrival, ItemId, Playlist, PlaylistDetail, Track};
+use music::{
+    Album, AlbumCatalogue, Arrival, MusicApi, Playlist, PlaylistDetail, SavedArtist, Track,
+};
 
 use crate::arrange::{self, Arrangement, SongContext};
 use crate::borrowed;
 use crate::catalogue::kept;
 use crate::covers::Covers;
 use crate::downloads::Downloads;
-use crate::library::{Covered as _, ListState, SongList};
+use crate::library::{ListState, SongList};
 use crate::models::{Album as AlbumCard, KeptPlaylist};
 use crate::session::{Accounts, Signed};
+use crate::shelved::{Moment, Playlists};
 use crate::{CoreError, Sonora};
 
 /// How many opened pages of each kind are held.
 const HELD: usize = 12;
 /// How long something read stands in for reading it again. A phone can hold one session for days.
 const FRESH: Duration = Duration::from_secs(60 * 60);
+/// How many albums and artists the pages know the company of.
+const BESIDE: usize = 48;
 /// The longest playlist whose songs are handed over while the app waits.
 const AT_ONCE: usize = 300;
 
@@ -55,7 +59,45 @@ impl<T> Read<T> {
 }
 
 /// Up to `HELD` things by account and id, the one used last at the back.
-pub(crate) struct Recent<T>(Mutex<VecDeque<(String, String, T)>>);
+pub(crate) struct Rows<T>(VecDeque<(String, String, T)>);
+
+impl<T> Default for Rows<T> {
+    fn default() -> Self {
+        Self(VecDeque::new())
+    }
+}
+
+impl<T> Rows<T> {
+    pub fn take(&mut self, slug: &str, id: &str) -> Option<T> {
+        let at = self
+            .0
+            .iter()
+            .position(|(owner, own, _)| owner == slug && own == id)?;
+        self.0.remove(at).map(|(_, _, kept)| kept)
+    }
+
+    pub fn put(&mut self, slug: &str, id: &str, kept: T) {
+        self.take(slug, id);
+        self.0.push_back((slug.to_owned(), id.to_owned(), kept));
+        while self.0.len() > HELD {
+            self.0.pop_front();
+        }
+    }
+
+    pub fn look(&self, slug: &str, id: &str) -> Option<&T> {
+        self.0
+            .iter()
+            .find(|(owner, own, _)| owner == slug && own == id)
+            .map(|(_, _, kept)| kept)
+    }
+
+    pub fn forget(&mut self, slug: &str) {
+        self.0.retain(|(owner, _, _)| owner != slug);
+    }
+}
+
+/// `Rows` that several calls share.
+pub(crate) struct Recent<T>(Mutex<Rows<T>>);
 
 impl<T> Default for Recent<T> {
     fn default() -> Self {
@@ -64,70 +106,84 @@ impl<T> Default for Recent<T> {
 }
 
 impl<T> Recent<T> {
-    fn held(&self) -> MutexGuard<'_, VecDeque<(String, String, T)>> {
+    fn held(&self) -> MutexGuard<'_, Rows<T>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn take(&self, slug: &str, id: &str) -> Option<T> {
-        let mut held = self.held();
-        let at = held
-            .iter()
-            .position(|(owner, own, _)| owner == slug && own == id)?;
-        held.remove(at).map(|(_, _, kept)| kept)
+        self.held().take(slug, id)
     }
 
     pub fn put(&self, slug: &str, id: &str, kept: T) {
-        self.take(slug, id);
-        let mut held = self.held();
-        held.push_back((slug.to_owned(), id.to_owned(), kept));
-        while held.len() > HELD {
-            held.pop_front();
-        }
+        self.held().put(slug, id, kept);
     }
 
     pub fn forget(&self, slug: &str) {
-        self.held().retain(|(owner, _, _)| owner != slug);
+        self.held().forget(slug);
     }
 
     /// What `look` finds in the thing kept under `id`.
     pub fn look<R>(&self, slug: &str, id: &str, look: impl FnOnce(&T) -> R) -> Option<R> {
-        self.held()
-            .iter()
-            .find(|(owner, own, _)| owner == slug && own == id)
-            .map(|(_, _, kept)| look(kept))
+        self.held().look(slug, id).map(look)
     }
 }
 
-impl<T: Clone> Recent<T> {
-    fn get(&self, slug: &str, id: &str) -> Option<T> {
-        self.look(slug, id, T::clone)
-    }
+/// The albums and artists one session read.
+pub(crate) struct Catalog {
+    api: Arc<dyn MusicApi>,
+    pub pages: CatalogSource,
+    /// What follows an album. Services answer it for an artist, so it is kept by both.
+    beside: CatalogCache<AlbumCatalogue>,
+    /// Who is like an artist, as the album their page asked by told.
+    similar: CatalogCache<Vec<SavedArtist>>,
 }
 
-impl<T> Recent<Arc<T>> {
-    /// Puts `new` in the place of `old`, unless something else stands there by now.
-    fn swap(&self, slug: &str, id: &str, old: &Arc<T>, new: Arc<T>) -> bool {
-        let mut held = self.held();
-        let place = held
-            .iter_mut()
-            .find(|(owner, own, _)| owner == slug && own == id);
-        match place {
-            Some((_, _, kept)) if Arc::ptr_eq(kept, old) => {
-                *kept = new;
-                true
-            }
-            _ => false,
+impl Catalog {
+    fn new(signed: &Signed) -> Self {
+        Self {
+            api: signed.api.clone(),
+            pages: CatalogSource::new(signed.api.clone(), &signed.features),
+            beside: CatalogCache::new(BESIDE),
+            similar: CatalogCache::new(BESIDE),
         }
+    }
+
+    pub async fn beside(&self, album: &str, artist: Option<&str>) -> Result<Arc<AlbumCatalogue>> {
+        let read = self.api.album_catalogue(album, artist);
+        self.beside.load(&Self::key(album, artist), read).await
+    }
+
+    pub fn peek_beside(&self, album: &str, artist: Option<&str>) -> Option<Arc<AlbumCatalogue>> {
+        self.beside.peek(&Self::key(album, artist))
+    }
+
+    /// Who is like `artist`, asked by one of their albums where there is one.
+    pub async fn similar(
+        &self,
+        artist: &str,
+        album: Option<&str>,
+    ) -> Result<Arc<Vec<SavedArtist>>> {
+        let Some(album) = album else {
+            return Ok(Arc::default());
+        };
+        let read = async { Ok(self.beside(album, Some(artist)).await?.similar.clone()) };
+        self.similar.load(artist, read).await
+    }
+
+    pub fn peek_similar(&self, artist: &str) -> Option<Arc<Vec<SavedArtist>>> {
+        self.similar.peek(artist)
+    }
+
+    fn key(album: &str, artist: Option<&str>) -> String {
+        format!("{album}\n{}", artist.unwrap_or_default())
     }
 }
 
 pub(crate) struct Opened {
-    playlists: Recent<Arc<PlaylistDetail>>,
+    playlists: Playlists,
     releases: Recent<Read<Releases>>,
     /// The albums and artists each account read, by its slug.
-    catalogs: Mutex<HashMap<String, Read<Arc<CatalogSource>>>>,
-    cache: storage::Cache,
-    covers: Arc<Covers>,
+    catalogs: Mutex<HashMap<String, Read<Arc<Catalog>>>>,
 }
 
 /// An artist's releases where the service hands out a part of them a page at a time.
@@ -154,35 +210,33 @@ impl Releases {
 impl Opened {
     pub fn new(cache: storage::Cache, covers: Arc<Covers>) -> Self {
         Self {
-            playlists: Recent::default(),
+            playlists: Playlists::new(cache, covers),
             releases: Recent::default(),
             catalogs: Mutex::default(),
-            cache,
-            covers,
         }
     }
 
-    /// Drops what is held of an account. What the disk has of it goes with its library.
+    /// Drops what is held of an account. What is still being read for it is not held any more.
     pub fn forget(&self, slug: &str) {
         self.playlists.forget(slug);
         self.releases.forget(slug);
         self.catalogs().remove(slug);
     }
 
-    fn catalogs(&self) -> MutexGuard<'_, HashMap<String, Read<Arc<CatalogSource>>>> {
+    fn catalogs(&self) -> MutexGuard<'_, HashMap<String, Read<Arc<Catalog>>>> {
         self.catalogs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The albums and artists of `signed`, which reads each once and has it at hand from then on. It
     /// starts empty with every session and again after `FRESH`.
-    pub fn catalog(&self, slug: &str, signed: &Arc<Signed>) -> Arc<CatalogSource> {
+    pub fn catalog(&self, slug: &str, signed: &Arc<Signed>) -> Arc<Catalog> {
         let mut catalogs = self.catalogs();
         if let Some(read) = catalogs.get(slug)
             && read.stands(signed)
         {
             return read.value.clone();
         }
-        let made = Arc::new(CatalogSource::new(signed.api.clone(), &signed.features));
+        let made = Arc::new(Catalog::new(signed));
         catalogs.insert(slug.to_owned(), Read::new(signed, made.clone()));
         made
     }
@@ -200,61 +254,15 @@ impl Opened {
         })?
     }
 
-    fn pages(&self, slug: &str) -> PlaylistPages {
-        PlaylistPages::new(self.cache.clone(), slug)
-    }
-
-    /// Writes a playlist that is read to its end down for the next launch. Its songs missing is a
-    /// mistake services make, and such a list is not kept.
-    fn keep(&self, slug: &str, id: &str, detail: &Arc<PlaylistDetail>) {
-        let empty = detail.tracks.is_empty() && detail.playlist.track_count > 0;
-        if detail.continuation.is_some() || empty {
-            return;
-        }
-        let (pages, covers) = (self.pages(slug), self.covers.clone());
-        let (slug, id, at) = (slug.to_owned(), ItemId::provider(id), playlist_pages::now());
-        let detail = detail.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut bare = |cover: &str| Some(covers.bare(&slug, cover));
-            let (mut playlist, mut tracks) = (detail.playlist.clone(), detail.tracks.clone());
-            // It is looked for by the id its page was opened with.
-            playlist.id = id;
-            playlist.covers(&mut bare);
-            tracks.iter_mut().for_each(|track| track.covers(&mut bare));
-            pages.keep(Stamp::of(&playlist), &playlist, &tracks, at);
-        });
-    }
-
-    /// Takes a playlist off the disk whose change nobody could follow there.
-    fn discard(&self, slug: &str, id: &str) {
-        let (pages, id) = (self.pages(slug), ItemId::provider(id));
-        tokio::task::spawn_blocking(move || pages.remove(&id));
-    }
-
     /// Holds the playlist the disk kept from its last whole read, unless it is held already, and
     /// says whether it is held now.
     pub async fn recall(&self, accounts: &Accounts, slug: &str, id: &str) -> Result<bool> {
-        if self.held(slug, id).is_some() {
-            return Ok(true);
-        }
-        let (pages, covers) = (self.pages(slug), self.covers.clone());
-        let (owner, own) = (slug.to_owned(), ItemId::provider(id));
-        let read = tokio::task::spawn_blocking(move || {
-            let mut detail = pages.read(&own)?;
-            let mut signed = |cover: &str| covers.signed(&owner, cover);
-            detail.playlist.covers(&mut signed);
-            detail
-                .tracks
-                .iter_mut()
-                .for_each(|track| track.covers(&mut signed));
-            Some(detail)
-        });
-        let read = read.await.context("cut short")?;
-        // Its page may have been read while the disk was.
-        if let Some(detail) = read
-            && self.held(slug, id).is_none()
+        let since = self.playlists.moment(slug);
+        if self.held(slug, id).is_none()
+            && let Some(detail) = self.playlists.stored(slug, id).await?
+            && self.playlists.put_copy(slug, id, &Arc::new(detail), since)
         {
-            self.hold(accounts, slug, id, detail);
+            accounts.set_partial(slug, id, false);
         }
         Ok(self.held(slug, id).is_some())
     }
@@ -285,27 +293,21 @@ impl Opened {
         let count = detail.tracks.len() as u32;
         detail.playlist.track_count = detail.playlist.track_count.max(count);
         let detail = Arc::new(detail);
-        if self.playlists.swap(slug, id, &before, detail.clone()) {
+        if self.playlists.replace(slug, id, &before, &detail) {
             accounts.set_partial(slug, id, false);
-            self.keep(slug, id, &detail);
         }
         Ok(())
     }
 
     /// Drops a playlist, whose next look reads it anew.
     pub fn forget_playlist(&self, slug: &str, id: &str) {
-        self.playlists.take(slug, id);
-        self.discard(slug, id);
+        self.playlists.drop(slug, id);
     }
 
     /// Changes what is held of a playlist's own description.
     pub fn amend(&self, slug: &str, id: &str, amend: impl FnOnce(&mut Playlist)) {
-        let Some(mut detail) = self.playlists.get(slug, id) else {
-            return self.discard(slug, id);
-        };
-        amend(&mut Arc::make_mut(&mut detail).playlist);
-        self.keep(slug, id, &detail);
-        self.playlists.put(slug, id, detail);
+        self.playlists
+            .amend(slug, id, false, |detail| amend(&mut detail.playlist));
     }
 
     /// Changes the songs held of a playlist and answers how many there are now. One that is not
@@ -316,39 +318,31 @@ impl Opened {
         id: &str,
         amend: impl FnOnce(&mut Vec<Track>),
     ) -> Option<usize> {
-        let whole = self
-            .playlists
-            .take(slug, id)
-            .filter(|detail| detail.continuation.is_none());
-        let Some(mut detail) = whole else {
-            self.discard(slug, id);
-            return None;
-        };
-        let held = Arc::make_mut(&mut detail);
-        amend(&mut held.tracks);
-        let count = held.tracks.len();
-        held.playlist.track_count = count as u32;
-        self.keep(slug, id, &detail);
-        self.playlists.put(slug, id, detail);
-        Some(count)
+        let changed = self.playlists.amend(slug, id, true, |detail| {
+            amend(&mut detail.tracks);
+            detail.playlist.track_count = detail.tracks.len() as u32;
+        });
+        changed.map(|detail| detail.tracks.len())
     }
 
-    /// Holds a playlist as far as it is read. The accounts know whether that is all of it, since
-    /// playing one of which a part is missing reads the rest.
+    /// Holds a playlist as far as a read that began at `since` got. The accounts know whether that is
+    /// all of it, since playing one of which a part is missing reads the rest.
     fn hold(
         &self,
         accounts: &Accounts,
         slug: &str,
         id: &str,
         detail: PlaylistDetail,
+        since: Moment,
     ) -> Arc<PlaylistDetail> {
-        accounts.set_partial(slug, id, detail.continuation.is_some());
         let detail = Arc::new(detail);
-        self.playlists.put(slug, id, detail.clone());
+        if self.playlists.put(slug, id, &detail, since) {
+            accounts.set_partial(slug, id, detail.continuation.is_some());
+        }
         detail
     }
 
-    /// Holds the downloaded copy of a playlist, which is all of it.
+    /// Holds the downloaded copy of a playlist, which is all of it, and answers what is held then.
     pub fn downloaded(
         &self,
         accounts: &Accounts,
@@ -356,7 +350,20 @@ impl Opened {
         slug: &str,
         id: &str,
     ) -> Option<Arc<PlaylistDetail>> {
-        Some(self.hold(accounts, slug, id, downloads.playlist(slug, id)?))
+        let since = self.playlists.moment(slug);
+        let copy = Arc::new(downloads.playlist(slug, id)?);
+        // A part of the playlist that was read before is less than the copy.
+        let part = self
+            .held(slug, id)
+            .filter(|detail| detail.continuation.is_some());
+        let held = match part {
+            Some(part) => self.playlists.replace(slug, id, &part, &copy),
+            None => self.playlists.put_copy(slug, id, &copy, since),
+        };
+        if held {
+            accounts.set_partial(slug, id, false);
+        }
+        Some(self.held(slug, id).unwrap_or(copy))
     }
 
     /// What is held of a playlist, however much that is.
@@ -386,9 +393,9 @@ impl Opened {
         signed: &Signed,
         id: &str,
     ) -> Result<Arc<PlaylistDetail>> {
-        let detail = self.hold(accounts, slug, id, Self::head(signed, id).await?);
-        self.keep(slug, id, &detail);
-        Ok(detail)
+        let since = self.playlists.moment(slug);
+        let detail = Self::head(signed, id).await?;
+        Ok(self.hold(accounts, slug, id, detail, since))
     }
 
     pub async fn known(
@@ -414,24 +421,23 @@ impl Opened {
         signed: &Signed,
         id: &str,
     ) -> Result<Arc<PlaylistDetail>> {
+        let since = self.playlists.moment(slug);
         let mut detail = self.known(accounts, slug, signed, id).await?;
         while let Some(next) = detail.continuation.clone() {
             let (tracks, after) = signed.api.playlist_continuation(&next).await?;
-            if !self
-                .playlists
-                .get(slug, id)
-                .is_some_and(|held| Arc::ptr_eq(&held, &detail))
-            {
-                detail = self.known(accounts, slug, signed, id).await?;
-                continue;
-            }
             let mut grown = PlaylistDetail::clone(&detail);
             grown.tracks.extend(tracks);
             // A page that points at itself would be read for ever.
             grown.continuation = after.filter(|after| *after != next);
             grown.playlist.track_count = grown.playlist.track_count.max(grown.tracks.len() as u32);
-            detail = self.hold(accounts, slug, id, grown);
-            self.keep(slug, id, &detail);
+            let grown = Arc::new(grown);
+            if self.playlists.replace(slug, id, &detail, &grown) {
+                accounts.set_partial(slug, id, grown.continuation.is_some());
+                detail = grown;
+            } else {
+                ensure!(self.playlists.stays(slug, since), "the account is gone");
+                detail = self.known(accounts, slug, signed, id).await?;
+            }
         }
         Ok(detail)
     }
@@ -647,7 +653,7 @@ impl Sonora {
                 true => match signed.api.artist_releases(&id).await? {
                     Some(pages) => {
                         let catalog = opened.catalog(&provider, &signed);
-                        let held = match catalog.peek_artist_catalogue(&id) {
+                        let held = match catalog.pages.peek_artist_catalogue(&id) {
                             Some(whole) => whole.albums.clone(),
                             None => signed.api.artist_catalogue(&id, &[]).await?.albums,
                         };

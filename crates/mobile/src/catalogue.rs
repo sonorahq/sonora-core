@@ -183,7 +183,7 @@ impl Sonora {
         self.run(async move {
             let fresh = async {
                 let signed = accounts.arrived(&provider).await?;
-                opened.catalog(&provider, &signed).album(&id).await
+                opened.catalog(&provider, &signed).pages.album(&id).await
             };
             let detail = kept(&accounts, &provider, fresh, || {
                 downloads.album(&provider, &id).map(Arc::new)
@@ -199,11 +199,17 @@ impl Sonora {
     pub fn kept_album(&self, provider: String, id: String) -> Option<KeptAlbum> {
         let signed = self.accounts.signed(&provider).ok()?;
         let catalog = self.pages.opened.catalog(&provider, &signed);
+        let detail = catalog.pages.peek_album(&id)?;
+        // The page asks by the first artist the album names.
+        let artist = detail
+            .album
+            .artist_refs
+            .iter()
+            .find_map(|artist| artist.id.as_ref());
+        let more = catalog.peek_beside(&id, artist.map(|id| id.as_str()));
         Some(KeptAlbum {
-            detail: album_detail(&self.accounts, &provider, &*catalog.peek_album(&id)?),
-            more: catalog
-                .peek_album_catalogue(&id)
-                .map(|more| album_more(&self.accounts, &provider, &more)),
+            detail: album_detail(&self.accounts, &provider, &detail),
+            more: more.map(|more| album_more(&self.accounts, &provider, &more)),
         })
     }
 
@@ -213,14 +219,11 @@ impl Sonora {
         let (accounts, opened) = (&self.accounts, &self.pages.opened);
         let signed = accounts.signed(&provider).ok()?;
         let catalog = opened.catalog(&provider, &signed);
-        let artist = catalog.peek_artist(&id)?;
-        let more = catalog.peek_artist_catalogue(&id).map(|own| {
-            let beside = artist
-                .albums
-                .first()
-                .and_then(|album| catalog.peek_album_catalogue(album.id.as_str()));
-            let similar = beside.map(|beside| accounts.copier(&provider).artists(&beside.similar));
-            artist_more(accounts, &provider, &id, &own, similar.unwrap_or_default())
+        let artist = catalog.pages.peek_artist(&id)?;
+        let more = catalog.pages.peek_artist_catalogue(&id).map(|own| {
+            let similar = catalog.peek_similar(&id).unwrap_or_default();
+            let similar = accounts.copier(&provider).artists(&similar);
+            artist_more(accounts, &provider, &id, &own, similar)
         });
         Some(KeptArtist {
             detail: artist_detail(accounts, &provider, &id, &artist),
@@ -241,7 +244,7 @@ impl Sonora {
             let signed = accounts.arrived(&provider).await?;
             let more = opened
                 .catalog(&provider, &signed)
-                .album_catalogue(&id, artist_id.as_deref())
+                .beside(&id, artist_id.as_deref())
                 .await?;
             Ok(album_more(&accounts, &provider, &more))
         })
@@ -303,7 +306,7 @@ impl Sonora {
         let (accounts, opened) = (self.accounts.clone(), self.pages.opened.clone());
         self.run(async move {
             let signed = accounts.arrived(&provider).await?;
-            let artist = opened.catalog(&provider, &signed).artist(&id).await?;
+            let artist = opened.catalog(&provider, &signed).pages.artist(&id).await?;
             Ok(artist_detail(&accounts, &provider, &id, &artist))
         })
         .await
@@ -324,27 +327,22 @@ impl Sonora {
             let signed = accounts.arrived(&provider).await?;
             let catalog = opened.catalog(&provider, &signed);
             let known = accounts.pooled(&provider, &known);
-            let beside = async {
-                match &album_id {
-                    Some(album) => catalog.album_catalogue(album, Some(&id)).await,
-                    None => Ok(Arc::default()),
-                }
-            };
+            let similar = catalog.similar(&id, album_id.as_deref());
             let (preview, mut batches) = tokio::sync::mpsc::channel(1);
             let shown = async {
                 while let Some(batch) = batches.recv().await {
                     sink.more(artist_more(&accounts, &provider, &id, &batch, Vec::new()));
                 }
             };
-            let whole = catalog.artist_catalogue(&id, &known, preview);
-            let (own, beside, ()) = futures::join!(whole, beside, shown);
+            let whole = catalog.pages.artist_catalogue(&id, &known, preview);
+            let (own, similar, ()) = futures::join!(whole, similar, shown);
             let own = own
                 .inspect_err(|error| log::warn!("artist: no catalogue: {error:#}"))
                 .unwrap_or_default();
-            let beside = beside
+            let similar = similar
                 .inspect_err(|error| log::warn!("artist: nobody similar: {error:#}"))
                 .unwrap_or_default();
-            let similar = accounts.copier(&provider).artists(&beside.similar);
+            let similar = accounts.copier(&provider).artists(&similar);
             Ok(artist_more(&accounts, &provider, &id, &own, similar))
         })
         .await
