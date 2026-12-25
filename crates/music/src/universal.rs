@@ -66,6 +66,25 @@ pub async fn resolve(lookup: Lookup, address: Option<String>) -> Result<String> 
     }
 }
 
+/// Has sono.rs look up what `link`, a universal link, shows on every service, so the page is ready
+/// for whoever opens it. An app calls it as the link is copied or shared, beside handing it over. A
+/// failure is only logged, since the page then looks everything up itself.
+pub async fn warm(link: String) {
+    let Some(address) = answer_of(&link) else {
+        return;
+    };
+    let asked = tls::client().get(address).timeout(TIMEOUT).send().await;
+    if let Err(error) = asked.and_then(|answer| answer.error_for_status()) {
+        log::debug!("links: sono.rs cannot prepare {link}: {error:#}");
+    }
+}
+
+/// Where the answer the page `link` draws comes from, or nothing for an address elsewhere.
+fn answer_of(link: &str) -> Option<String> {
+    let path = link.strip_prefix(PAGE)?;
+    path.starts_with('/').then(|| format!("{API}{path}"))
+}
+
 /// The page sono.rs names for what `query` finds on `route`.
 async fn ask((route, query): (&'static str, Vec<(&'static str, &str)>)) -> Result<String> {
     #[derive(Deserialize)]
@@ -84,4 +103,19 @@ async fn ask((route, query): (&'static str, Vec<(&'static str, &str)>)) -> Resul
         .json()
         .await?;
     Ok(found.page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_universal_link_has_an_answer_to_prepare() {
+        assert_eq!(
+            answer_of("https://sono.rs/t?url=https%3A%2F%2Ftidal.com%2Ftrack%2F1").as_deref(),
+            Some("https://api.sono.rs/t?url=https%3A%2F%2Ftidal.com%2Ftrack%2F1")
+        );
+        assert_eq!(answer_of("https://sono.rs.example/t/USF281621003"), None);
+        assert_eq!(answer_of("https://tidal.com/track/1"), None);
+    }
 }

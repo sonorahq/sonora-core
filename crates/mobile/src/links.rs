@@ -286,7 +286,7 @@ impl Sonora {
     }
 
     /// Makes a link that has to be asked for: the sono.rs one with `universal`, or one of the
-    /// server's own.
+    /// server's own. The page of a sono.rs link is prepared behind it for whoever opens it.
     pub async fn share_link(
         &self,
         provider: String,
@@ -311,7 +311,9 @@ impl Sonora {
                 .flatten();
             let lookup =
                 lookup(&accounts, &provider, &signed, kind, &id, address.as_deref()).await?;
-            universal::resolve(lookup, address).await
+            let link = universal::resolve(lookup, address).await?;
+            tokio::spawn(universal::warm(link.clone()));
+            Ok(link)
         })
         .await
     }
