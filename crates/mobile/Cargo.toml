@@ -13,6 +13,7 @@ crate-type = ["staticlib", "cdylib"]
 [dependencies]
 anyhow.workspace = true
 apple.workspace = true
+archive.workspace = true
 async-trait.workspace = true
 deezer.workspace = true
 fastrand.workspace = true

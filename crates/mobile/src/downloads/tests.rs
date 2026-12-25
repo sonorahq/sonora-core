@@ -455,7 +455,11 @@ async fn a_downloaded_playlist_is_sorted_without_its_service() {
     };
     rig.downloads
         .put("one", &(CollectionKind::Playlist, "p".into()), set, None);
-    let opened = opened::Opened::default();
+    let folder = std::env::temp_dir().join(format!("sonora-opened-{}", fastrand::u64(..)));
+    let opened = opened::Opened::new(
+        storage::Cache::at(folder.join("cache.sqlite")),
+        Arc::new(Covers::in_memory()),
+    );
     let copy = opened
         .downloaded(&rig.downloads.accounts, &rig.downloads, "one", "p")
         .unwrap();

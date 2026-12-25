@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use music::{GenreItem, ItemId, SectionLink, TrackId};
 
+use crate::library::SongList;
+use crate::opened::ReleasePage;
 use crate::playlists::{PlaylistRights, rights_of};
 use crate::ranking::ArtistHit;
 use crate::session::Accounts;
@@ -219,6 +221,33 @@ pub struct ArtistMore {
     /// The playlists the artist put together.
     pub playlists: Vec<Playlist>,
     pub similar: Vec<ArtistCard>,
+}
+
+/// An album's page as far as it was read before.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct KeptAlbum {
+    pub detail: AlbumDetail,
+    /// What follows the songs, where that was read too.
+    pub more: Option<AlbumMore>,
+}
+
+/// An artist's page as far as it was read before.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct KeptArtist {
+    pub detail: ArtistDetail,
+    /// What follows the overview, where that was read too.
+    pub more: Option<ArtistMore>,
+    /// The releases, on a service that hands them out by the page.
+    pub releases: Option<ReleasePage>,
+}
+
+/// A playlist as it was read before, ready to be shown.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct KeptPlaylist {
+    pub playlist: Playlist,
+    /// Its songs in the order asked for, or nothing for a list too long to be handed over while
+    /// the app waits. `playlist_rows` has those.
+    pub songs: Option<SongList>,
 }
 
 /// Everything saved apart from songs, which is what the heart on a page checks. A kind that could

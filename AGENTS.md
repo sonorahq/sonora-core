@@ -41,7 +41,7 @@ crates/
 Dependency direction is strict. Do not create a back edge:
 
 ```
-mobile → rooms, providers, lyric-sources, scrobble, storage
+mobile → archive, rooms, providers, lyric-sources, scrobble, storage
 archive → logic, scrobble, storage
 rooms → logic → lyrics → music → sound
 providers → engine → music, sound

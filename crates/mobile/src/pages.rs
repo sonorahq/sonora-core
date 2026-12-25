@@ -31,13 +31,14 @@ impl Pages {
         let cache = storage::Cache::at(caches.join("cache.sqlite"));
         let library = Arc::new(Libraries::new(cache.clone(), covers.clone()));
         let releases = Arc::new(Feeds::new(cache.clone(), covers.clone()));
+        let opened = Arc::new(Opened::new(cache.clone(), covers.clone()));
         Self {
             homes: Arc::new(Homes::new(cache, covers, library.clone(), releases.clone())),
             searches: Arc::new(Searches::new(library.clone())),
             library,
             releases,
             browsed: Arc::default(),
-            opened: Arc::default(),
+            opened,
         }
     }
 

@@ -2177,6 +2177,7 @@ version = "0.55.1"
 dependencies = [
  "anyhow",
  "apple",
+ "archive",
  "async-trait",
  "deezer",
  "fastrand",
