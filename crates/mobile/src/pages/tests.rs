@@ -821,12 +821,19 @@ async fn an_empty_home_is_mixed_from_the_library_and_asked_for_again() {
 
 #[tokio::test]
 async fn a_home_says_that_quick_picks_are_on_their_way_until_the_mix_is_in() {
-    for (liked, picks) in [(vec!["a", "b"], 2), (Vec::new(), 0)] {
+    tokio::time::pause();
+    let full = || music::HomeFeed {
+        sections: vec![shelf("first")],
+        ..Default::default()
+    };
+    // The last service answers only when it is asked again, after a first mix that came out empty.
+    for (homes, liked, picks) in [
+        (vec![full()], vec!["a", "b"], 2),
+        (vec![full()], Vec::new(), 0),
+        (vec![music::HomeFeed::default(), full()], Vec::new(), 0),
+    ] {
         let rig = Rig::new(Made {
-            homes: Mutex::new(VecDeque::from([music::HomeFeed {
-                sections: vec![shelf("first")],
-                ..Default::default()
-            }])),
+            homes: Mutex::new(homes.into()),
             liked: Mutex::new(vec![Some(liked)]),
             ..Made::default()
         });
@@ -837,12 +844,14 @@ async fn a_home_says_that_quick_picks_are_on_their_way_until_the_mix_is_in() {
             .read(accounts, SLUG.to_owned(), signed, sink.clone())
             .await
             .unwrap();
-        {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        eventually(|| {
             let feeds = sink.0.lock().unwrap();
-            assert!(feeds[0].picking && feeds[0].quick_picks.is_empty());
-        }
-        eventually(|| !sink.0.lock().unwrap().last().unwrap().picking).await;
+            feeds.last().is_some_and(|feed| !feed.picking)
+        })
+        .await;
         let feeds = sink.0.lock().unwrap();
+        assert!(feeds[0].picking && feeds[0].quick_picks.is_empty());
         assert_eq!(feeds.last().unwrap().quick_picks.len(), picks);
         assert_eq!(feeds.last().unwrap().shelves.len(), 1);
     }

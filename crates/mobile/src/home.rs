@@ -74,7 +74,7 @@ struct Parts {
     recent: Vec<GenreItem>,
     /// The provider's picks, or a mix from the library when it has none.
     picks: Vec<GenreItem>,
-    /// Whether the mix of the library was tried, after which nothing more comes for Quick picks.
+    /// Whether the last mix of the library is in, after which nothing more comes for Quick picks.
     mixed: bool,
     /// The provider's shelves as its feed listed them.
     sections: Vec<GenreSection>,
@@ -301,7 +301,7 @@ impl Read {
         let radio = self.signed.features.get::<dyn Radio>();
         let marks = ai::marks(&self.accounts, &self.signed);
         let mixed = library_mix(&lists.songs, &lists.albums, radio.as_deref(), marks).await;
-        self.change(|parts| (parts.picks, parts.mixed) = (mixed, true));
+        self.change(|parts| parts.picks = mixed);
     }
 
     /// Reads the editors' picks, which take the place of the stored ones and are stored in turn.
@@ -406,7 +406,11 @@ impl Read {
             tokio::time::sleep(pause).await;
             self.feed().await.ok();
         }
-        futures::join!(self.dress(), self.mix(), self.recall());
+        let mix = async {
+            self.mix().await;
+            self.change(|parts| parts.mixed = true);
+        };
+        futures::join!(self.dress(), mix, self.recall());
         let lacking = {
             let state = self.state();
             let listed = state
