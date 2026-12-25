@@ -5,7 +5,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::{LOCAL_TRACK_PREFIX, STATION_PREFIX};
+use crate::{LOCAL_TRACK_PREFIX, STATION_PREFIX, stations};
 
 /// The id of a track, read once from its text form. The text of a provider's id is opaque and
 /// kept as it came, so only the ids Sonora makes itself carry a prefix to tell them apart.
@@ -70,6 +70,16 @@ impl TrackId {
 
     pub fn is_station(&self) -> bool {
         matches!(self, Self::Station(_))
+    }
+
+    /// Whether it means nothing to people elsewhere: a file on this disk, or a station only this
+    /// listener's network reaches.
+    pub fn is_private(&self) -> bool {
+        match self {
+            Self::Local(_) => true,
+            Self::Station(address) => !stations::is_open(address),
+            Self::Provider(_) => false,
+        }
     }
 
     /// Whether it plays through the engine of local files rather than the provider's: a file on

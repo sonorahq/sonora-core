@@ -110,6 +110,7 @@ async fn run(
                     match message {
                         Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
                             Ok(reply) => {
+                                let reply = Reply::vetted(reply);
                                 heard.send(Heard::Reply(Box::new(reply))).ok();
                             }
                             Err(error) => log::warn!("listening: unreadable reply: {error}"),

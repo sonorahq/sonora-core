@@ -4,8 +4,10 @@
 
 use std::ops::Deref;
 
-use music::Track;
+use music::{Track, picture, stations};
 use serde::{Deserialize, Serialize};
+
+use crate::room::{marked, shareable};
 
 /// The protocol this client speaks.
 pub const VERSION: u32 = 1;
@@ -130,6 +132,32 @@ pub enum Reply {
     },
 }
 
+impl Reply {
+    /// The reply without what this app must not open. Another member or the server picks the
+    /// pictures and the tracks, which could point at a file here or at this listener's own network.
+    pub fn vetted(mut self) -> Self {
+        let (members, state) = match &mut self {
+            Self::Joined { members, state, .. } => (Some(members), state.as_mut()),
+            Self::Members { members, .. } => (Some(members), None),
+            Self::State { state, .. } => (None, Some(state)),
+            _ => (None, None),
+        };
+        for member in members.into_iter().flatten() {
+            member.image.take_if(|image| !picture::accepts(image));
+        }
+        let Some(state) = state else {
+            return self;
+        };
+        state.keep_open();
+        for Carried { track, .. } in state.track.iter_mut().chain(&mut state.upcoming) {
+            track.cover.take_if(|cover| !picture::accepts(cover));
+            // no app shares who added a track, and it would carry one more picture
+            track.meta.edit(|meta| meta.added_by = None);
+        }
+        self
+    }
+}
+
 /// Why the server turned a request down.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -229,6 +257,26 @@ impl Deref for Carried {
 }
 
 impl Shared {
+    /// Drops the local files and the stations on a private network, the marks of the songs queued
+    /// by hand following their tracks. The stations left are noted as shared.
+    fn keep_open(&mut self) {
+        self.track.take_if(|track| !shareable(track));
+        let queued = std::mem::take(&mut self.queued);
+        let (upcoming, marks): (Vec<_>, Vec<_>) = std::mem::take(&mut self.upcoming)
+            .into_iter()
+            .enumerate()
+            .filter(|(_, track)| shareable(track))
+            .map(|(index, track)| (track, queued.contains(&index)))
+            .unzip();
+        self.upcoming = upcoming;
+        self.queued = marked(marks);
+        self.track
+            .iter()
+            .chain(&self.upcoming)
+            .filter_map(|track| track.id.as_ref()?.station())
+            .for_each(stations::note_shared);
+    }
+
     /// The shareable upcoming tracks, each with whether it was queued by hand. A file on another
     /// member's disk means nothing here.
     pub fn upcoming_marked(&self) -> Vec<(Track, bool)> {
@@ -248,6 +296,77 @@ mod tests {
     use music::{TrackId, TrackMeta};
 
     use super::*;
+
+    /// The server passes a track on unread, so what another member put there is checked here.
+    #[test]
+    fn pictures_that_must_not_load_are_dropped_from_a_reply() {
+        let reply = |cover: &str| {
+            let track = serde_json::json!({
+                "id": "1", "name": "Blue Monday", "cover": cover,
+                "added_by": { "id": "x", "name": "x", "avatar": cover },
+            });
+            let text = serde_json::json!({
+                "type": "joined", "code": "ABC", "provider": "spotify", "you": "1",
+                "members": [{ "id": "1", "name": "Ada", "image": cover, "host": true }],
+                "state": { "track": track, "upcoming": [track], "playing": true, "position": 0 },
+            });
+            let reply = serde_json::from_value::<Reply>(text).unwrap().vetted();
+            let Reply::Joined { members, state, .. } = reply else {
+                panic!("not a joined reply");
+            };
+            let state = state.unwrap();
+            let tracks = state.track.iter().chain(&state.upcoming);
+            assert!(tracks.clone().all(|track| track.meta.added_by.is_none()));
+            let mut pictures = vec![members[0].image.clone()];
+            pictures.extend(tracks.map(|track| track.cover.as_deref().map(str::to_owned)));
+            pictures
+        };
+        let open = "https://i.scdn.co/image/1";
+        assert_eq!(reply(open), vec![Some(open.to_owned()); 3]);
+        for shut in [
+            "http://192.168.1.1/",
+            r"file://\\203.0.113.7\share\cover.png",
+        ] {
+            assert_eq!(reply(shut), vec![None; 3], "{shut}");
+        }
+    }
+
+    /// The server is not trusted to keep files and private stations out, so they are dropped here.
+    #[test]
+    fn tracks_that_must_not_open_are_dropped_from_a_reply() {
+        let track = |id: &str| serde_json::json!({ "id": id, "name": id });
+        let reply = |playing: &str| {
+            let text = serde_json::json!({
+                "type": "state", "by": "1", "seq": 1,
+                "state": {
+                    "track": track(playing),
+                    "upcoming": [
+                        track("station:http://192.168.1.1/"),
+                        track("a"),
+                        track(r"local:\\203.0.113.7\share\a.mp3"),
+                        track("station:http://ice1.somafm.com/live"),
+                    ],
+                    "queued": [0, 3], "playing": true, "position": 0,
+                },
+            });
+            match serde_json::from_value::<Reply>(text).unwrap().vetted() {
+                Reply::State { state, .. } => state,
+                _ => panic!("not a state"),
+            }
+        };
+        for shut in ["station:http://localhost:631/", "local:/etc/passwd"] {
+            assert!(reply(shut).track.is_none(), "{shut}");
+        }
+        let state = reply("station:http://ice1.somafm.com/live");
+        assert!(state.track.is_some());
+        let names: Vec<_> = state
+            .upcoming
+            .iter()
+            .map(|track| track.name.as_str())
+            .collect();
+        assert_eq!(names, ["a", "station:http://ice1.somafm.com/live"]);
+        assert_eq!(state.queued, [1]);
+    }
 
     /// The server reads a track's id at the top of its object to keep local files out, and an
     /// older member reads the object as a plain track, so the provider sits beside the fields.

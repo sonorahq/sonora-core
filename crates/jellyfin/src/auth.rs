@@ -83,6 +83,7 @@ pub fn load(slug: &str) -> Option<Credentials> {
     let bytes = std::fs::read(path(slug)).ok()?;
     let mut credentials: Credentials = serde_json::from_slice(&bytes).ok()?;
     credentials.server = normalize_server(&credentials.server).ok()?;
+    music::picture::trust(&credentials.server);
     match credentials.user_id.is_empty() || credentials.token.is_empty() {
         true => None,
         false => Some(credentials),
@@ -90,6 +91,7 @@ pub fn load(slug: &str) -> Option<Credentials> {
 }
 
 pub fn store(slug: &str, stored: &Credentials) -> Result<()> {
+    music::picture::trust(&stored.server);
     let bytes =
         serde_json::to_vec_pretty(stored).context("cannot serialize jellyfin credentials")?;
     credentials::write(&path(slug), &bytes).context("cannot store jellyfin credentials")

@@ -898,8 +898,9 @@ impl SubsonicClient {
         }
     }
 
-    /// An artist's picture: the image url the server names, or its cover art at `size`, the
-    /// list size for a card and `COVER_LARGE` only for the artist page's own header.
+    /// An artist's picture: the address the server names, or its cover art at `size`, the list size
+    /// for a card and `COVER_LARGE` only for the artist page's own header. An address elsewhere is
+    /// used only without cover art, since a server can name itself by one this app may not reach.
     fn artist_cover(
         &self,
         art: Option<&str>,
@@ -907,10 +908,15 @@ impl SubsonicClient {
         fallback: &str,
         size: i32,
     ) -> Option<String> {
-        if let Some(url) = image.filter(|url| !url.is_empty()) {
-            return Some(url.to_owned());
+        let art = art.filter(|id| !id.is_empty());
+        let here = |url: &str| {
+            url.strip_prefix(&self.server)
+                .is_some_and(|rest| rest.starts_with('/'))
+        };
+        match image.filter(|url| music::stations::on_web(url)) {
+            Some(url) if art.is_none() || here(url) => Some(url.to_owned()),
+            _ => self.cover_url(art.unwrap_or(fallback), size),
         }
-        self.cover_url(art.filter(|id| !id.is_empty()).unwrap_or(fallback), size)
     }
 
     /// Up to `SUGGESTIONS` of the artist's own albums in the chosen library, without the album
@@ -2448,6 +2454,33 @@ mod tests {
     use super::*;
 
     const COVERS: &str = "https://navidrome.example/rest/getCoverArt?u=de%40ep.me&t=token&s=salt&v=1.16.1&c=sonora&f=json";
+
+    /// Navidrome names its pictures by its share address, which may differ from the one signed in to.
+    #[test]
+    fn an_artist_picture_elsewhere_gives_way_to_the_servers_own_art() {
+        let signature = Signature::default();
+        let client = SubsonicClient::new(
+            "http://nas.lan:4533/".into(),
+            "ada".into(),
+            "secret".into(),
+            &signature,
+            Vec::new(),
+        )
+        .unwrap();
+        let picture = |art, image| client.artist_cover(art, Some(image), "1", 300).unwrap();
+        let own = "http://nas.lan:4533/share/img/token";
+        assert_eq!(picture(Some("ar-1"), own), own);
+        let art = client.cover_url("ar-1", 300).unwrap();
+        for elsewhere in ["http://nas.lan:45330/img", "https://share.example/img"] {
+            assert_eq!(picture(Some("ar-1"), elsewhere), art);
+            assert_eq!(picture(None, elsewhere), elsewhere);
+        }
+        let fallback = client.cover_url("1", 300).unwrap();
+        assert_eq!(
+            picture(None, r"file://\203.0.113.7\share\cover.png"),
+            fallback
+        );
+    }
 
     #[test]
     fn cover_at_drops_the_size_for_the_original() {

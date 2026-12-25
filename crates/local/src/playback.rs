@@ -6,7 +6,7 @@
 //!
 //! Internet radio stations play through this engine too, whatever the provider, since they
 //! belong to no account. A station id carries the address of its stream, which
-//! [`sound::radio`] tunes in to.
+//! [`music::stations`] tunes in to.
 
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
@@ -17,10 +17,10 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
 use engine::{self, Fetch, Loudness};
-use music::{Ask, Encoding, PlaybackFactory, TrackId};
+use music::{Ask, Encoding, PlaybackFactory, TrackId, stations};
 use rodio::Source as _;
 use sound::decode::{self, Decoded, Media};
-use sound::radio::{self, Tuned};
+use sound::radio::Tuned;
 
 use super::{tags, wire};
 
@@ -61,7 +61,7 @@ impl Fetch for Local {
         let path = match id {
             TrackId::Local(path) => path.clone(),
             TrackId::Station(address) => {
-                let tuned = radio::tune(address).await?;
+                let tuned = stations::tune(address).await?;
                 log::debug!("playback: tuned in to a radio station");
                 return Ok(Loaded {
                     length: None,

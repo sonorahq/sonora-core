@@ -1431,7 +1431,7 @@ impl Deck {
 
     fn session_mark(&self) -> Mark {
         Mark {
-            track: self.current_id().filter(|id| !id.is_local()),
+            track: self.current_id().filter(|id| !id.is_private()),
             playing: self.wants_play,
             upcoming: upcoming_ids(&self.order),
         }

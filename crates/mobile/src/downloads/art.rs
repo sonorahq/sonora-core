@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
 use ring::digest;
@@ -11,11 +12,13 @@ use spotify::SpotifyProvider;
 use super::store::Store;
 use crate::covers::{Covers, blank};
 
+/// How long one cover may take to arrive.
+const PATIENCE: Duration = Duration::from_secs(60);
+
 /// Files are named after the cover's address without its sign-in values, so a new sign-in finds
 /// them again.
 pub(super) struct Art {
     folder: PathBuf,
-    http: reqwest::Client,
     covers: Arc<Covers>,
     store: Arc<Store>,
     held: Mutex<Held>,
@@ -42,7 +45,6 @@ impl Art {
         };
         Self {
             folder,
-            http: music::tls::client(),
             covers,
             store,
             held: Mutex::new(held),
@@ -96,17 +98,7 @@ impl Art {
     }
 
     async fn save(&self, address: &str) -> Result<()> {
-        // The error of a request names its address, which may carry a sign-in.
-        let answer = self
-            .http
-            .get(address)
-            .send()
-            .await
-            .map_err(reqwest::Error::without_url)?;
-        let answer = answer
-            .error_for_status()
-            .map_err(reqwest::Error::without_url)?;
-        let bytes = answer.bytes().await.map_err(reqwest::Error::without_url)?;
+        let bytes = music::picture::get(address, PATIENCE).await?;
         ensure!(!bytes.is_empty(), "the cover is empty");
         let name = name(&blank(address));
         let (file, fresh) = (

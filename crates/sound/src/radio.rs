@@ -10,12 +10,14 @@
 //! which names what it plays now. Those blocks are cut out before the decoder reads, and their
 //! title is published as it changes.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
+use reqwest::dns::Resolve;
 use reqwest::header::CONTENT_TYPE;
-use reqwest::{Response, Url};
+use reqwest::redirect::Policy;
+use reqwest::{Client, ClientBuilder, Response, Url};
 use tokio::sync::watch;
 
 use crate::decode::{self, Decoded, Media};
@@ -33,6 +35,8 @@ const WINDOW: usize = 8 * 1024 * 1024;
 const LISTING_LIMIT: usize = 64 * 1024;
 /// How many listings may point at further listings before the address is given up on.
 const HOPS: usize = 3;
+/// How many redirects a fenced station may take, the same as reqwest's default policy.
+const REDIRECTS: usize = 10;
 /// How long the station has to answer before tuning in fails.
 const CONNECT: Duration = Duration::from_secs(10);
 /// How long tuning in may take as a whole, from the first request to the end of the preroll.
@@ -46,14 +50,49 @@ const ICY_EVERY: &str = "icy-metaint";
 
 /// The client every station is reached through. A station is somebody else's server, so it is
 /// sent no credentials and no cookies.
-static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
+static HTTP: LazyLock<Client> =
+    LazyLock::new(|| tuned(Client::builder()).build().unwrap_or_default());
+
+/// Gives `client` the patience a station needs and the name Sonora goes by.
+fn tuned(client: ClientBuilder) -> ClientBuilder {
+    client
         .connect_timeout(CONNECT)
         .read_timeout(SILENT)
         .user_agent(format!("Sonora/{}", agent::version()))
-        .build()
-        .unwrap_or_default()
-});
+}
+
+/// Keeps a station somebody else picked to the addresses it may reach. It holds for the station,
+/// every redirect and every stream a playlist names.
+pub struct Fence {
+    client: Client,
+    allows: fn(&Url) -> bool,
+}
+
+impl Fence {
+    /// A fence around `client` that asks `allows` about every address and lets `resolver` drop what
+    /// a name must not resolve to.
+    pub fn new(
+        client: ClientBuilder,
+        resolver: Arc<impl Resolve + 'static>,
+        allows: fn(&Url) -> bool,
+    ) -> Result<Self> {
+        let redirects = Policy::custom(move |attempt| {
+            if !allows(attempt.url()) {
+                return attempt.error("the station redirects to an address it may not reach");
+            }
+            match attempt.previous().len() > REDIRECTS {
+                true => attempt.error("the station redirects too often"),
+                false => attempt.follow(),
+            }
+        });
+        let client = tuned(client)
+            .redirect(redirects)
+            .dns_resolver(resolver)
+            .build()
+            .context("cannot build the client for shared stations")?;
+        Ok(Self { client, allows })
+    }
+}
 
 /// A station tuned in to: its stream as it arrives, the media type it was labelled with, and
 /// what it says it plays now.
@@ -84,17 +123,18 @@ enum Woven {
 }
 
 /// Opens the station at `address`, follows any listing that names its stream, and waits for the
-/// short preroll. The stream then keeps arriving until the station or the connection ends.
-pub async fn tune(address: &str) -> Result<Tuned> {
-    tokio::time::timeout(TUNE, tune_in(address))
+/// short preroll. The stream then keeps arriving until the station or the connection ends. A
+/// station the listener did not pick is tuned in to behind a `fence`.
+pub async fn tune(address: &str, fence: Option<&Fence>) -> Result<Tuned> {
+    tokio::time::timeout(TUNE, tune_in(address, fence))
         .await
         .context("the radio station did not start in time")?
 }
 
-async fn tune_in(address: &str) -> Result<Tuned> {
+async fn tune_in(address: &str, fence: Option<&Fence>) -> Result<Tuned> {
     let mut address = Url::parse(address.trim()).context("the station address is no url")?;
     for _ in 0..=HOPS {
-        let response = open(&address).await?;
+        let response = open(&address, fence).await?;
         if !lists_streams(&response) {
             let kind = media_type(&response);
             let every = response
@@ -224,8 +264,16 @@ fn text(note: &[u8]) -> String {
 
 /// Sends the request for `address` and answers once the headers are in. A failure leaves the
 /// address out of the error, since it can carry a listener's token.
-async fn open(address: &Url) -> Result<Response> {
-    HTTP.get(address.clone())
+async fn open(address: &Url, fence: Option<&Fence>) -> Result<Response> {
+    let client = match fence {
+        Some(fence) if !(fence.allows)(address) => {
+            bail!("the radio station is on an address it may not reach")
+        }
+        Some(fence) => &fence.client,
+        None => &HTTP,
+    };
+    client
+        .get(address.clone())
         .header(ICY_ASK, "1")
         .send()
         .await

@@ -120,9 +120,10 @@ pub fn asked_for(needs: &[String]) -> Vec<Capability> {
         .collect()
 }
 
-/// Whether a track means anything to the other members, which a file on this disk does not.
+/// Whether a track means anything to the other members, which a file on this disk and a station of
+/// this network do not.
 pub fn shareable(track: &Track) -> bool {
-    track.id.as_ref().is_some_and(|id| !id.is_local())
+    track.id.as_ref().is_some_and(|id| !id.is_private())
 }
 
 /// What the session is told of `track`: the fields that let the other members find and show it,

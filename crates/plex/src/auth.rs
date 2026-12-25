@@ -72,6 +72,7 @@ pub fn load(slug: &str) -> Option<Credentials> {
     let bytes = std::fs::read(path(slug)).ok()?;
     let mut credentials: Credentials = serde_json::from_slice(&bytes).ok()?;
     credentials.server.uri = credentials.server.uri.trim_end_matches('/').to_owned();
+    music::picture::trust(&credentials.server.uri);
     match credentials.token.is_empty() || credentials.server.id.is_empty() {
         true => None,
         false => Some(credentials),
@@ -79,6 +80,7 @@ pub fn load(slug: &str) -> Option<Credentials> {
 }
 
 pub fn store(slug: &str, stored: &Credentials) -> Result<()> {
+    music::picture::trust(&stored.server.uri);
     let bytes = serde_json::to_vec_pretty(stored).context("cannot serialize plex credentials")?;
     credentials::write(&path(slug), &bytes).context("cannot store plex credentials")
 }

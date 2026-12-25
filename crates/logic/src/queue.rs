@@ -228,9 +228,10 @@ impl<O> Entry<O> {
         self.track.id.as_ref()
     }
 
-    /// Whether it is a file on this disk, which means nothing to anyone else.
-    fn is_local(&self) -> bool {
-        self.id().is_some_and(TrackId::is_local)
+    /// Whether it is a file on this disk or a station of this network, which means nothing to
+    /// anyone else.
+    fn is_private(&self) -> bool {
+        self.id().is_some_and(TrackId::is_private)
     }
 }
 
@@ -1270,12 +1271,12 @@ impl<O: Provenance> Order<O> {
 
     /// What a Sonora Session sees of the upcoming tracks, in play order: every one queued by hand
     /// and the next `window` of the collection's, each with whether it was queued by hand. Local
-    /// files and suggestions are never shared.
+    /// files, stations of this network and suggestions are never shared.
     pub fn shared_upcoming(&self, window: usize) -> impl Iterator<Item = (&Track, bool)> {
         let mut left = window;
         self.upcoming
             .iter()
-            .filter(|entry| entry.kind != QueueKind::Suggested && !entry.is_local())
+            .filter(|entry| entry.kind != QueueKind::Suggested && !entry.is_private())
             .filter(move |entry| match entry.kind {
                 QueueKind::Queued => true,
                 _ if left == 0 => false,
@@ -1289,8 +1290,8 @@ impl<O: Provenance> Order<O> {
 
     /// Makes `tracks` what plays after the current track, as a Sonora Session shares it, each
     /// with whether it was queued by hand. The session only sees the start of the collection, so
-    /// the songs here past the last one it names play on after them. Local files and suggestions
-    /// are never shared, so the ones here stay last.
+    /// the songs here past the last one it names play on after them. Local files, stations of
+    /// this network and suggestions are never shared, so the ones here stay last.
     pub fn share_upcoming(&mut self, tracks: Vec<(Track, bool)>) {
         let origin = self.origin().cloned();
         let last = tracks
@@ -1306,7 +1307,7 @@ impl<O: Provenance> Order<O> {
         // occurrence ids and markers, so the source still knows the one and not the other
         let mut reused: HashMap<TrackId, VecDeque<(String, bool)>> = HashMap::new();
         for entry in self.upcoming.drain(..) {
-            if entry.kind == QueueKind::Suggested || entry.is_local() {
+            if entry.kind == QueueKind::Suggested || entry.is_private() {
                 kept.push(entry);
                 continue;
             }

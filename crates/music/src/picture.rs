@@ -1,0 +1,415 @@
+//! Fetches the pictures Sonora draws. An address can come from a stranger in a session or from a
+//! server's answer, so a request reaches the local network only on a server the listener signed in to.
+
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, bail};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::header::{AUTHORIZATION, COOKIE, LOCATION};
+use reqwest::redirect::Policy;
+use reqwest::{Client, Method, Request, Response, StatusCode, Url};
+
+use crate::tls;
+
+/// How many redirects a picture may take, the same as reqwest's default policy.
+const REDIRECTS: usize = 10;
+/// The longest address taken from another listener, the same as the session server's limit.
+pub(crate) const LONGEST: usize = 2048;
+/// The variables reqwest reads a proxy from.
+const PROXY_VARIABLES: [&str; 6] = [
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
+/// The origins of the servers the listener signed in to.
+static SERVERS: RwLock<Vec<String>> = RwLock::new(Vec::new());
+/// The hosts of the proxies the environment names, in lower case.
+static PROXIES: LazyLock<Vec<String>> = LazyLock::new(|| {
+    PROXY_VARIABLES
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .filter_map(|proxy| proxy_host(&proxy))
+        .collect()
+});
+/// Connects anywhere, for the listener's own servers. `None` when it cannot be built, since a
+/// default client would follow redirects unchecked.
+static OPEN: LazyLock<Option<Client>> = LazyLock::new(|| {
+    tls::preconfigure(Client::builder())
+        .redirect(Policy::none())
+        .build()
+        .inspect_err(|error| log::error!("picture: cannot build the client: {error}"))
+        .ok()
+});
+/// Connects only to public addresses. `None` when it cannot be built, since a client without the
+/// resolver would connect anywhere.
+static GUARDED: LazyLock<Option<Client>> = LazyLock::new(|| {
+    tls::preconfigure(Client::builder())
+        .redirect(Policy::none())
+        .dns_resolver(Arc::new(PublicOnly))
+        .build()
+        .inspect_err(|error| log::error!("picture: cannot build the client: {error}"))
+        .ok()
+});
+
+/// Resolves a name to its public addresses alone. The connection goes to exactly what was checked,
+/// so a name that answers differently the second time gains nothing.
+pub(crate) struct PublicOnly;
+
+impl Resolve for PublicOnly {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            let found = tokio::net::lookup_host((name.as_str(), 0)).await?;
+            // a proxy usually runs on this machine, and `check` keeps pictures from naming it
+            let proxy = names_proxy(name.as_str());
+            let kept: Vec<SocketAddr> = found
+                .filter(|address| proxy || is_public(address.ip()))
+                .collect();
+            if kept.is_empty() {
+                return Err(io::Error::other("the host has no public address").into());
+            }
+            Ok(Box::new(kept.into_iter()) as Addrs)
+        })
+    }
+}
+
+/// Lets pictures load from `server`, an address the listener signed in to, wherever it is. It stays
+/// trusted until the app closes.
+pub fn trust(server: &str) {
+    let Some(origin) = Url::parse(server)
+        .ok()
+        .filter(on_web)
+        .map(|url| origin(&url))
+    else {
+        return;
+    };
+    if !is_trusted(&origin) {
+        SERVERS
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(origin);
+    }
+}
+
+/// Whether a picture address another listener sent may be used at all. It has to be a short https
+/// one that names neither a private address nor a server of this listener's own.
+pub fn accepts(address: &str) -> bool {
+    address.len() <= LONGEST
+        && Url::parse(address).is_ok_and(|url| url.scheme() == "https" && is_foreign(&url))
+}
+
+/// Fetches the picture at `address`, giving up after `timeout`. An answer that is not a success is
+/// an error, and no error names the address, which can carry credentials.
+pub async fn get(address: &str, timeout: Duration) -> Result<Vec<u8>> {
+    let url = Url::parse(address).context("cannot read the picture address")?;
+    let fetch = async {
+        let answer = send(Request::new(Method::GET, url))
+            .await?
+            .error_for_status()
+            .map_err(reqwest::Error::without_url)?;
+        let bytes = answer.bytes().await.map_err(reqwest::Error::without_url)?;
+        Ok(bytes.to_vec())
+    };
+    tokio::time::timeout(timeout, fetch)
+        .await
+        .context("the picture did not arrive in time")?
+}
+
+/// Sends `request`, checking every address on the way. Only a GET or HEAD follows redirects. A failed
+/// exchange is a `reqwest::Error` at the root of the error, without the address.
+pub async fn send(mut request: Request) -> Result<Response> {
+    let mut trusted = is_trusted(&origin(request.url()));
+    for _ in 0..=REDIRECTS {
+        let client = match trusted {
+            true => OPEN.as_ref(),
+            false => {
+                check(request.url())?;
+                GUARDED.as_ref()
+            }
+        }
+        .context("cannot fetch pictures safely")?;
+        let from = request.url().clone();
+        let again = request
+            .try_clone()
+            .filter(|again| matches!(*again.method(), Method::GET | Method::HEAD));
+        let answer = client
+            .execute(request)
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        let (Some(to), Some(mut next)) = (redirect(&from, &answer), again) else {
+            return Ok(answer);
+        };
+        // a server moving a picture to another port or to https on its own host stays trusted
+        trusted =
+            is_trusted(&origin(&to)) || trusted && on_web(&to) && to.host_str() == from.host_str();
+        if origin(&to) != origin(&from) {
+            next.headers_mut().remove(AUTHORIZATION);
+            next.headers_mut().remove(COOKIE);
+        }
+        *next.url_mut() = to;
+        request = next;
+    }
+    bail!("the picture redirects too often")
+}
+
+/// Where `answer` sends a request for `from`, or `None` when it is the final one.
+fn redirect(from: &Url, answer: &Response) -> Option<Url> {
+    let moved = matches!(
+        answer.status(),
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    );
+    let to = answer.headers().get(LOCATION).filter(|_| moved)?;
+    from.join(to.to_str().ok()?).ok()
+}
+
+/// Refuses an address that is not on the web or names this machine or a private address. What any
+/// other name resolves to is left to [`PublicOnly`].
+fn check(url: &Url) -> Result<()> {
+    if !on_web(url) {
+        bail!("the picture is not on the web");
+    }
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    let public = match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        Ok(ip) => is_public(ip),
+        Err(_) => host != "localhost" && !host.ends_with(".localhost") && !names_proxy(host),
+    };
+    if !public {
+        bail!("the picture is on a private address");
+    }
+    Ok(())
+}
+
+/// Whether `url` is on the web and names neither a private address nor a server of the listener's
+/// own.
+pub(crate) fn is_foreign(url: &Url) -> bool {
+    !is_trusted(&origin(url)) && check(url).is_ok()
+}
+
+fn on_web(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https") && url.has_host()
+}
+
+fn origin(url: &Url) -> String {
+    url.origin().ascii_serialization()
+}
+
+fn is_trusted(origin: &str) -> bool {
+    SERVERS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|server| server == origin)
+}
+
+fn names_proxy(host: &str) -> bool {
+    PROXIES.iter().any(|proxy| proxy.eq_ignore_ascii_case(host))
+}
+
+/// The host of a proxy variable's value, which may leave its scheme out.
+fn proxy_host(proxy: &str) -> Option<String> {
+    let url = match proxy.contains("://") {
+        true => Url::parse(proxy),
+        false => Url::parse(&format!("http://{proxy}")),
+    };
+    Some(url.ok()?.host_str()?.to_ascii_lowercase())
+}
+
+/// Whether `ip` is reached across the internet rather than on this machine or its own network.
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => is_public_v4(ip),
+        IpAddr::V6(ip) => is_public_v6(ip),
+    }
+}
+
+/// `198.18.0.0/15` counts as public, since proxies such as Clash answer every name with an address
+/// from it.
+fn is_public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    let shared = a == 100 && (64..128).contains(&b);
+    let assigned = (a, b, c) == (192, 0, 0);
+    !(a == 0
+        || a >= 224
+        || shared
+        || assigned
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_documentation())
+}
+
+/// Only global unicast addresses are public. One that carries an IPv4 address is as public as that.
+fn is_public_v6(ip: Ipv6Addr) -> bool {
+    let v4 = |high: u16, low: u16| {
+        let ([a, b], [c, d]) = (high.to_be_bytes(), low.to_be_bytes());
+        is_public_v4(Ipv4Addr::new(a, b, c, d))
+    };
+    match ip.segments() {
+        // mapped, and translated by a NAT64 gateway
+        [0, 0, 0, 0, 0, 0xffff, high, low] | [0x64, 0xff9b, 0, 0, 0, 0, high, low] => v4(high, low),
+        // 6to4
+        [0x2002, high, low, ..] => v4(high, low),
+        // Teredo and documentation
+        [0x2001, 0 | 0xdb8, ..] => false,
+        [first, ..] => first & 0xe000 == 0x2000,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// A server on this machine that gives every request `answer`, with its port and a count of the
+    /// connections it took.
+    async fn serve(answer: String) -> (u16, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let _read = stream.read(&mut [0; 2048]).await;
+                stream.write_all(answer.as_bytes()).await.ok();
+            }
+        });
+        (port, hits)
+    }
+
+    fn picture() -> String {
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nimage".to_owned()
+    }
+
+    fn moved(to: &str) -> String {
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn this_machine_is_never_asked_for_a_picture() {
+        let (port, hits) = serve(picture()).await;
+        for host in ["127.0.0.1", "localhost", "2130706433", "[::ffff:127.0.0.1]"] {
+            let address = format!("http://{host}:{port}/");
+            assert!(get(&address, TIMEOUT).await.is_err(), "{host}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// A public name can point at a private address, which only shows once it is resolved.
+    #[tokio::test]
+    async fn a_name_that_resolves_to_this_machine_is_refused() {
+        let (port, hits) = serve(picture()).await;
+        let url = format!("http://localhost:{port}/");
+        let client = GUARDED.as_ref().unwrap();
+        assert!(client.get(url).send().await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_server_of_the_listeners_own_answers_and_may_redirect_on_its_host() {
+        let (port, _) = serve(picture()).await;
+        let (front, _) = serve(moved(&format!("http://127.0.0.1:{port}/"))).await;
+        trust(&format!("http://127.0.0.1:{front}/music/"));
+        let address = format!("http://127.0.0.1:{front}/cover");
+        assert_eq!(get(&address, TIMEOUT).await.unwrap(), b"image");
+        // the other port was only reached through the server
+        let address = format!("http://127.0.0.1:{port}/");
+        assert!(get(&address, TIMEOUT).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_trusted_server_cannot_redirect_to_another_private_host() {
+        let (port, hits) = serve(picture()).await;
+        let (front, _) = serve(moved(&format!("http://localhost:{port}/"))).await;
+        trust(&format!("http://127.0.0.1:{front}"));
+        let address = format!("http://127.0.0.1:{front}/cover");
+        assert!(get(&address, TIMEOUT).await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_picture_from_another_listener_is_a_public_https_one() {
+        trust("https://music.example.net");
+        for open in [
+            "https://i.scdn.co/image/ab67616d00001e02",
+            "https://1.1.1.1/cover.jpg",
+        ] {
+            assert!(accepts(open), "{open}");
+        }
+        for shut in [
+            "http://i.scdn.co/image/ab67616d00001e02",
+            r"file://\\203.0.113.7\share\cover.png",
+            "file:///etc/passwd",
+            "https://192.168.1.1/",
+            "https://[fd00::1]/",
+            "https://localhost./",
+            "https://music.example.net/rest/deletePlaylist?id=1",
+            "/cover.png",
+            "",
+        ] {
+            assert!(!accepts(shut), "{shut}");
+        }
+    }
+
+    #[test]
+    fn private_addresses_are_told_from_public_ones() {
+        for public in [
+            "8.8.8.8",
+            "172.32.0.1",
+            "198.18.0.7",
+            "2606:4700::1111",
+            "::ffff:8.8.8.8",
+            "64:ff9b::808:808",
+        ] {
+            assert!(is_public(public.parse().unwrap()), "{public}");
+        }
+        for private in [
+            "0.0.0.0",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.168.1.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:192.168.1.1",
+            "64:ff9b::a00:1",
+            "2002:c0a8:101::1",
+        ] {
+            assert!(!is_public(private.parse().unwrap()), "{private}");
+        }
+    }
+
+    #[test]
+    fn a_proxy_is_known_by_its_host() {
+        assert_eq!(proxy_host("LocalHost:7890").as_deref(), Some("localhost"));
+        assert_eq!(
+            proxy_host("socks5://me:secret@proxy.lan:1080").as_deref(),
+            Some("proxy.lan")
+        );
+    }
+}

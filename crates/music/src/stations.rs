@@ -1,10 +1,84 @@
 //! Lists of internet radio stations as other players share them, `.m3u` and `.pls` files, and
-//! what a station says it plays.
+//! what a station says it plays. It also tells a station the listener picked from one another
+//! listener shared, which may not reach into this listener's network.
 
-use crate::{RadioStation, StationDraft, Track};
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
+
+use anyhow::{Context as _, Result};
+use reqwest::{Client, Url};
+use sound::radio::{self, Fence, Tuned};
+
+use crate::picture::{self, PublicOnly};
+use crate::{RadioStation, StationDraft, Track, tls};
 
 /// What a station's note puts between the artist and the title, by the convention most follow.
 const ARTIST_TITLE: &str = " - ";
+/// The last part of names that only mean something on a home or office network.
+const HOME_NAMES: [&str; 7] = [
+    "arpa",
+    "home",
+    "internal",
+    "lan",
+    "local",
+    "localdomain",
+    "localhost",
+];
+
+/// The addresses of the stations other listeners shared since the app started.
+static SHARED: LazyLock<RwLock<HashSet<String>>> = LazyLock::new(RwLock::default);
+/// What every shared station plays behind. `None` when it cannot be built, and then none plays.
+static FENCE: LazyLock<Option<Fence>> = LazyLock::new(|| {
+    Fence::new(
+        tls::preconfigure(Client::builder()),
+        Arc::new(PublicOnly),
+        picture::is_foreign,
+    )
+    .inspect_err(|error| log::error!("stations: {error:#}"))
+    .ok()
+});
+
+/// Whether the station at `address` can play for people elsewhere. One on this machine, on the
+/// network around it or on a server the listener signed in to cannot.
+pub fn is_open(address: &str) -> bool {
+    let address = address.trim();
+    address.len() <= picture::LONGEST
+        && Url::parse(address).is_ok_and(|url| {
+            let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+            let home = match host.rsplit_once('.') {
+                Some((_, last)) => HOME_NAMES.contains(&last),
+                None => !host.starts_with('['),
+            };
+            !home && picture::is_foreign(&url)
+        })
+}
+
+/// Notes that another listener shared the station at `address`, so [`tune`] keeps it to public
+/// addresses until the app closes, even when the listener keeps the same station.
+pub fn note_shared(address: &str) {
+    SHARED
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(address.trim().to_owned());
+}
+
+/// Tunes in to the station at `address`, which is held to public addresses when another listener
+/// shared it.
+pub async fn tune(address: &str) -> Result<Tuned> {
+    let shared = SHARED
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(address.trim());
+    let fence = match shared {
+        true => Some(
+            FENCE
+                .as_ref()
+                .context("cannot play a shared station safely")?,
+        ),
+        false => None,
+    };
+    radio::tune(address, fence).await
+}
 
 /// The stations an `.m3u`, `.m3u8` or `.pls` file lists. An `#EXTINF` line names the stream
 /// after it and may carry its logo as `tvg-logo`, and a `.pls` file names each `FileN` with
@@ -130,7 +204,7 @@ fn read_pls(text: &str) -> Vec<StationDraft> {
 }
 
 /// Whether `address` is on the web, the only kind a station streams from or has a website at.
-pub(crate) fn on_web(address: &str) -> bool {
+pub fn on_web(address: &str) -> bool {
     let lower = address.to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
 }
@@ -168,4 +242,115 @@ fn attribute(attributes: &str, key: &str) -> Option<String> {
     let rest = &attributes[start..];
     let value = &rest[..rest.find('"')?];
     (!value.is_empty()).then(|| value.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use reqwest::dns::{Name, Resolve, Resolving};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[test]
+    fn only_a_station_on_the_web_is_open_to_others() {
+        for open in [
+            "http://ice1.somafm.com/groovesalad-128-mp3",
+            " https://1.1.1.1:8000/live ",
+            "http://[2606:4700::1111]/live",
+        ] {
+            assert!(is_open(open), "{open}");
+        }
+        for shut in [
+            "http://127.0.0.1:8000/",
+            "http://192.168.1.1/reboot",
+            "http://[fd00::1]/",
+            "http://localhost:631/",
+            "http://nas:8000/live",
+            "http://radio.lan/live",
+            "http://radio.home.arpa./live",
+            "file:///etc/passwd",
+            "",
+        ] {
+            assert!(!is_open(shut), "{shut}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shared_station_never_reaches_this_machine() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}/live", listener.local_addr().unwrap());
+        note_shared(&address);
+        assert!(tune(&address).await.is_err());
+        let asked = tokio::time::timeout(Duration::from_millis(200), listener.accept());
+        assert!(asked.await.is_err());
+    }
+
+    /// Resolves every name to this machine.
+    struct Here;
+
+    impl Resolve for Here {
+        fn resolve(&self, _: Name) -> Resolving {
+            let here = SocketAddr::from(([127, 0, 0, 1], 0));
+            Box::pin(async move { Ok(Box::new(std::iter::once(here)) as _) })
+        }
+    }
+
+    /// Serves a redirect at `/moved` and a playlist everywhere else, both naming `inside.test`, and
+    /// keeps the first line of every request.
+    async fn serve() -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0; 2048];
+                let read = stream.read(&mut request).await.unwrap_or_default();
+                let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                let line = request.lines().next().unwrap_or_default().to_owned();
+                let inside = format!("http://inside.test:{port}/secret");
+                let (head, body) = match line.contains("/moved") {
+                    true => (format!("302 Found\r\nLocation: {inside}"), String::new()),
+                    false => ("200 OK\r\nContent-Type: audio/x-mpegurl".to_owned(), inside),
+                };
+                let length = body.len();
+                let answer = format!(
+                    "HTTP/1.1 {head}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+                );
+                seen.lock().unwrap().push(line);
+                stream.write_all(answer.as_bytes()).await.ok();
+            }
+        });
+        (port, asked)
+    }
+
+    /// A station can point elsewhere by a redirect or a playlist, and neither leads past the fence.
+    #[tokio::test]
+    async fn a_fenced_station_leads_nowhere_the_fence_forbids() {
+        let (port, asked) = serve().await;
+        let fence = Fence::new(
+            tls::preconfigure(Client::builder()),
+            Arc::new(Here),
+            |url| url.host_str() == Some("outside.test"),
+        )
+        .unwrap();
+        for (host, path) in [
+            ("inside.test", "secret"),
+            ("outside.test", "moved"),
+            ("outside.test", "list.m3u"),
+        ] {
+            let address = format!("http://{host}:{port}/{path}");
+            assert!(
+                radio::tune(&address, Some(&fence)).await.is_err(),
+                "{address}"
+            );
+        }
+        let asked = asked.lock().unwrap();
+        assert_eq!(*asked, ["GET /moved HTTP/1.1", "GET /list.m3u HTTP/1.1"]);
+    }
 }

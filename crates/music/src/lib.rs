@@ -18,6 +18,7 @@ mod item_id;
 pub mod link;
 mod models;
 pub mod order;
+pub mod picture;
 pub mod potoken;
 pub mod progress;
 mod redact;

@@ -442,22 +442,9 @@ impl ArtworkSearch {
     /// The bytes behind a provider's cover url. Every error drops the url, so the credentials in
     /// it never reach a log.
     async fn fetch(&self, source: &str) -> Result<Vec<u8>> {
-        let picture = self
-            .http
-            .get(source)
-            .timeout(UPLOAD_TIMEOUT)
-            .send()
+        music::picture::get(source, UPLOAD_TIMEOUT)
             .await
-            .map_err(reqwest::Error::without_url)
-            .context("cannot reach the cover")?
-            .error_for_status()
-            .map_err(reqwest::Error::without_url)
-            .context("cannot fetch the cover")?
-            .bytes()
-            .await
-            .map_err(reqwest::Error::without_url)
-            .context("cannot read the cover")?;
-        Ok(picture.to_vec())
+            .context("cannot fetch the cover")
     }
 
     /// One page of results for the artist and `name`. Deezer reports a refused search, such as
