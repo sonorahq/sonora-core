@@ -1,6 +1,7 @@
 //! Fetches the pictures Sonora draws. An address can come from a stranger in a session or from a
 //! server's answer, so a request reaches the local network only on a server the listener signed in to.
 
+use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
@@ -18,6 +19,8 @@ use crate::tls;
 const REDIRECTS: usize = 10;
 /// The longest address taken from another listener, the same as the session server's limit.
 pub(crate) const LONGEST: usize = 2048;
+/// How long this machine may take to look a name up before the proxy is left to do it.
+const LOOKUP: Duration = Duration::from_secs(3);
 /// The variables reqwest reads a proxy from.
 const PROXY_VARIABLES: [&str; 6] = [
     "HTTP_PROXY",
@@ -30,6 +33,8 @@ const PROXY_VARIABLES: [&str; 6] = [
 
 /// The origins of the servers the listener signed in to.
 static SERVERS: RwLock<Vec<String>> = RwLock::new(Vec::new());
+/// The hosts of the pictures somebody else picked.
+static DISTRUSTED: LazyLock<RwLock<HashSet<String>>> = LazyLock::new(RwLock::default);
 /// The hosts of the proxies the environment names, in lower case.
 static PROXIES: LazyLock<Vec<String>> = LazyLock::new(|| {
     PROXY_VARIABLES
@@ -97,6 +102,30 @@ pub fn trust(server: &str) {
     }
 }
 
+/// Notes that somebody else picked the picture at `address`. A proxy looks names up itself, so
+/// behind one the names of such a host are looked up here first. Pictures from a provider are spared
+/// that, since some networks answer the names of the services they block with private addresses.
+pub fn distrust(address: &str) {
+    if let Some(host) = host_of(address)
+        && !is_distrusted(address)
+    {
+        DISTRUSTED
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(host);
+    }
+}
+
+/// Whether [`distrust`] was told of the host of `address`.
+pub fn is_distrusted(address: &str) -> bool {
+    host_of(address).is_some_and(|host| {
+        DISTRUSTED
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&host)
+    })
+}
+
 /// Whether a picture address another listener sent may be used at all. It has to be a short https
 /// one that names neither a private address nor a server of this listener's own.
 pub fn accepts(address: &str) -> bool {
@@ -123,17 +152,33 @@ pub async fn get(address: &str, timeout: Duration) -> Result<Vec<u8>> {
 
 /// Sends `request`, checking every address on the way. Only a GET or HEAD follows redirects. A failed
 /// exchange is a `reqwest::Error` at the root of the error, without the address.
-pub async fn send(mut request: Request) -> Result<Response> {
+pub async fn send(request: Request) -> Result<Response> {
+    let strict = is_distrusted(request.url().as_str());
+    follow(request, OPEN.as_ref(), GUARDED.as_ref(), strict).await
+}
+
+/// Sends `request` and follows its redirects, through `open` to the listener's own servers and
+/// through `guarded` to anywhere else. Without `open` the listener's own servers are refused. With
+/// `strict` every name is looked up here before a proxy is asked for it.
+pub(crate) async fn follow(
+    mut request: Request,
+    open: Option<&Client>,
+    guarded: Option<&Client>,
+    mut strict: bool,
+) -> Result<Response> {
     let mut trusted = is_trusted(&origin(request.url()));
     for _ in 0..=REDIRECTS {
         let client = match trusted {
-            true => OPEN.as_ref(),
+            true => open,
             false => {
                 check(request.url())?;
-                GUARDED.as_ref()
+                if strict && !PROXIES.is_empty() {
+                    check_name(request.url()).await?;
+                }
+                guarded
             }
         }
-        .context("cannot fetch pictures safely")?;
+        .context("the address cannot be reached safely")?;
         let from = request.url().clone();
         let again = request
             .try_clone()
@@ -146,8 +191,11 @@ pub async fn send(mut request: Request) -> Result<Response> {
             return Ok(answer);
         };
         // a server moving a picture to another port or to https on its own host stays trusted
-        trusted =
+        let own =
             is_trusted(&origin(&to)) || trusted && on_web(&to) && to.host_str() == from.host_str();
+        // where a server of the listener's own sends a picture is the server's pick
+        strict |= trusted && !own;
+        trusted = own;
         if origin(&to) != origin(&from) {
             next.headers_mut().remove(AUTHORIZATION);
             next.headers_mut().remove(COOKIE);
@@ -155,7 +203,7 @@ pub async fn send(mut request: Request) -> Result<Response> {
         *next.url_mut() = to;
         request = next;
     }
-    bail!("the picture redirects too often")
+    bail!("the address redirects too often")
 }
 
 /// Where `answer` sends a request for `from`, or `None` when it is the final one.
@@ -176,7 +224,7 @@ fn redirect(from: &Url, answer: &Response) -> Option<Url> {
 /// other name resolves to is left to [`PublicOnly`].
 fn check(url: &Url) -> Result<()> {
     if !on_web(url) {
-        bail!("the picture is not on the web");
+        bail!("the address is not on the web");
     }
     let host = url.host_str().unwrap_or_default().trim_end_matches('.');
     let public = match host.trim_matches(['[', ']']).parse::<IpAddr>() {
@@ -184,9 +232,27 @@ fn check(url: &Url) -> Result<()> {
         Err(_) => host != "localhost" && !host.ends_with(".localhost") && !names_proxy(host),
     };
     if !public {
-        bail!("the picture is on a private address");
+        bail!("the address is private");
     }
     Ok(())
+}
+
+/// Refuses a name this machine resolves to a private address, for a request a proxy would look up
+/// instead of [`PublicOnly`]. A name only the proxy can look up passes.
+async fn check_name(url: &Url) -> Result<()> {
+    let host = url.host_str().unwrap_or_default();
+    let found = tokio::time::timeout(LOOKUP, tokio::net::lookup_host((host, 0))).await;
+    if let Ok(Ok(mut found)) = found
+        && found.any(|address| !is_public(address.ip()))
+    {
+        bail!("the host has a private address");
+    }
+    Ok(())
+}
+
+/// The host `address` names, in lower case.
+fn host_of(address: &str) -> Option<String> {
+    Some(Url::parse(address).ok()?.host_str()?.to_ascii_lowercase())
 }
 
 /// Whether `url` is on the web and names neither a private address nor a server of the listener's
@@ -321,6 +387,23 @@ mod tests {
         let client = GUARDED.as_ref().unwrap();
         assert!(client.get(url).send().await.is_err());
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// A proxy looks a name up itself, so a name somebody else picked is looked up here first.
+    #[tokio::test]
+    async fn a_private_name_is_told_before_a_proxy_is_asked() {
+        let url = |address: &str| Url::parse(address).unwrap();
+        assert!(check_name(&url("http://localhost/")).await.is_err());
+        assert!(check_name(&url("http://1.1.1.1/")).await.is_ok());
+        assert!(check_name(&url("http://nowhere.invalid/")).await.is_ok());
+    }
+
+    #[test]
+    fn a_host_is_distrusted_whatever_the_picture() {
+        assert!(!is_distrusted("https://pictures.example/a"));
+        distrust("https://Pictures.example/a");
+        assert!(is_distrusted("https://pictures.example/b?size=300"));
+        assert!(!is_distrusted("https://i.scdn.co/image/a"));
     }
 
     #[tokio::test]

@@ -144,6 +144,11 @@ impl Reply {
         };
         for member in members.into_iter().flatten() {
             member.image.take_if(|image| !picture::accepts(image));
+            member
+                .image
+                .as_deref()
+                .into_iter()
+                .for_each(picture::distrust);
         }
         let Some(state) = state else {
             return self;
@@ -151,6 +156,11 @@ impl Reply {
         state.keep_open();
         for Carried { track, .. } in state.track.iter_mut().chain(&mut state.upcoming) {
             track.cover.take_if(|cover| !picture::accepts(cover));
+            track
+                .cover
+                .as_deref()
+                .into_iter()
+                .for_each(picture::distrust);
             // no app shares who added a track, and it would carry one more picture
             track.meta.edit(|meta| meta.added_by = None);
         }

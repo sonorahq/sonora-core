@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use music::connect::{QueuedTrack, Repeat, Shuffle};
-use music::{ArtistRef, ItemId, ReleaseDate, Track, TrackId, TrackMeta};
+use music::{ArtistRef, ItemId, ReleaseDate, Track, TrackId, TrackMeta, picture, stations};
 use serde::{Deserialize, Serialize};
 
 use crate::origin::Provenance;
@@ -109,6 +109,10 @@ pub struct Stub {
     /// restart counts it once in the collection.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub replay: bool,
+    /// Whether another listener picked the station or the cover, which holds both to public
+    /// addresses after a restart too.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
 }
 
 impl<O> Default for Resume<O> {
@@ -275,7 +279,11 @@ impl<O> Taken<O> {
 }
 
 fn stub(track: &Track) -> Option<Stub> {
+    let station = track.id.as_ref().and_then(TrackId::station);
+    let cover = track.cover.as_deref();
     Some(Stub {
+        shared: station.is_some_and(stations::is_shared)
+            || cover.is_some_and(picture::is_distrusted),
         id: track.id.clone()?,
         name: track.name.clone(),
         artists: track.artists.clone(),
@@ -297,6 +305,16 @@ fn stub(track: &Track) -> Option<Stub> {
 }
 
 fn hydrate(stub: Stub) -> Track {
+    if stub.shared {
+        stub.id
+            .station()
+            .into_iter()
+            .for_each(stations::note_shared);
+        stub.cover
+            .as_deref()
+            .into_iter()
+            .for_each(picture::distrust);
+    }
     Track {
         id: Some(stub.id),
         name: stub.name,
@@ -1828,10 +1846,10 @@ mod tests {
     use std::time::Duration;
 
     use music::connect::Shuffle;
-    use music::{ArtistRef, ItemId, Track, TrackId};
+    use music::{ArtistRef, ItemId, Track, TrackId, picture, stations};
 
     use super::{
-        Entry, Order, QueuePlacement, QueuePosition, gap_target, hydrate, in_order, local,
+        Entry, Order, QueuePlacement, QueuePosition, Stub, gap_target, hydrate, in_order, local,
         move_item, record, restore, scramble, select_past, select_upcoming, sift, stub, trim,
     };
 
@@ -2393,6 +2411,38 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    /// What keeps a stranger's station off this network only lives in memory, so the saved queue
+    /// carries it over a restart.
+    #[test]
+    fn a_restart_remembers_what_another_listener_shared() {
+        let track = |station: &str, cover: &str| Track {
+            id: Some(TrackId::Station(station.into())),
+            cover: Some(cover.into()),
+            ..Track::default()
+        };
+        let own = stub(&track("http://own.example/live", "https://own.example/a")).unwrap();
+        assert!(!own.shared);
+        stations::note_shared("http://shared.example/live");
+        let kept = stub(&track(
+            "http://shared.example/live",
+            "https://own.example/a",
+        ))
+        .unwrap();
+        assert!(kept.shared);
+
+        let kept = Stub {
+            id: TrackId::Station("http://restored.example/live".into()),
+            cover: Some("https://restored.example/a".into()),
+            ..kept
+        };
+        let text = serde_json::to_string(&kept).unwrap();
+        hydrate(serde_json::from_str(&text).unwrap());
+        assert!(stations::is_shared("http://restored.example/live"));
+        assert!(picture::is_distrusted("https://restored.example/b"));
+        hydrate(own);
+        assert!(!stations::is_shared("http://own.example/live"));
     }
 
     #[test]

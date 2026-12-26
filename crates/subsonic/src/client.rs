@@ -914,7 +914,12 @@ impl SubsonicClient {
                 .is_some_and(|rest| rest.starts_with('/'))
         };
         match image.filter(|url| music::stations::on_web(url)) {
-            Some(url) if art.is_none() || here(url) => Some(url.to_owned()),
+            Some(url) if art.is_none() || here(url) => {
+                if !here(url) {
+                    music::picture::distrust(url);
+                }
+                Some(url.to_owned())
+            }
             _ => self.cover_url(art.unwrap_or(fallback), size),
         }
     }

@@ -5,7 +5,8 @@
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
+use reqwest::redirect::Policy;
 use reqwest::{Client, Url};
 use sound::radio::{self, Fence, Tuned};
 
@@ -27,15 +28,15 @@ const HOME_NAMES: [&str; 7] = [
 
 /// The addresses of the stations other listeners shared since the app started.
 static SHARED: LazyLock<RwLock<HashSet<String>>> = LazyLock::new(RwLock::default);
-/// What every shared station plays behind. `None` when it cannot be built, and then none plays.
-static FENCE: LazyLock<Option<Fence>> = LazyLock::new(|| {
-    Fence::new(
-        tls::preconfigure(Client::builder()),
-        Arc::new(PublicOnly),
-        picture::is_foreign,
-    )
-    .inspect_err(|error| log::error!("stations: {error:#}"))
-    .ok()
+/// Connects only to public addresses. `None` when it cannot be built, and then no shared station
+/// plays.
+static GUARDED: LazyLock<Option<Client>> = LazyLock::new(|| {
+    radio::patient(tls::preconfigure(Client::builder()))
+        .redirect(Policy::none())
+        .dns_resolver(Arc::new(PublicOnly))
+        .build()
+        .inspect_err(|error| log::error!("stations: cannot build the client: {error}"))
+        .ok()
 });
 
 /// Whether the station at `address` can play for people elsewhere. One on this machine, on the
@@ -62,19 +63,19 @@ pub fn note_shared(address: &str) {
         .insert(address.trim().to_owned());
 }
 
+/// Whether another listener shared the station at `address`.
+pub fn is_shared(address: &str) -> bool {
+    SHARED
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(address.trim())
+}
+
 /// Tunes in to the station at `address`, which is held to public addresses when another listener
 /// shared it.
 pub async fn tune(address: &str) -> Result<Tuned> {
-    let shared = SHARED
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .contains(address.trim());
-    let fence = match shared {
-        true => Some(
-            FENCE
-                .as_ref()
-                .context("cannot play a shared station safely")?,
-        ),
+    let fence: Option<Fence> = match is_shared(address) {
+        true => Some(|request| Box::pin(picture::follow(request, None, GUARDED.as_ref(), true))),
         false => None,
     };
     radio::tune(address, fence).await
@@ -290,6 +291,15 @@ mod tests {
         assert!(asked.await.is_err());
     }
 
+    /// The client of a shared station, for which every name leads to this machine.
+    static OUTSIDE: LazyLock<Option<Client>> = LazyLock::new(|| {
+        tls::preconfigure(Client::builder())
+            .redirect(Policy::none())
+            .dns_resolver(Arc::new(Here))
+            .build()
+            .ok()
+    });
+
     /// Resolves every name to this machine.
     struct Here;
 
@@ -300,8 +310,8 @@ mod tests {
         }
     }
 
-    /// Serves a redirect at `/moved` and a playlist everywhere else, both naming `inside.test`, and
-    /// keeps the first line of every request.
+    /// Serves a redirect at `/moved` and a playlist everywhere else, both naming a private
+    /// address, and keeps the first line of every request.
     async fn serve() -> (u16, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -313,7 +323,7 @@ mod tests {
                 let read = stream.read(&mut request).await.unwrap_or_default();
                 let request = String::from_utf8_lossy(&request[..read]).into_owned();
                 let line = request.lines().next().unwrap_or_default().to_owned();
-                let inside = format!("http://inside.test:{port}/secret");
+                let inside = format!("http://127.0.0.1:{port}/secret");
                 let (head, body) = match line.contains("/moved") {
                     true => (format!("302 Found\r\nLocation: {inside}"), String::new()),
                     false => ("200 OK\r\nContent-Type: audio/x-mpegurl".to_owned(), inside),
@@ -333,20 +343,16 @@ mod tests {
     #[tokio::test]
     async fn a_fenced_station_leads_nowhere_the_fence_forbids() {
         let (port, asked) = serve().await;
-        let fence = Fence::new(
-            tls::preconfigure(Client::builder()),
-            Arc::new(Here),
-            |url| url.host_str() == Some("outside.test"),
-        )
-        .unwrap();
+        let fence: Fence =
+            |request| Box::pin(picture::follow(request, None, OUTSIDE.as_ref(), true));
         for (host, path) in [
-            ("inside.test", "secret"),
+            ("127.0.0.1", "secret"),
             ("outside.test", "moved"),
             ("outside.test", "list.m3u"),
         ] {
             let address = format!("http://{host}:{port}/{path}");
             assert!(
-                radio::tune(&address, Some(&fence)).await.is_err(),
+                radio::tune(&address, Some(fence)).await.is_err(),
                 "{address}"
             );
         }
