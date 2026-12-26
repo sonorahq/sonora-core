@@ -80,6 +80,9 @@ pub struct Item {
     pub media: Vec<Media>,
     #[serde(rename = "Format")]
     pub format: Vec<Tag>,
+    /// What else an album is beside its format, such as a compilation or a live album.
+    #[serde(rename = "Subformat")]
+    pub subformat: Vec<Tag>,
     /// The broad genres of an artist or an album.
     #[serde(rename = "Genre")]
     pub genre: Vec<Tag>,
