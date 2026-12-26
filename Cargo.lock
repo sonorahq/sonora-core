@@ -363,7 +363,7 @@ dependencies = [
  "bitflags",
  "cexpr",
  "clang-sys",
- "itertools 0.13.0",
+ "itertools",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -1704,15 +1704,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "itertools"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
-dependencies = [
- "either",
-]
-
-[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2876,7 +2867,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -3916,7 +3907,7 @@ dependencies = [
 [[package]]
 name = "spotiffi"
 version = "0.1.0"
-source = "git+https://github.com/sonorahq/spotiffi?rev=d0c63cfc24ceb468b56283e24fe16e2808450096#d0c63cfc24ceb468b56283e24fe16e2808450096"
+source = "git+https://github.com/sonorahq/spotiffi?rev=bedb3f0276a5929602a97b0b2d070b9a1e11b53f#bedb3f0276a5929602a97b0b2d070b9a1e11b53f"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4292,7 +4283,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
