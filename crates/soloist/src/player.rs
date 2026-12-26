@@ -144,6 +144,7 @@ async fn drive(
     let mut writing: Option<Writing> = None;
     let mut jam = bridge.jam();
     jam.mark_changed();
+    let mut controls = bridge.jam_controls();
     let current = Arc::new(AtomicU64::new(0));
     let mut ticks = tokio::time::interval(interval);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -164,6 +165,7 @@ async fn drive(
                 let joined = *jam.borrow_and_update();
                 desk.set_jam(joined);
             }
+            Some(command) = controls.recv() => desk.control(command),
             Ok(()) = launches.changed() => reconnect = Some(Duration::ZERO),
             opened = ready(&mut opening) => {
                 opening = None;
