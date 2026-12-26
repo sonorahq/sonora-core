@@ -1334,6 +1334,9 @@ impl LyricsLane {
 #[serde(default)]
 pub struct RomanizedText {
     pub text: String,
+    /// The parts of `text` in order and when each is sung, for a line whose own words are timed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<Vec<LyricsWord>>,
     pub writing_system: WritingSystem,
 }
 

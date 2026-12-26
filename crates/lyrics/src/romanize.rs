@@ -4,7 +4,7 @@ use deunicode::deunicode_char;
 use pinyin::ToPinyin as _;
 use unicode_normalization::char::is_combining_mark;
 
-use music::{Lyrics, LyricsHit, LyricsLine, RomanizedText, WritingSystem};
+use music::{Lyrics, LyricsHit, LyricsLane, LyricsLine, LyricsWord, RomanizedText, WritingSystem};
 
 use super::japanese::Readings;
 
@@ -31,6 +31,83 @@ impl Scripts {
 impl FromIterator<WritingSystem> for Scripts {
     fn from_iter<I: IntoIterator<Item = WritingSystem>>(systems: I) -> Self {
         Self(systems.into_iter().fold(0, |set, system| set | bit(system)))
+    }
+}
+
+/// How a listener reads lyrics that have a romanization.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reading {
+    /// The writing systems shown with their romanization.
+    pub scripts: Scripts,
+    /// Whether the romanization is the main line and the original text stands under it.
+    pub romanized_first: bool,
+}
+
+/// One text of a line and, where the source times them, when its words are sung.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wording<'a> {
+    pub text: &'a str,
+    pub words: Option<&'a [LyricsWord]>,
+}
+
+/// The texts of a line in the order they are read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stacked<'a> {
+    pub main: Wording<'a>,
+    /// The other text, for a line with a romanization the listener reads.
+    pub under: Option<Wording<'a>>,
+}
+
+impl Reading {
+    pub fn line(self, line: &LyricsLine) -> Stacked<'_> {
+        self.stack(&line.text, line.words.as_deref(), line.romanized.as_ref())
+    }
+
+    pub fn lane(self, lane: &LyricsLane) -> Stacked<'_> {
+        self.stack(&lane.text, lane.words.as_deref(), lane.romanized.as_ref())
+    }
+
+    /// The lines of unsynced lyrics, each with its line of the romanization.
+    pub fn plain<'a>(
+        self,
+        text: &'a str,
+        romanized: Option<&'a RomanizedText>,
+    ) -> impl Iterator<Item = Stacked<'a>> {
+        let mut readings = romanized
+            .filter(|romanized| self.scripts.contains(romanized.writing_system))
+            .map_or("", |romanized| romanized.text.as_str())
+            .lines();
+        let bare = |text| Wording { text, words: None };
+        text.lines()
+            .map(move |line| self.order(bare(line), readings.next().map(bare)))
+    }
+
+    fn stack<'a>(
+        self,
+        text: &'a str,
+        words: Option<&'a [LyricsWord]>,
+        romanized: Option<&'a RomanizedText>,
+    ) -> Stacked<'a> {
+        let romanized = romanized
+            .filter(|romanized| self.scripts.contains(romanized.writing_system))
+            .map(|romanized| Wording {
+                text: &romanized.text,
+                words: romanized.words.as_deref(),
+            });
+        self.order(Wording { text, words }, romanized)
+    }
+
+    fn order<'a>(self, original: Wording<'a>, romanized: Option<Wording<'a>>) -> Stacked<'a> {
+        match romanized.filter(|romanized| !romanized.text.is_empty()) {
+            Some(romanized) if self.romanized_first => Stacked {
+                main: romanized,
+                under: Some(original),
+            },
+            romanized => Stacked {
+                main: original,
+                under: romanized,
+            },
+        }
     }
 }
 
@@ -78,10 +155,10 @@ impl Romanizer {
                 let mut fresh = lines.to_vec();
                 let mut gained = false;
                 for line in &mut fresh {
-                    line.romanized = self.line(&line.text, system);
+                    line.romanized = self.sung(&line.text, line.words.as_deref(), system);
                     gained |= line.romanized.is_some();
                     for lane in &mut line.secondary {
-                        lane.romanized = self.line(&lane.text, system);
+                        lane.romanized = self.sung(&lane.text, lane.words.as_deref(), system);
                         gained |= lane.romanized.is_some();
                     }
                 }
@@ -107,8 +184,34 @@ impl Romanizer {
                 .map(Option::unwrap_or_default)
                 .collect::<Vec<_>>()
                 .join("\n"),
+            words: None,
             writing_system: system,
         })
+    }
+
+    /// The romanization of a synced line, timed by the line's own `words` where it has any.
+    fn sung(
+        &mut self,
+        text: &str,
+        words: Option<&[LyricsWord]>,
+        system: WritingSystem,
+    ) -> Option<RomanizedText> {
+        let mut romanized = self.line(text, system)?;
+        romanized.words = words.and_then(|words| {
+            let alone = words
+                .iter()
+                .filter(|word| !word.text.trim().is_empty())
+                .map(|word| {
+                    let read = self.line(&word.text, system);
+                    (
+                        word,
+                        read.map_or_else(|| tidy(&word.text), |read| read.text),
+                    )
+                })
+                .collect::<Vec<_>>();
+            timed(&romanized.text, &alone)
+        });
+        Some(romanized)
     }
 
     /// The writing system of a sheet's texts, when it is one of the scripts.
@@ -175,8 +278,116 @@ fn convert(text: &str, system: WritingSystem, readings: &mut Readings) -> Option
     let romanized = tidy(&romanized);
     (!romanized.is_empty() && romanized != tidy(text)).then_some(RomanizedText {
         text: romanized,
+        words: None,
         writing_system: system,
     })
+}
+
+/// Splits the romanization `text` of a line into parts sung with the line's own words, given with
+/// what each reads as on its own. A word can read differently inside its line, so the two spellings
+/// are aligned and a word starts where the letters around its start are. A word left with no letters
+/// gives its time to the part before it.
+fn timed(text: &str, words: &[(&LyricsWord, String)]) -> Option<Vec<LyricsWord>> {
+    let letters = |text: &str| -> Vec<char> {
+        text.chars()
+            .filter(|letter| !letter.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let mut alone = Vec::new();
+    let mut starts = Vec::with_capacity(words.len());
+    for (_, read) in words {
+        starts.push(alone.len());
+        alone.extend(letters(read));
+    }
+    // the letters of `text`, each with the byte it starts at
+    let places = text
+        .char_indices()
+        .filter(|(_, letter)| !letter.is_whitespace())
+        .flat_map(|(at, letter)| letter.to_lowercase().map(move |letter| (at, letter)))
+        .collect::<Vec<_>>();
+    let whole = places.iter().map(|(_, letter)| *letter).collect::<Vec<_>>();
+    let shared = shared_letters(&alone, &whole);
+    let cuts = starts
+        .iter()
+        .map(|&start| match start {
+            0 => 0,
+            _ => {
+                let cut = carried(start, &shared, alone.len(), whole.len());
+                places.get(cut).map_or(text.len(), |(at, _)| *at)
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let mut parts: Vec<LyricsWord> = Vec::with_capacity(words.len());
+    let mut opening = None;
+    for (index, (word, _)) in words.iter().enumerate() {
+        let end = cuts.get(index + 1).copied().unwrap_or(text.len());
+        let part = &text[cuts[index]..end];
+        match (part.is_empty(), parts.last_mut()) {
+            (true, Some(last)) => last.end = last.end.max(word.end),
+            (true, None) => opening = opening.or(Some(word.start)),
+            (false, _) => parts.push(LyricsWord {
+                start: opening.take().unwrap_or(word.start),
+                end: word.end,
+                text: part.to_owned(),
+            }),
+        }
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// The letters `from` and `to` share in the cheapest way to edit one into the other, as pairs of
+/// their places in order.
+fn shared_letters(from: &[char], to: &[char]) -> Vec<(usize, usize)> {
+    let width = to.len() + 1;
+    // costs[i * width + j] is the price of editing `from[i..]` into `to[j..]`
+    let mut costs = vec![0usize; (from.len() + 1) * width];
+    let at = |i: usize, j: usize| i * width + j;
+    for i in (0..=from.len()).rev() {
+        for j in (0..=to.len()).rev() {
+            costs[at(i, j)] = match (from.get(i), to.get(j)) {
+                (Some(left), Some(right)) => {
+                    let kept = costs[at(i + 1, j + 1)] + usize::from(left != right);
+                    kept.min(costs[at(i + 1, j)] + 1)
+                        .min(costs[at(i, j + 1)] + 1)
+                }
+                _ => from.len() - i + to.len() - j,
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    let mut shared = Vec::new();
+    while i < from.len() && j < to.len() {
+        let cost = costs[at(i, j)];
+        if from[i] == to[j] && cost == costs[at(i + 1, j + 1)] {
+            shared.push((i, j));
+            (i, j) = (i + 1, j + 1);
+        } else if cost == costs[at(i + 1, j + 1)] + 1 {
+            (i, j) = (i + 1, j + 1);
+        } else if cost == costs[at(i + 1, j)] + 1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    shared
+}
+
+/// Where the place `at` of one spelling, `from` letters long, falls in the other, `to` letters
+/// long: at its own letter where they share it, else in proportion between the shared letters
+/// around it.
+fn carried(at: usize, shared: &[(usize, usize)], from: usize, to: usize) -> usize {
+    let next = shared.partition_point(|&(place, _)| place < at);
+    let (left, near) = match next.checked_sub(1) {
+        Some(before) => (shared[before].0 + 1, shared[before].1 + 1),
+        None => (0, 0),
+    };
+    let (right, far) = shared.get(next).copied().unwrap_or((from, to));
+    match right > left {
+        true => near + ((at - left) * (far - near) + (right - left) / 2) / (right - left),
+        false => far,
+    }
 }
 
 fn system_of(letter: char) -> WritingSystem {
@@ -459,5 +670,106 @@ mod tests {
             .plain("ราคา ฿100")
             .expect("Thai is romanized");
         assert!(romanized.text.ends_with(" ฿100"), "{:?}", romanized.text);
+    }
+
+    /// `text` romanized with its words timed one second each, as the parts of the romanization
+    /// and the second each starts at.
+    fn parts(words: &[&str], system: WritingSystem) -> Vec<(String, u64)> {
+        let timed: Vec<LyricsWord> = words
+            .iter()
+            .zip(0..)
+            .map(|(word, second)| LyricsWord {
+                start: Duration::from_secs(second),
+                end: Duration::from_secs(second + 1),
+                text: (*word).to_owned(),
+            })
+            .collect();
+        let romanized = Romanizer::new(Scripts::ALL)
+            .sung(&words.concat(), Some(&timed), system)
+            .expect("the line is romanized");
+        let parts = romanized.words.expect("the words are timed");
+        assert_eq!(
+            parts
+                .iter()
+                .map(|part| part.text.as_str())
+                .collect::<String>(),
+            romanized.text,
+            "the parts make up the line"
+        );
+        parts
+            .into_iter()
+            .map(|part| (part.text, part.start.as_secs()))
+            .collect()
+    }
+
+    fn told(parts: &[(&str, u64)]) -> Vec<(String, u64)> {
+        parts
+            .iter()
+            .map(|(text, start)| ((*text).to_owned(), *start))
+            .collect()
+    }
+
+    #[test]
+    fn a_romanization_is_sung_with_the_words_it_comes_from() {
+        assert_eq!(
+            parts(&["안녕", "하세요 ", "세계"], WritingSystem::Korean),
+            told(&[("annyeong", 0), ("haseyo ", 1), ("segye", 2)])
+        );
+        assert_eq!(
+            parts(&["你", "好", "，", "世界"], WritingSystem::Chinese),
+            told(&[("nǐ ", 0), ("hǎo", 1), (", ", 2), ("shì jiè", 3)])
+        );
+        assert_eq!(
+            parts(&["こん", "にち", "は", "世", "界"], WritingSystem::Japanese),
+            told(&[("kon", 0), ("nichi", 1), ("wa ", 2), ("se", 3), ("kai", 4)])
+        );
+    }
+
+    /// 今日 reads "kyou" together and "ima" and "hi" apart, so its two parts share the word.
+    #[test]
+    fn a_word_read_together_is_shared_between_its_timed_parts() {
+        let parts = parts(&["今", "日", "も", "君", "と"], WritingSystem::Japanese);
+        assert_eq!(parts.len(), 5, "{parts:?}");
+        assert_eq!(
+            format!("{}{}", parts[0].0, parts[1].0).trim(),
+            "kyou",
+            "{parts:?}"
+        );
+        assert_eq!(parts[3], ("kimi ".to_owned(), 3));
+    }
+
+    #[test]
+    fn a_word_without_letters_gives_its_time_to_the_part_before_it() {
+        let words = [("при", 0), ("ь", 1), ("вет", 2)].map(|(text, second)| LyricsWord {
+            start: Duration::from_secs(second),
+            end: Duration::from_secs(second + 1),
+            text: text.to_owned(),
+        });
+        let read = ["pri", "", "vet"].map(str::to_owned);
+        let alone = words.iter().zip(read).collect::<Vec<_>>();
+        let parts = timed("privet", &alone).expect("the line has letters");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].end, Duration::from_secs(2));
+        assert_eq!(parts[1].start, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_romanization_first_reading_swaps_only_the_scripts_it_shows() {
+        let line = LyricsLine {
+            text: "мир".to_owned(),
+            romanized: convert("мир", WritingSystem::Cyrillic, &mut Readings::default()),
+            ..LyricsLine::default()
+        };
+        let read = |scripts, romanized_first| {
+            let stacked = Reading {
+                scripts,
+                romanized_first,
+            }
+            .line(&line);
+            (stacked.main.text, stacked.under.map(|under| under.text))
+        };
+        assert_eq!(read(Scripts::ALL, false), ("мир", Some("mir")));
+        assert_eq!(read(Scripts::ALL, true), ("mir", Some("мир")));
+        assert_eq!(read(Scripts::NONE, true), ("мир", None));
     }
 }

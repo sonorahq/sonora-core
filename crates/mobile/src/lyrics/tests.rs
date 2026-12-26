@@ -350,7 +350,7 @@ async fn only_the_chosen_writing_systems_are_read_out() {
     );
     let (lyricist, _) = folder.lyricist(&[&lrclib]);
     let reading = async || match lyricist.lookup(query("a"), |_| {}).await.unwrap() {
-        LyricsAnswer::Found { lyrics, .. } => lyrics.lines[0].romanized.clone(),
+        LyricsAnswer::Found { lyrics, .. } => lyrics.lines[0].under.clone().map(|under| under.text),
         _ => panic!("nothing found"),
     };
     assert_eq!(reading().await, None);
@@ -358,6 +358,11 @@ async fn only_the_chosen_writing_systems_are_read_out() {
         .settings
         .romanize(Some(crate::settings::WritingSystem::Greek));
     assert!(reading().await.is_some_and(|text| text.is_ascii()));
+    lyricist.settings.lead_romanized(true);
+    assert_eq!(
+        reading().await.as_deref(),
+        Some("Καλημέρα κόσμε, τραγουδάμε μαζί")
+    );
     lyricist.settings.romanize(None);
     assert_eq!(reading().await, None);
 }

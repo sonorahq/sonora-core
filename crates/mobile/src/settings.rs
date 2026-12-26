@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use lyrics::romanize::Scripts;
+use lyrics::romanize::{Reading, Scripts};
 use music::equalizer::{Curve, Edit, EqualizerWriter, Preset, TONE_RANGE, Tone};
 use music::features::{AiMarks, Keeps, Qualities, SkipSegments, Transcodes};
 use music::{Ask, Codec, Encoding, Offer, Quality, Transcode, Tuning, credentials};
@@ -185,6 +185,8 @@ struct Lyrics {
     /// Whether lyrics without times scroll along with the song.
     scroll_plain: bool,
     romanized: bool,
+    /// Whether the romanization is the main line, over the original text.
+    romanized_first: bool,
     romanization: Romanization,
     /// How large the text is, in percent.
     scale: u32,
@@ -249,6 +251,7 @@ impl Default for Lyrics {
             blur: true,
             scroll_plain: true,
             romanized: true,
+            romanized_first: false,
             romanization: Romanization::default(),
             scale: 100,
         }
@@ -291,8 +294,8 @@ pub(crate) struct LyricsChoice {
     pub sources: Vec<String>,
     /// Whether lyrics timed word by word come before any others, whatever source has them.
     pub worded_first: bool,
-    /// The writing systems that get a reading in Latin letters.
-    pub scripts: Scripts,
+    /// The writing systems that get a reading in Latin letters, and whether it comes first.
+    pub reading: Reading,
     /// Whether the times of single words are of use.
     pub karaoke: bool,
 }
@@ -355,6 +358,11 @@ impl Settings {
     #[cfg(test)]
     pub fn switch_karaoke(&self, on: bool) {
         self.change(|values| values.lyrics.karaoke = on);
+    }
+
+    #[cfg(test)]
+    pub fn lead_romanized(&self, on: bool) {
+        self.change(|values| values.lyrics.romanized_first = on);
     }
 
     /// Gives a reading to `system` alone, or to none.
@@ -467,13 +475,16 @@ impl Settings {
                 .cloned()
                 .collect(),
             worded_first: lyrics.prefer_word_synced,
-            scripts: match lyrics.romanized {
-                true => WritingSystem::ALL
-                    .into_iter()
-                    .filter(|&system| lyrics.romanization.has(system))
-                    .map(Into::into)
-                    .collect(),
-                false => Scripts::NONE,
+            reading: Reading {
+                scripts: match lyrics.romanized {
+                    true => WritingSystem::ALL
+                        .into_iter()
+                        .filter(|&system| lyrics.romanization.has(system))
+                        .map(Into::into)
+                        .collect(),
+                    false => Scripts::NONE,
+                },
+                romanized_first: lyrics.romanized_first,
             },
             karaoke: lyrics.karaoke,
         })
@@ -688,6 +699,8 @@ pub struct LyricsPreferences {
     /// Whether lyrics without times scroll along with the song.
     pub scroll_plain: bool,
     pub romanized: bool,
+    /// Whether the romanization is the main line, over the original text.
+    pub romanized_first: bool,
     /// Every writing system, and whether its lyrics get a reading in Latin letters.
     pub systems: Vec<RomanizedSystem>,
     /// How large the text is, in percent, and whether it can get any smaller or larger.
@@ -1088,6 +1101,7 @@ fn lyrics_preferences(accounts: &Accounts) -> LyricsPreferences {
             blur: lyrics.blur,
             scroll_plain: lyrics.scroll_plain,
             romanized: lyrics.romanized,
+            romanized_first: lyrics.romanized_first,
             systems: WritingSystem::ALL
                 .map(|system| RomanizedSystem {
                     system,
@@ -1271,6 +1285,13 @@ impl Sonora {
         self.accounts
             .settings
             .change(|values| values.lyrics.romanized = on);
+    }
+
+    /// Makes the romanization the main line, over the original text, or puts it back beneath.
+    pub fn set_romanized_first(&self, on: bool) {
+        self.accounts
+            .settings
+            .change(|values| values.lyrics.romanized_first = on);
     }
 
     pub fn set_romanized_system(&self, system: WritingSystem, on: bool) {

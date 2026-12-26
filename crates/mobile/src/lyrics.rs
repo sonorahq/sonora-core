@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use logic::lyrics::{awaits_better, gather, ordered_with_romanizer};
-use lyrics::romanize::{Romanizer, Scripts};
+use lyrics::romanize::{Reading, Romanizer, Wording};
 use music::{LyricsHit, LyricsProvider, LyricsQuery, TrackKey};
 use tokio::sync::watch;
 
@@ -50,10 +50,12 @@ pub struct LyricsSubmitter {
 pub struct LyricsLine {
     pub start_ms: u64,
     pub end_ms: Option<u64>,
+    /// The main text, which is the romanization when the listener reads that first.
     pub text: String,
-    pub romanized: Option<String>,
     /// The words with their own times, in order, or none where the source times whole lines.
     pub words: Vec<LyricsWord>,
+    /// The other text of a line with a romanization, to show smaller beneath it.
+    pub under: Option<LyricsText>,
     /// The voices behind the line, such as a shouted answer.
     pub backing: Vec<LyricsLane>,
     /// Whether a second singer has the line, which puts it on the other side of the sheet.
@@ -66,8 +68,16 @@ pub struct LyricsLane {
     pub start_ms: u64,
     pub end_ms: Option<u64>,
     pub text: String,
-    pub romanized: Option<String>,
     /// The words with their own times, or none where the source times the whole voice.
+    pub words: Vec<LyricsWord>,
+    pub under: Option<LyricsText>,
+}
+
+/// The second text of a line, which is sung along with the main one.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct LyricsText {
+    pub text: String,
+    /// The words with their own times, or none where the line has none.
     pub words: Vec<LyricsWord>,
 }
 
@@ -469,7 +479,7 @@ impl LyricsChoice {
     /// Ranks as the desktop app does. Word times or line times beat none, and among equals the
     /// source earlier in the order wins.
     fn rank(&self, query: &LyricsQuery, hits: Vec<LyricsHit>) -> Vec<LyricsHit> {
-        let mut romanizer = Romanizer::new(self.scripts);
+        let mut romanizer = Romanizer::new(self.reading.scripts);
         ordered_with_romanizer(
             query,
             hits,
@@ -497,7 +507,7 @@ impl LyricsChoice {
             seen.push(hit.source);
             fresh
         });
-        let sheet = |hit: &LyricsHit| self.shown(sheet(hit, self.scripts));
+        let sheet = |hit: &LyricsHit| self.shown(sheet(hit, self.reading));
         let Some(best) = firsts.next().map(sheet) else {
             return LyricsAnswer::Missing;
         };
@@ -528,10 +538,17 @@ impl LyricsChoice {
             }
             words.clear();
         };
+        let still = |under: &mut Option<LyricsText>| {
+            if let Some(under) = under {
+                under.words.clear();
+            }
+        };
         for line in &mut sheet.lines {
             whole(&mut line.words, &mut line.end_ms);
+            still(&mut line.under);
             for lane in &mut line.backing {
                 whole(&mut lane.words, &mut lane.end_ms);
+                still(&mut lane.under);
             }
         }
         sheet
@@ -600,9 +617,8 @@ fn key(query: &LyricsQuery) -> Result<String> {
     Ok(place(track.provider, &track.id))
 }
 
-/// A sheet as the app takes it, with the readings of the writing systems in `scripts`. A source can bring
-/// readings of its own for any other.
-fn sheet(hit: &LyricsHit, scripts: Scripts) -> Lyrics {
+/// A sheet as the app takes it, its lines put together as `reading` says.
+fn sheet(hit: &LyricsHit, reading: Reading) -> Lyrics {
     let credit = lyrics::credit(hit.source);
     let source = match credit {
         Some(credit) => credit.name,
@@ -628,63 +644,65 @@ fn sheet(hit: &LyricsHit, scripts: Scripts) -> Lyrics {
         synced: hit.lyrics.synced(),
         lines: Vec::new(),
     };
-    let romanized = |text: &Option<music::RomanizedText>| {
-        text.as_ref()
-            .filter(|text| scripts.contains(text.writing_system))
-            .map(|text| text.text.clone())
-    };
     match &hit.lyrics {
-        music::Lyrics::Plain {
-            text,
-            romanized: reading,
-        } => {
-            let reading = romanized(reading).unwrap_or_default();
-            let mut readings = reading.lines();
-            Lyrics {
-                lines: text
-                    .lines()
-                    .map(|line| LyricsLine {
-                        start_ms: 0,
-                        end_ms: None,
-                        text: line.to_owned(),
-                        romanized: readings
-                            .next()
-                            .filter(|line| !line.is_empty())
-                            .map(str::to_owned),
-                        words: Vec::new(),
-                        backing: Vec::new(),
-                        counter: false,
-                    })
-                    .collect(),
-                ..bare
-            }
-        }
+        music::Lyrics::Plain { text, romanized } => Lyrics {
+            lines: reading
+                .plain(text, romanized.as_ref())
+                .map(|line| LyricsLine {
+                    start_ms: 0,
+                    end_ms: None,
+                    text: line.main.text.to_owned(),
+                    words: Vec::new(),
+                    under: line.under.map(under),
+                    backing: Vec::new(),
+                    counter: false,
+                })
+                .collect(),
+            ..bare
+        },
         music::Lyrics::Synced { lines } => Lyrics {
             lines: lines
                 .iter()
-                .map(|line| LyricsLine {
-                    start_ms: line.start.as_millis() as u64,
-                    end_ms: line.end.map(|end| end.as_millis() as u64),
-                    text: line.text.clone(),
-                    romanized: romanized(&line.romanized),
-                    words: line.words.iter().flatten().map(word).collect(),
-                    backing: line
-                        .secondary
-                        .iter()
-                        .map(|lane| LyricsLane {
-                            start_ms: lane.start.as_millis() as u64,
-                            end_ms: lane.end.map(|end| end.as_millis() as u64),
-                            text: lane.text.clone(),
-                            romanized: romanized(&lane.romanized),
-                            words: lane.words.iter().flatten().map(word).collect(),
-                        })
-                        .collect(),
-                    counter: !line.voice.lead(),
+                .map(|line| {
+                    let stacked = reading.line(line);
+                    LyricsLine {
+                        start_ms: line.start.as_millis() as u64,
+                        end_ms: line.end.map(|end| end.as_millis() as u64),
+                        text: stacked.main.text.to_owned(),
+                        words: words(stacked.main),
+                        under: stacked.under.map(under),
+                        backing: line
+                            .secondary
+                            .iter()
+                            .map(|lane| {
+                                let stacked = reading.lane(lane);
+                                LyricsLane {
+                                    start_ms: lane.start.as_millis() as u64,
+                                    end_ms: lane.end.map(|end| end.as_millis() as u64),
+                                    text: stacked.main.text.to_owned(),
+                                    words: words(stacked.main),
+                                    under: stacked.under.map(under),
+                                }
+                            })
+                            .collect(),
+                        counter: !line.voice.lead(),
+                    }
                 })
                 .collect(),
             ..bare
         },
     }
+}
+
+fn under(wording: Wording) -> LyricsText {
+    LyricsText {
+        text: wording.text.to_owned(),
+        words: words(wording),
+    }
+}
+
+fn words(wording: Wording) -> Vec<LyricsWord> {
+    wording.words.iter().copied().flatten().map(word).collect()
 }
 
 fn word(word: &music::LyricsWord) -> LyricsWord {
