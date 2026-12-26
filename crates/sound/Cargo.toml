@@ -12,9 +12,11 @@ anyhow.workspace = true
 ardftsrc.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
+chardetng.workspace = true
 cpal.workspace = true
 ctr.workspace = true
 dirs.workspace = true
+encoding_rs.workspace = true
 futures.workspace = true
 jiff.workspace = true
 log.workspace = true
@@ -65,6 +67,9 @@ windows = { workspace = true, features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
 ] }
+
+[dev-dependencies]
+rustls.workspace = true
 
 [lints]
 workspace = true
