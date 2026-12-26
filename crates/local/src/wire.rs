@@ -306,6 +306,9 @@ pub struct Tagged {
     /// track and fingerprint, and its file is read again once it can be reached.
     #[serde(default)]
     pub musicbrainz_read: bool,
+    /// Older rows may have used an album artist for a folder-derived album.
+    #[serde(default)]
+    pub album_identity_read: bool,
 }
 
 impl Tagged {
@@ -536,8 +539,8 @@ pub fn modified_at(path: &Path) -> Option<i64> {
 }
 
 /// Reads one file into a track, with the album artist, year, release type and label its tags claim.
-/// A file naming an album artist joins that artist's album of the same name. One that names none
-/// joins the album of the same name in its own folder, so featured artists never split an album.
+/// A file tagging both its album title and album artist joins that artist's album of that name.
+/// A folder-derived title always uses the folder, whatever other tags the file carries.
 /// The year comes out of the same read because it is what an album is dated by, and opening every
 /// album's first track again costs a round trip each on a share.
 pub fn track_from_file(
@@ -594,10 +597,9 @@ pub fn track_from_file(
         .as_deref()
         .map_or_else(Vec::new, |name| artist_refs(name, album_artist_names));
 
-    let album_name = clean(tag.and_then(Accessor::album))
-        .or_else(|| fallback.as_ref().and_then(|fb| fb.album.clone()))
-        .or_else(|| album_hint.map(str::to_owned))
-        .unwrap_or_default();
+    let tagged_album = clean(tag.and_then(Accessor::album))
+        .or_else(|| fallback.as_ref().and_then(|fb| fb.album.clone()));
+    let album_name = tagged_album.as_deref().or(album_hint).unwrap_or_default();
 
     let track_number = tag
         .and_then(Accessor::track)
@@ -629,10 +631,12 @@ pub fn track_from_file(
     }
 
     let album_id = (!album_name.is_empty()).then(|| {
-        let owner = album_artist
-            .clone()
-            .unwrap_or_else(|| album_folder(path).to_string_lossy().into_owned());
-        album_id(&owner, &album_name)
+        let folder = album_folder(path).to_string_lossy();
+        let owner = match tagged_album {
+            Some(_) => album_artist.as_deref().unwrap_or(&folder),
+            None => &folder,
+        };
+        album_id(owner, album_name)
     });
     let release_date = tag
         .and_then(|tag| tag.date())
@@ -731,6 +735,7 @@ pub fn track_from_file(
         release,
         label,
         musicbrainz_read: true,
+        album_identity_read: true,
     })
 }
 

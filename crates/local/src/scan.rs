@@ -183,6 +183,36 @@ fn scan_running(
         &issues,
         reread,
     );
+    let held_albums: HashSet<&ItemId> = {
+        let unread = issues.lock().unwrap_or_else(|error| error.into_inner());
+        let unread: HashSet<&Path> = unread.iter().map(|(path, _)| path.as_path()).collect();
+        remembered
+            .files
+            .iter()
+            .filter(|(path, _)| {
+                unread.contains(path.as_path())
+                    || failed(path)
+                    || !reached.iter().any(|root| path.starts_with(root))
+            })
+            .filter_map(|(_, known)| known.tagged.track.album_id.as_ref())
+            .collect()
+    };
+    // Keep the old identity until every known part can be checked together. Saving one half
+    // of a split now would leave the other half looking like a unique destination on a later scan.
+    for reading in &mut readings {
+        if let Some(previous) = remembered.files.get(&reading.path)
+            && previous.mtime == reading.mtime
+            && previous.size == reading.size
+            && old_album_identity(&reading.path, &previous.tagged)
+            && let Some(id) = &previous.tagged.track.album_id
+            && held_albums.contains(id)
+            && reading.tagged.track.album_id.as_ref() != Some(id)
+        {
+            reading.tagged.track.album_id = Some(id.clone());
+            reading.tagged.track.album = previous.tagged.track.album.clone();
+            reading.tagged.album_identity_read = false;
+        }
+    }
     for (path, known) in remembered.files.iter().filter(|(path, _)| failed(path)) {
         let mut tagged = known.tagged.clone();
         tagged.track.playable = false;
@@ -226,12 +256,22 @@ fn scan_running(
         .filter_map(|reading| reading.tagged.track.album_id.as_ref().map(ItemId::as_str))
         .collect();
     let mut albums: HashMap<String, HashSet<String>> = HashMap::new();
-    for (from_track, to_track) in &scanned.report.moved {
-        let previous =
-            wire::path_from_track_id(from_track).and_then(|path| remembered.files.get(path));
-        if let (Some(previous), Some(current)) =
-            (previous, by_id.get(&TrackId::from(to_track.as_str())))
-            && let (Some(from), Some(to)) = (&previous.tagged.track.album_id, &current.album_id)
+    let moved = scanned.report.moved.iter().filter_map(|(from, to)| {
+        let previous = remembered.files.get(wire::path_from_track_id(from)?)?;
+        let current = *by_id.get(&TrackId::from(to.as_str()))?;
+        Some((&previous.tagged.track, current))
+    });
+    let rekeyed = readings.iter().filter_map(|reading| {
+        let previous = remembered.files.get(&reading.path)?;
+        (reading.fresh
+            && previous.mtime == reading.mtime
+            && previous.size == reading.size
+            && old_album_identity(&reading.path, &previous.tagged))
+        .then_some((&previous.tagged.track, &reading.tagged.track))
+    });
+    for (previous, current) in moved.chain(rekeyed) {
+        if let (Some(from_track), Some(from), Some(to)) =
+            (&previous.id, &previous.album_id, &current.album_id)
             && from != to
             && !existing_albums.contains(from.as_str())
         {
@@ -240,7 +280,7 @@ fn scan_running(
                 .album_move_paths
                 .entry(from.to_string())
                 .or_default()
-                .push(from_track.clone());
+                .push(from_track.to_string());
             albums
                 .entry(from.to_string())
                 .or_default()
@@ -314,8 +354,7 @@ fn scan_running(
     scanned
 }
 
-/// Reads the tags of every file the index does not already hold, or holds without its MusicBrainz
-/// ids, or of every file with `reread`.
+/// Reads the tags missing from the index or still using older metadata rules.
 /// Each one is a file open and a tag parse, as much waiting on the disk as parsing, which is why
 /// it is spread over threads.
 fn read_tags(
@@ -328,10 +367,9 @@ fn read_tags(
     reread: bool,
 ) -> Vec<Reading> {
     spread(files, progress, |found| {
-        let unread = remembered
-            .files
-            .get(&found.path)
-            .is_some_and(|known| !known.tagged.musicbrainz_read);
+        let unread = remembered.files.get(&found.path).is_some_and(|known| {
+            !known.tagged.musicbrainz_read || old_album_identity(&found.path, &known.tagged)
+        });
         let mut reading = match found.known && !reread && !unread {
             true => remembered.files.get(&found.path).map(|known| Reading {
                 path: found.path.clone(),
@@ -411,10 +449,13 @@ fn read_one(path: &Path, roots: &[PathBuf], cache_dir: &Path) -> Option<Tagged> 
         .and_then(Path::parent)
         .filter(|dir| roots.iter().any(|root| dir.starts_with(root)))
         .map(folder_name);
-    let (album_hint, _) = path
-        .parent()
-        .map(|dir| dated(&folder_name(dir)))
-        .unwrap_or_default();
+    let album_folder = wire::album_folder(path);
+    let hint_folder = if roots.iter().any(|root| album_folder.starts_with(root)) {
+        album_folder
+    } else {
+        path.parent().unwrap_or(album_folder)
+    };
+    let (album_hint, _) = dated(&folder_name(hint_folder));
     let album_hint = (!album_hint.is_empty()).then_some(album_hint);
 
     wire::track_from_file(
@@ -424,6 +465,17 @@ fn read_one(path: &Path, roots: &[PathBuf], cache_dir: &Path) -> Option<Tagged> 
         cache_dir,
     )
     .filter(|tagged| tagged.readable)
+}
+
+/// Only old rows that could have taken an identity from a folder need their album tag rechecked.
+fn old_album_identity(path: &Path, tagged: &Tagged) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    !tagged.album_identity_read
+        && tagged.track.album_id.is_some()
+        && (tagged.album_artist.is_some() || wire::album_folder(path) != parent)
+        && tagged.track.album.as_ref() == dated(&folder_name(parent)).0
 }
 
 /// Runs `work` over every item, a contiguous chunk to a thread, and returns what it kept in the
@@ -1196,6 +1248,162 @@ mod tests {
     }
 
     #[test]
+    fn partial_tags_share_the_fallback_album_across_disc_folders() {
+        let _scanning = alone();
+        let (_root, dir, index) = scratch();
+        let album = dir.join("Music");
+        let first = album.join("CD1/01.flac");
+        let second = album.join("Disc 2/01.flac");
+        let separate = dir.join("Other/Music/01.flac");
+        let tagged = album.join("03.flac");
+        for path in [&first, &second, &separate] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        flac(&first, &["TITLE=First", "ARTIST=Listener", "DISCNUMBER=1"]);
+        flac(
+            &second,
+            &[
+                "TITLE=Second",
+                "ARTIST=Listener",
+                "ALBUM=",
+                "ALBUMARTIST=Album Artist",
+                "COMPOSER=Composer",
+                "DISCNUMBER=2",
+            ],
+        );
+        flac(&separate, &["TITLE=Separate", "ALBUMARTIST=Album Artist"]);
+        flac(
+            &tagged,
+            &["TITLE=Tagged", "ALBUM=Music", "ALBUMARTIST=Album Artist"],
+        );
+        let scanned = scan(std::slice::from_ref(&dir), &dir, &index);
+        let expected = ItemId::local(wire::album_id(&album.to_string_lossy(), "Music"));
+        let id = |name| {
+            scanned
+                .tracks
+                .iter()
+                .find(|track| track.name == name)
+                .and_then(|track| track.album_id.as_ref())
+                .unwrap()
+        };
+        assert_eq!(id("First"), &expected);
+        assert_eq!(id("Second"), &expected);
+        assert_ne!(id("Separate"), &expected);
+        assert_eq!(
+            id("Tagged"),
+            &ItemId::local(wire::album_id("Album Artist", "Music"))
+        );
+        assert_eq!(scanned.albums.len(), 3);
+    }
+
+    #[test]
+    fn a_scan_repairs_an_old_indexed_fallback_identity_without_changing_its_fingerprint() {
+        let _scanning = alone();
+        let (root, dir, index) = scratch();
+        let album = dir.join("Music");
+        let path = album.join("01.flac");
+        fs::create_dir_all(&album).unwrap();
+        flac(&path, &["TITLE=Track", "ALBUMARTIST=Album Artist"]);
+        let roots = std::slice::from_ref(&dir);
+        scan(roots, &dir, &index);
+
+        let old = ItemId::local(wire::album_id("Album Artist", "Music"));
+        write_legacy_album(root.path(), &old);
+
+        let rescanned = scan(roots, &dir, &index);
+        let new = ItemId::local(wire::album_id(&album.to_string_lossy(), "Music"));
+        assert_eq!(rescanned.tracks[0].album_id.as_ref(), Some(&new));
+        assert_eq!(
+            rescanned.report.moved_albums,
+            [(old.to_string(), new.to_string())]
+        );
+        assert_eq!(
+            rescanned.report.album_move_paths[old.as_str()],
+            [wire::track_id(&path).to_string()]
+        );
+        assert_eq!(
+            scan(roots, &dir, &index).report.moved_albums,
+            rescanned.report.moved_albums
+        );
+        let indexed = index.load();
+        assert!(indexed.files[&path].tagged.album_identity_read);
+        assert_eq!(
+            indexed.files[&path].tagged.fingerprint.as_deref(),
+            Some("kept")
+        );
+    }
+
+    #[test]
+    fn scanning_one_root_first_does_not_alias_a_split_legacy_album() {
+        let _scanning = alone();
+        let (root, dir, index) = scratch();
+        let roots = [dir.join("First"), dir.join("Second")];
+        for folder in &roots {
+            let album = folder.join("Music");
+            fs::create_dir_all(&album).unwrap();
+            flac(
+                &album.join("01.flac"),
+                &["TITLE=Track", "ALBUMARTIST=Album Artist"],
+            );
+        }
+        scan(&roots, &dir, &index);
+        let old = ItemId::local(wire::album_id("Album Artist", "Music"));
+        write_legacy_album(root.path(), &old);
+
+        let first = scan(&roots[..1], &dir, &index);
+        assert_eq!(first.tracks[0].album_id.as_ref(), Some(&old));
+        assert!(first.report.moved_albums.is_empty());
+
+        let path = roots[1].join("Music/01.flac");
+        let saved = fs::read(&path).unwrap();
+        let date = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, vec![0; saved.len()]).unwrap();
+        let unreadable = scan(&roots, &dir, &index);
+        assert!(
+            unreadable
+                .tracks
+                .iter()
+                .all(|track| track.album_id.as_ref() == Some(&old))
+        );
+        assert!(unreadable.report.moved_albums.is_empty());
+        fs::write(&path, saved).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(date))
+            .unwrap();
+
+        let both = scan(&roots, &dir, &index);
+        assert_eq!(both.albums.len(), 2);
+        assert!(both.albums.iter().all(|album| album.id != old));
+        assert!(both.report.moved_albums.is_empty());
+    }
+
+    fn write_legacy_album(root: &Path, old: &ItemId) {
+        let db = rusqlite::Connection::open(root.join("index.sqlite")).unwrap();
+        let mut select = db.prepare("SELECT path, track FROM local_files").unwrap();
+        let rows = select
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        for (path, row) in rows {
+            let mut row: serde_json::Value = serde_json::from_str(&row).unwrap();
+            row.as_object_mut().unwrap().remove("album_identity_read");
+            row["track"]["album_id"] = serde_json::to_value(old).unwrap();
+            row["fingerprint"] = "kept".into();
+            db.execute(
+                "UPDATE local_files SET track = ?1 WHERE path = ?2",
+                (row.to_string(), path),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn scans_ignore_new_and_previously_indexed_appledouble_files() {
         let _scanning = alone();
         let (root, dir, index) = scratch();
@@ -1426,6 +1634,7 @@ mod tests {
             release: None,
             label: String::new(),
             musicbrainz_read: true,
+            album_identity_read: true,
         };
         let parsed = [
             tagged("/music/2019 - Album/1.mp3", None),
