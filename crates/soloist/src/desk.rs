@@ -1,6 +1,7 @@
 //! Synchronizes Sonora's queue with Soloist. Playback starts and reorders use Spotify Connect.
-//! State reports, pause, seek and volume use the local WebSocket. Sonora owns shuffle and follows
-//! Soloist when it segues into the expected track or another app takes control.
+//! State reports, pause, seek and volume use the local WebSocket, and so do the controls of a Jam.
+//! Sonora owns shuffle and follows Soloist when it segues into the expected track or another app
+//! takes control.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -8,7 +9,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
-use tokio::sync::{mpsc::UnboundedSender, watch};
+use tokio::sync::{
+    mpsc::{UnboundedReceiver, UnboundedSender},
+    watch,
+};
 
 use music::connect::{
     Collection, Command, QueueWindow, QueuedTrack, RECENT_QUEUE_LIMIT, Repeat, Shuffle, Snapshot,
@@ -55,6 +59,9 @@ pub trait Bridge: Send + Sync {
 
     /// Whether the account is in a Jam, during which Soloist follows the Jam and not Sonora's queue.
     fn jam(&self) -> watch::Receiver<bool>;
+
+    /// The controls for the Jam Soloist plays, which go to the Soloist that asked last.
+    fn jam_controls(&self) -> UnboundedReceiver<Command>;
 }
 
 /// An occurrence in Soloist's queue.
@@ -159,7 +166,7 @@ pub(crate) struct Desk {
     /// Whether an inactive Soloist reported moving to a song, as a transfer to it does.
     overheard: bool,
     /// Whether the account is in a Jam. Its songs and its queue are everyone's, so Soloist's
-    /// reports are only recorded, and the app steers it through Connect like any other device.
+    /// reports are only recorded, and the app steers it like any other device.
     jam: bool,
     /// How Sonora's queue repeats, which Soloist shows to the other apps.
     repeat: Repeat,
@@ -449,6 +456,28 @@ impl Desk {
             self.repeat = options.repeat;
         }
         self.show_options();
+    }
+
+    /// Presses a control in the Jam Soloist plays, as a listener does in Spotify's own apps.
+    /// Dropped outside a Jam and while Soloist is not there to hear it.
+    pub(crate) fn control(&mut self, command: Command) {
+        if !self.jam || !self.ready {
+            return log::warn!("soloist: no jam to control");
+        }
+        let command = match command {
+            Command::Play => json!({"command": "play"}),
+            Command::Pause => json!({"command": "pause"}),
+            Command::Next => json!({"command": "skip_next"}),
+            Command::Previous => json!({"command": "skip_prev"}),
+            Command::Seek(at) => return self.seek_remote(at),
+            Command::Shuffle(mode) => return self.option("set_shuffle", mode.shuffles()),
+            Command::Repeat(repeat) => return self.repeat_remote(repeat),
+            Command::Enqueue { id, .. } => {
+                json!({"command": "add_to_queue", "uri": format!("{TRACK_PREFIX}{id}")})
+            }
+            _ => return,
+        };
+        self.command(Sent::Other, command);
     }
 
     /// Clears the connection so the wanted track can resume after reconnecting.
@@ -1080,11 +1109,14 @@ impl Desk {
     /// plays, unless a reorder of this song was already refused, since retrying it would restart
     /// the song over and over while Connect stays down.
     fn by_uri(&mut self) {
-        let Some(want) = self
-            .want
-            .as_mut()
-            .filter(|want| matches!(want.stage, Stage::Asked { .. }))
-        else {
+        // an inactive Soloist only names the song it played last, which is no start even when it is
+        // the very song asked for
+        let active = self.active;
+        let Some(want) = self.want.as_mut().filter(|want| match want.stage {
+            Stage::Asked { .. } => true,
+            Stage::Started { .. } => !active && want.playing,
+            Stage::Held => false,
+        }) else {
             return;
         };
         want.within = None;
@@ -1537,7 +1569,7 @@ impl Desk {
     }
 
     /// Has Soloist repeat as Sonora's queue does, so the other apps show it, and keeps its own
-    /// shuffle off. Repeat takes two commands, sent in the order Spotify documents.
+    /// shuffle off.
     fn show_options(&mut self) {
         let shown = Options {
             shuffle: false,
@@ -1547,22 +1579,33 @@ impl Desk {
             return;
         }
         let Options { shuffle, repeat } = shown;
-        let option = |command: &str, enabled: bool| json!({"command": command, "enabled": enabled});
         if self
             .options
             .is_none_or(|options| options.shuffle != shuffle)
         {
-            self.command(Sent::Option, option("set_shuffle", shuffle));
+            self.option("set_shuffle", shuffle);
         }
         if self.options.is_none_or(|options| options.repeat != repeat) {
-            let (disable, other) = match repeat {
-                Repeat::Off | Repeat::All => ("set_repeat_track", "set_repeat_context"),
-                Repeat::One => ("set_repeat_context", "set_repeat_track"),
-            };
-            self.command(Sent::Option, option(disable, false));
-            self.command(Sent::Option, option(other, repeat != Repeat::Off));
+            self.repeat_remote(repeat);
         }
         self.options = Some(shown);
+    }
+
+    /// Repeat takes two commands, sent in the order Spotify documents.
+    fn repeat_remote(&mut self, repeat: Repeat) {
+        let (disable, other) = match repeat {
+            Repeat::Off | Repeat::All => ("set_repeat_track", "set_repeat_context"),
+            Repeat::One => ("set_repeat_context", "set_repeat_track"),
+        };
+        self.option(disable, false);
+        self.option(other, repeat != Repeat::Off);
+    }
+
+    fn option(&mut self, command: &str, enabled: bool) {
+        self.command(
+            Sent::Option,
+            json!({"command": command, "enabled": enabled}),
+        );
     }
 
     /// Uses full queue reads and waits for a second observation before adopting a remote edit.
@@ -2107,6 +2150,10 @@ mod tests {
         fn jam(&self) -> watch::Receiver<bool> {
             watch::channel(false).1
         }
+
+        fn jam_controls(&self) -> UnboundedReceiver<Command> {
+            unbounded_channel().1
+        }
     }
 
     /// What a replayed report made Soloist's desk tell Sonora's queue.
@@ -2230,6 +2277,75 @@ mod tests {
         assert!(desk.outbox.is_empty() && desk.write.is_none());
         let events: Vec<_> = std::iter::from_fn(|| received.try_recv().ok()).collect();
         assert!(matches!(events.last(), Some(PlaybackEvent::Playing { .. })));
+    }
+
+    /// Soloist restores the song it played last as it starts, and Spotify refuses to start that
+    /// very song on a device it has not listed yet. It is asked for by its uri then.
+    #[test]
+    fn a_restored_song_is_not_a_started_one() {
+        for playing in [true, false] {
+            let (events, _received) = unbounded_channel();
+            let mut desk = Desk::new(events, Arc::new(ReplayBridge), 50);
+            desk.ready = true;
+            load(&mut desk, "current", &["next"]);
+            let (serial, _) = desk.write.take().expect("a connect start");
+            desk.message(r#"{"type":"track_changed","item":{"uri":"spotify:track:current"}}"#);
+            desk.message(r#"{"type":"playback_changed","status":"paused"}"#);
+            if !playing {
+                desk.order(Order::Pause);
+            }
+            desk.outbox.clear();
+            desk.written((serial, Written::Play(Err(anyhow::anyhow!("not found")))));
+            let asked = desk
+                .outbox
+                .iter()
+                .any(|command| command["uri"] == "spotify:track:current");
+            assert_eq!(asked, playing);
+        }
+    }
+
+    /// Soloist takes a Jam's controls over its own socket, and none once the Jam is over, when
+    /// Sonora's queue is in charge again.
+    #[test]
+    fn a_jam_is_controlled_through_soloist() {
+        let (mut desk, _received) = playing("current", &["next"], 30_000);
+        desk.set_jam(true);
+        desk.outbox.clear();
+        for command in [
+            Command::Pause,
+            Command::Next,
+            Command::Seek(Duration::from_secs(5)),
+            Command::Repeat(Repeat::One),
+            Command::Enqueue {
+                id: "pick".into(),
+                added_by: None,
+            },
+        ] {
+            desk.control(command);
+        }
+        let sent: Vec<_> = std::mem::take(&mut desk.outbox)
+            .into_iter()
+            .map(|mut command| {
+                command.as_object_mut().unwrap().remove("type");
+                command
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                json!({"command": "pause"}),
+                json!({"command": "skip_next"}),
+                json!({"command": "seek", "position_ms": 5000}),
+                json!({"command": "set_repeat_context", "enabled": false}),
+                json!({"command": "set_repeat_track", "enabled": true}),
+                json!({"command": "add_to_queue", "uri": "spotify:track:pick"}),
+            ]
+        );
+
+        desk.set_jam(false);
+        desk.outbox.clear();
+        desk.control(Command::Next);
+        assert!(desk.outbox.is_empty());
     }
 
     /// Replays an early segue and checks that only the expected next song advances Sonora's
