@@ -461,9 +461,10 @@ fn artist_key(track: &Track) -> &str {
 /// and the editors' picks. A shelf the provider has of one of these gives way to Sonora's, so none
 /// is there twice, and leads the page itself where Sonora has none. `drawn` is the page the
 /// listener looks at. A shelf already drawn there stays where it is with the cards it has, and one
-/// that only arrives now goes to the end, so nothing moves under their eyes. `stations` leads all of
-/// them, and is the one shelf that takes new cards at its end while it is drawn. A shelf of
-/// nothing but stations that are all on it gives way to it, unless it opens a page of its own.
+/// that only arrives now goes to the end, so nothing moves under their eyes. `stations` follows what
+/// was played and the new releases, and is the one shelf that takes new cards at its end while it is
+/// drawn. A shelf of nothing but stations that are all on it gives way to it, unless it opens a page of
+/// its own.
 pub fn composed(
     sections: &[GenreSection],
     played: Option<&GenreSection>,
@@ -506,7 +507,10 @@ pub fn composed(
     let at = match (shown, drawn) {
         (Some((before, ..)), _) => stations_position(before, &page),
         (None, Some(_)) => page.len(),
-        (None, None) => 0,
+        (None, None) => page
+            .iter()
+            .take_while(|section| matches!(Lead::of(section), Some(Lead::Played | Lead::Releases)))
+            .count(),
     };
     page.insert(at, row);
     page
@@ -1033,8 +1037,21 @@ mod tests {
     }
 
     #[test]
-    fn stations_lead_the_page_and_stay_beside_the_shelf_they_follow() {
+    fn stations_follow_plays_and_releases_and_stay_beside_the_shelf_before() {
         let stations = || Some(shelf(STATIONS_TITLE, 1));
+        let (played, editors) = (shelf(PLAYED_TITLE, 1), shelf(EDITORS_TITLE, 1));
+        let own = [shelf("one", 1), shelf("New releases", 1)];
+        let page = composed(&own, Some(&played), &[], Some(&editors), stations(), None);
+        assert_eq!(
+            titles(&page),
+            [
+                PLAYED_TITLE,
+                "New releases",
+                STATIONS_TITLE,
+                EDITORS_TITLE,
+                "one"
+            ]
+        );
         let feed = [shelf("one", 1), shelf("two", 1)];
         let page = composed(&feed, None, &[], None, stations(), None);
         assert_eq!(titles(&page), [STATIONS_TITLE, "one", "two"]);
@@ -1048,7 +1065,7 @@ mod tests {
         let page = composed(&feed, None, &[], None, stations(), Some(&late));
         assert_eq!(titles(&page), ["one", STATIONS_TITLE, "three"]);
 
-        // Until the feed is in, Stations is all there is, and the rest then lands under it.
+        // Where the feed failed, Stations is all there is, and what comes later lands under it.
         let alone = composed(&[], None, &[], None, stations(), None);
         let page = composed(&feed, None, &[], None, stations(), Some(&alone));
         assert_eq!(titles(&page), [STATIONS_TITLE, "one", "three"]);

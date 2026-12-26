@@ -1,4 +1,4 @@
-//! Puts the home page together: the shelves of stations, of what was played lately, of new releases
+//! Puts the home page together: the shelves of what was played lately, of new releases, of stations
 //! and of editors' picks, then what the service lists, and a mix of the library where the service picks
 //! nothing. The rules and figures are `logic::home`'s.
 
@@ -180,9 +180,9 @@ impl Parts {
         quick_picks.is_empty() && !self.mixed
     }
 
-    /// The stations, what was played lately, the new releases and the editors' picks, then the
+    /// What was played lately, the new releases, the stations and the editors' picks, then the
     /// provider's other shelves. `held` is the page on screen, whose shelves stay where they are.
-    /// The stations wait for no feed, and the other added shelves do.
+    /// All of them wait for the feed, and only the stations show without one.
     fn compose(
         &self,
         sections: &[GenreSection],
@@ -196,7 +196,10 @@ impl Parts {
             &self.smart,
         );
         if sections.is_empty() && (self.feeding || self.recent.is_empty()) {
-            return composed(&[], None, &[], None, stations, held);
+            return match self.feeding && held.is_none() {
+                true => Vec::new(),
+                false => composed(&[], None, &[], None, stations, held),
+            };
         }
         composed(
             sections,
@@ -694,16 +697,24 @@ mod tests {
     }
 
     #[test]
-    fn stations_stand_first_without_waiting_for_the_feed() {
-        let mut parts = Parts {
+    fn stations_wait_for_the_feed_and_show_without_one() {
+        let waiting = || Parts {
             feeding: true,
             smart: vec![Playlist::default()],
+            played: Some(shelf(PLAYED_TITLE, &[5], None)),
             ..Parts::default()
         };
-        assert_eq!(titles(&parts.drawn()), [STATIONS_TITLE]);
-        let alone = parts.drawn_over(&Drawn::default());
-        parts.sections = vec![shelf("one", &[1], None)];
-        assert_eq!(titles(&parts.drawn_over(&alone)), [STATIONS_TITLE, "one"]);
+        let mut fed = waiting();
+        assert!(titles(&fed.drawn()).is_empty());
+        fed.sections = vec![shelf("one", &[1], None)];
+        assert_eq!(titles(&fed.drawn()), [PLAYED_TITLE, STATIONS_TITLE, "one"]);
+
+        let mut failed = waiting();
+        failed.feeding = false;
+        let alone = failed.drawn_over(&Drawn::default());
+        assert_eq!(titles(&alone), [STATIONS_TITLE]);
+        failed.feeding = true;
+        assert_eq!(titles(&failed.drawn_over(&alone)), [STATIONS_TITLE]);
     }
 
     #[test]
