@@ -4,8 +4,8 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
+use music::Stream;
 use music::connect::Collection;
-use music::{Cause, Stream};
 use serde_json::{Value, json};
 
 use crate::client::TidalClient;
@@ -13,12 +13,10 @@ use crate::wire;
 
 const COLLECTOR: &str = "https://ec.tidal.com/api/event-batch";
 const EVENT: &str = "playback_session";
-/// How long a track has to play to be worth reporting, unless it ran to its end before that.
-const LISTENED: Duration = Duration::from_secs(30);
 
 /// The event for one finished play, or `None` for one too short to count.
 pub(crate) fn event(stream: &Stream) -> Option<Value> {
-    if stream.played < LISTENED && stream.stopped != Cause::Finished {
+    if !stream.counts() {
         return None;
     }
     let (first, last) = (stream.stretches.first()?, stream.stretches.last()?);
@@ -144,7 +142,7 @@ fn uuid() -> String {
 
 #[cfg(test)]
 mod tests {
-    use music::Stretch;
+    use music::{Cause, Stretch};
 
     use super::*;
 

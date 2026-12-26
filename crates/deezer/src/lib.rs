@@ -8,6 +8,7 @@ mod ddex;
 mod decrypt;
 mod links;
 mod playback;
+mod plays;
 mod wire;
 
 use std::sync::Arc;
