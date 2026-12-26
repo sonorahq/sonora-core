@@ -1,6 +1,7 @@
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -350,7 +351,9 @@ impl LocalClient {
 
     /// The library tracks `paths` name, each once and in order, and how many paths named a file
     /// the library does not hold. A path is matched as written first, then by where it really
-    /// leads, so a `..` or a folder reached through a link still finds its file.
+    /// leads, so a `..` or a folder reached through a link still finds its file. A path on a
+    /// network share the library has nothing on is never touched, since Windows would sign in to
+    /// whatever server it names.
     fn find_files(&self, paths: &[PathBuf]) -> (Vec<String>, usize) {
         let known: HashSet<&Path> = self
             .scanned
@@ -361,11 +364,25 @@ impl LocalClient {
         // Resolving every library path costs a disk lookup each, so it waits for an entry that
         // the cheaper matches miss.
         let mut resolved: Option<HashMap<PathBuf, &Path>> = None;
+        let mut shares: Option<HashSet<Share>> = None;
         let mut found = Vec::new();
         let mut seen = HashSet::new();
         let mut skipped = 0;
         for path in paths {
             let id = known.get(path.as_path()).copied().or_else(|| {
+                if let Some(share) = share_of(path) {
+                    // a library on a drive letter shows its share only once it is resolved
+                    let library = resolved.get_or_insert_with(|| resolve(&known));
+                    let ours = shares.get_or_insert_with(|| {
+                        let real = library.keys().map(PathBuf::as_path);
+                        real.chain(known.iter().copied())
+                            .filter_map(share_of)
+                            .collect()
+                    });
+                    if !ours.contains(&share) {
+                        return None;
+                    }
+                }
                 let real = std::fs::canonicalize(path).ok()?;
                 known.get(real.as_path()).copied().or_else(|| {
                     resolved
@@ -1259,6 +1276,26 @@ fn gather(folder: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
+/// The server and the name of a Windows network share, in lowercase.
+type Share = (String, String);
+
+/// The network share `path` lies on. Only Windows reads one out of a path, so it is `None`
+/// anywhere else.
+fn share_of(path: &Path) -> Option<Share> {
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return None;
+    };
+    let lower = |part: &OsStr| part.to_string_lossy().to_lowercase();
+    match prefix.kind() {
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+            Some((lower(server), lower(share)))
+        }
+        // `\\?\` and `\\.\` reach a share by more names than can be listed here
+        Prefix::DeviceNS(name) | Prefix::Verbatim(name) => Some((String::new(), lower(name))),
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => None,
+    }
+}
+
 /// The library's tracks by where each file really is, for matching a path that reaches a file
 /// another way. A file that cannot be resolved is left out.
 fn resolve<'a>(known: &HashSet<&'a Path>) -> HashMap<PathBuf, &'a Path> {
@@ -1290,6 +1327,16 @@ mod tests {
     use music::ArtistRef;
 
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_share_is_told_by_its_server_and_name_however_it_is_written() {
+        let nas = Some(("nas".to_owned(), "music".to_owned()));
+        assert_eq!(share_of(Path::new(r"\\NAS\Music\a.flac")), nas);
+        assert_eq!(share_of(Path::new(r"\\?\UNC\nas\music\a.flac")), nas);
+        assert_eq!(share_of(Path::new(r"C:\Music\a.flac")), None);
+        assert_ne!(share_of(Path::new(r"\\evil.example\music\a.flac")), nas);
+    }
 
     fn test_track(id: &str, name: &str, artists: &str, album: &str) -> Track {
         Track {
