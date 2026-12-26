@@ -1111,14 +1111,19 @@ impl Desk {
     fn by_uri(&mut self) {
         // an inactive Soloist only names the song it played last, which is no start even when it is
         // the very song asked for
-        let active = self.active;
+        let restored = !self.active;
         let Some(want) = self.want.as_mut().filter(|want| match want.stage {
             Stage::Asked { .. } => true,
-            Stage::Started { .. } => !active && want.playing,
+            Stage::Started { .. } => restored,
             Stage::Held => false,
         }) else {
             return;
         };
+        if want.started() && !want.playing {
+            want.hold();
+            let (id, at) = (Some(want.id.clone()), want.at);
+            return self.emit(PlaybackEvent::Paused { id, at });
+        }
         want.within = None;
         want.ask(Route::Uri);
         let uri = want.uri.clone();
@@ -2284,7 +2289,7 @@ mod tests {
     #[test]
     fn a_restored_song_is_not_a_started_one() {
         for playing in [true, false] {
-            let (events, _received) = unbounded_channel();
+            let (events, mut received) = unbounded_channel();
             let mut desk = Desk::new(events, Arc::new(ReplayBridge), 50);
             desk.ready = true;
             load(&mut desk, "current", &["next"]);
@@ -2301,6 +2306,8 @@ mod tests {
                 .iter()
                 .any(|command| command["uri"] == "spotify:track:current");
             assert_eq!(asked, playing);
+            let last = std::iter::from_fn(|| received.try_recv().ok()).last();
+            assert_eq!(matches!(last, Some(PlaybackEvent::Paused { .. })), !playing);
         }
     }
 
