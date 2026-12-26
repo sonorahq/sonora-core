@@ -242,6 +242,23 @@ fn fit(wanted: &Wanted, track: &Track, proof: Proof) -> Option<Fit> {
     })
 }
 
+/// The artist a catalogue is most likely to know a song by: the first credit of a list kept in
+/// one field, without a featured performer written into it.
+pub(crate) fn lead_artist(artists: &str) -> &str {
+    let first = artists
+        .split([',', '&', ';'])
+        .map(str::trim)
+        .find(|artist| !artist.is_empty())
+        .unwrap_or_else(|| artists.trim());
+    let lower = first.to_ascii_lowercase();
+    let end = [" feat. ", " feat ", " featuring ", " ft. ", " ft "]
+        .iter()
+        .filter_map(|marker| lower.find(marker))
+        .min()
+        .unwrap_or(first.len());
+    first[..end].trim()
+}
+
 /// The artists credited on `track`, folded, main artist first.
 fn credits(track: &Track) -> Vec<String> {
     match track.artist_refs.is_empty() {
@@ -335,7 +352,7 @@ fn markers(text: &str) -> BTreeSet<&'static str> {
 
 /// `title` up to its first bracket or ` - `, so `Song (feat. X) - Live` names `Song`. A title
 /// that opens with a bracket keeps its whole text, since nothing before it names the song.
-fn bare(title: &str) -> &str {
+pub(crate) fn bare(title: &str) -> &str {
     let end = [title.find(" - "), title.find(['(', '['])]
         .into_iter()
         .flatten()
@@ -672,5 +689,11 @@ mod tests {
         let wanted = song("Song (feat. Someone) - Radio Edit", "Artist", 200);
         assert_eq!(query(&wanted), "Artist Song");
         assert_eq!(bare("(Interlude)"), "(Interlude)");
+    }
+
+    #[test]
+    fn the_lead_artist_is_the_first_credit() {
+        assert_eq!(lead_artist("ROY KNOX, Tim Beering & Svniivan"), "ROY KNOX");
+        assert_eq!(lead_artist("First feat. Second"), "First");
     }
 }
