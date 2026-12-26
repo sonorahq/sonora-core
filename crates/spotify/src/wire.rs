@@ -127,16 +127,16 @@ pub(super) fn listed<'a>(images: impl Iterator<Item = &'a Image> + Clone) -> Opt
 }
 
 /// The smallest copy Spotify's image server holds of an album cover, artist portrait, editorial
-/// playlist picture or playlist mosaic that still covers `edge` pixels. `None` for any other url,
-/// or when the url already names the smallest copy that does.
+/// playlist picture or playlist mosaic that covers `edge` pixels, or the largest when none does.
+/// `None` for any other url, or when the url already names that copy.
 pub(super) fn thumbnail_at(url: &str, edge: u32) -> Option<String> {
     if let Some(grid) = url.strip_prefix(MOSAIC) {
         let (current, ids) = grid.split_once('/')?;
         if ids.len() != 160 || !ids.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return None;
         }
-        let smaller = smaller(&MOSAIC_SIZES, current, edge)?;
-        return Some(format!("{MOSAIC}{smaller}/{ids}"));
+        let fitting = fitting(&MOSAIC_SIZES, current, edge)?;
+        return Some(format!("{MOSAIC}{fitting}/{ids}"));
     }
     [
         (ALBUM_COVER, &ALBUM_SIZES[..]),
@@ -146,19 +146,21 @@ pub(super) fn thumbnail_at(url: &str, edge: u32) -> Option<String> {
     .into_iter()
     .find_map(|(kind, sizes)| {
         let (current, hash) = sized_image_id(url, kind)?;
-        let smaller = smaller(sizes, current, edge)?;
-        Some(format!("{IMAGE_CDN}{kind}{smaller}{hash}"))
+        let fitting = fitting(sizes, current, edge)?;
+        Some(format!("{IMAGE_CDN}{kind}{fitting}{hash}"))
     })
 }
 
-/// The code of the smallest of `sizes` that covers `edge` and is smaller than the one `current`
-/// names, when `current` is one of them.
-fn smaller<'a>(sizes: &[(u32, &'a str)], current: &str, edge: u32) -> Option<&'a str> {
-    let (pixels, _) = sizes.iter().find(|(_, code)| *code == current)?;
+/// The code of the smallest of `sizes` that covers `edge`, or of the largest when none does. `None`
+/// when that is `current`, or when `current` is not one of them.
+fn fitting<'a>(sizes: &[(u32, &'a str)], current: &str, edge: u32) -> Option<&'a str> {
+    sizes.iter().find(|(_, code)| *code == current)?;
     sizes
         .iter()
-        .find(|(side, _)| *side >= edge && side < pixels)
+        .find(|(side, _)| *side >= edge)
+        .or_else(|| sizes.last())
         .map(|(_, code)| *code)
+        .filter(|code| *code != current)
 }
 
 fn album_cover_id(url: &str) -> Option<(&str, &str)> {
@@ -325,5 +327,17 @@ mod tests {
         assert_eq!(listed_at(&url(ALBUM_COVER, MEDIUM)), None);
         assert_eq!(listed_at(&url(ALBUM_COVER, ORIGINAL)), None);
         assert_eq!(listed_at("https://a.example/cover.jpg"), None);
+    }
+
+    #[test]
+    fn a_cover_is_fetched_as_large_as_it_is_drawn() {
+        let url = |code: &str| format!("{IMAGE_CDN}{ALBUM_COVER}{code}{HASH}");
+        assert_eq!(thumbnail_at(&url("4851"), 64), None);
+        assert_eq!(thumbnail_at(&url("4851"), 192), Some(url(MEDIUM)));
+        assert_eq!(thumbnail_at(&url("4851"), 384), Some(url(LARGE)));
+        assert_eq!(thumbnail_at(&url("4851"), 1024), Some(url(LARGE)));
+        assert_eq!(thumbnail_at(&url(LARGE), 64), Some(url("4851")));
+        assert_eq!(thumbnail_at(&url(LARGE), 1024), None);
+        assert_eq!(thumbnail_at(&url(ORIGINAL), 64), None);
     }
 }
