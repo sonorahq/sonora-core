@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use music::{GenreItem, ItemId, SectionLink, TrackId};
 
+use crate::borrowed;
 use crate::library::SongList;
 use crate::opened::ReleasePage;
 use crate::playlists::{PlaylistRights, rights_of};
@@ -341,7 +342,14 @@ impl Copier<'_> {
             name: album.name.clone(),
             artists: album.artists.clone(),
             artist_refs: album.artist_refs.iter().map(artist_ref).collect(),
-            cover: album.cover_large.clone().or_else(|| album.cover.clone()),
+            cover: album.cover_large.clone().or_else(|| {
+                let cover = album.cover.clone()?;
+                // An album known only from its songs has the cover of their rows.
+                Some(match self.accounts.signed(self.slug) {
+                    Ok(signed) => borrowed::large(&*signed.api, cover),
+                    Err(_) => cover,
+                })
+            }),
             kind: match album.release_type {
                 music::ReleaseType::Album => ReleaseKind::Album,
                 music::ReleaseType::Single => ReleaseKind::Single,

@@ -51,6 +51,18 @@ impl SpotifyProvider {
         wire::thumbnail_at(cover, edge)
     }
 
+    /// The copy lists show of a cover or portrait whose url names a smaller one, as versions before
+    /// kept them. `None` for every other url.
+    pub fn listed_at(cover: &str) -> Option<String> {
+        wire::listed_at(cover)
+    }
+
+    /// The large copy of an album cover, worked out without an account. `None` for a url Spotify's
+    /// image server did not hand out.
+    pub fn large_at(cover: &str) -> Option<String> {
+        wire::cover_at(cover, music::CoverSize::Large)
+    }
+
     pub fn new(config: AuthConfig) -> Self {
         Self {
             account: Arc::new(auth::Account::new(config)),

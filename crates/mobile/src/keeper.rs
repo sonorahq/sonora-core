@@ -139,7 +139,7 @@ impl Keeper {
             .inspect_err(|error| log::warn!("player: the kept queue is unreadable: {error}"))
             .unwrap_or_default();
         if let Some(left) = &mut kept.queue {
-            left.covers(|slug, cover| self.covers.signed(slug, cover));
+            left.covers(|slug, cover| self.covers.restored(slug, cover));
         }
         kept
     }

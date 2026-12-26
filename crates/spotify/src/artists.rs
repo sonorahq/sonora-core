@@ -564,9 +564,7 @@ pub(super) async fn cards(
 
 pub(super) fn artist_card(uri: &str, message: &ArtistMessage) -> Option<SavedArtist> {
     let id = uri.strip_prefix(ARTIST_PREFIX)?;
-    let cover = portraits(message)
-        .min_by_key(|image| wire::image_width(image))
-        .and_then(|image| wire::image_url(image.file_id()));
+    let cover = wire::listed(portraits(message)).and_then(|image| wire::image_url(image.file_id()));
     let name = match message.name() {
         "" => UNKNOWN,
         name => name,
@@ -652,7 +650,7 @@ fn group_uris<'a>(
         .map(|id| format!("{ALBUM_PREFIX}{id}"))
 }
 
-fn portraits(artist: &ArtistMessage) -> impl Iterator<Item = &Image> {
+fn portraits(artist: &ArtistMessage) -> impl Iterator<Item = &Image> + Clone {
     artist
         .portrait_group
         .iter()

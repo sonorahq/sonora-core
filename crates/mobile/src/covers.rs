@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use music::credentials;
+use spotify::SpotifyProvider;
 
 const FILE: &str = "covers.json";
 
@@ -75,6 +76,12 @@ impl Covers {
             true => signature.get(key).cloned(),
             false => Some(value.to_owned()),
         })
+    }
+
+    /// [`Self::signed`] for a list the phone kept. The first versions kept Spotify's covers at their
+    /// smallest size, which comes back as the one lists show.
+    pub fn restored(&self, slug: &str, cover: &str) -> Option<String> {
+        SpotifyProvider::listed_at(cover).or_else(|| self.signed(slug, cover))
     }
 
     /// Forgets the signature of an account that signed out, and learns none for it until
@@ -229,5 +236,19 @@ mod tests {
         let cover = "https://i.ytimg.com/vi/x/hq.jpg?s=1&t=2";
         assert_eq!(covers.bare("youtube", cover), cover);
         assert_eq!(covers.signed("youtube", cover).as_deref(), Some(cover));
+    }
+
+    #[test]
+    fn a_tiny_cover_an_older_version_kept_comes_back_at_the_size_of_a_list() {
+        let covers = Covers::in_memory();
+        let at = |code: &str| {
+            format!(
+                "https://image-cdn-fa.spotifycdn.com/image/ab67616d0000{code}0123456789abcdef01234567"
+            )
+        };
+        assert_eq!(covers.restored("spotify", &at("4851")), Some(at("1e02")));
+        assert_eq!(covers.restored("spotify", &at("b273")), Some(at("b273")));
+        let bare = covers.bare("plex", PLEX);
+        assert_eq!(covers.restored("plex", &bare).as_deref(), Some(PLEX));
     }
 }

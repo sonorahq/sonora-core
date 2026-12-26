@@ -177,7 +177,7 @@ impl Snapshots {
         }
         let mut rows = kept.rows;
         for row in &mut rows {
-            row.covers(&mut |cover| self.covers.signed(slug, cover));
+            row.covers(&mut |cover| self.covers.restored(slug, cover));
         }
         Some((kept.shape, rows))
     }

@@ -287,7 +287,7 @@ impl Store {
                     album: row.get(6)?,
                     album_id: row.get::<_, Option<String>>(7)?.map(|id| ItemId::read(&id)),
                     cover: cover
-                        .and_then(|cover| self.covers.signed(slug_of(scope), &cover))
+                        .and_then(|cover| self.covers.restored(slug_of(scope), &cover))
                         .map(Arc::from),
                     duration: Duration::from_millis(duration.max(0) as u64),
                     added_at: Some(played_at / 1_000),

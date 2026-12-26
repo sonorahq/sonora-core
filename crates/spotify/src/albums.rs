@@ -181,7 +181,7 @@ fn cover(album: &AlbumMessage, large: bool) -> Option<String> {
         .filter(|image| image.file_id.is_some());
     let image = match large {
         true => images.max_by_key(|image| wire::image_width(image)),
-        false => images.min_by_key(|image| image.width()),
+        false => wire::listed(images),
     }?;
     wire::image_url(image.file_id())
 }
