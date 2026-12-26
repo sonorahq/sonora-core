@@ -5,7 +5,7 @@ kept on disk and the rules of listening. No UI toolkit anywhere.
 
 [Sonora](https://github.com/sonorahq/sonora) for desktop wraps these crates in GPUI entities, and
 Sonora for iOS and Android link `crates/mobile`, one object over the rest that UniFFI turns into Swift
-and Kotlin. The desktop pins one revision of this repository and the phones a tag with its builds.
+and Kotlin. The desktop pins one revision of this repository and the phones a commit with its builds.
 
 ## Crate layout
 
@@ -121,9 +121,10 @@ it into the desktop's `Cargo.toml` together with the new revision. The same goes
 they follow by themselves. `vendor/rustls-platform-verifier` is there for Android alone and stays here.
 
 `scripts/mobile android|ios|ios-sim OUT` builds `mobile` and writes the library, its bindings and the
-licences of its crates. The phone apps link a build of it from a release and compile nothing. When one
-needs what is on main, push the next tag `mobile-v<number>`: `.github/workflows/mobile.yml` builds all three
-and publishes them, and `scripts/core --pin <tag>` in the app moves it there. To try a change out before
+licences of its crates. The phone apps link a published build of it and compile nothing. When one needs
+what is on main, run `gh workflow run mobile.yml`. It builds all three and publishes them as the package
+`ghcr.io/sonorahq/sonora-core` under the full commit, and `scripts/core --pin <commit>` in the app moves
+it there. This repository has no tags and no releases. To try a change out before
 that, build the app with `SONORA_CORE` set to this checkout.
 
 ## Code style

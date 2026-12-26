@@ -1,13 +1,13 @@
 name: mobile
 
-# Builds the library the phone apps link and publishes it as a release. A tag `mobile-v<number>` starts it.
-# The apps name that tag and the checksums of its files in their core.lock.
+# Builds the library the phone apps link and publishes it as the package ghcr.io/sonorahq/sonora-core,
+# under the commit it was built from. `gh workflow run mobile.yml` starts it for the head of main.
+# The apps name that commit and the checksums of its files in their core.lock.
 on:
-  push:
-    tags: ["mobile-v*"]
+  workflow_dispatch:
 
 concurrency:
-  group: mobile-${{ github.ref }}
+  group: mobile-${{ github.sha }}
 
 permissions:
   contents: read
@@ -68,17 +68,22 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
+      packages: write
     steps:
       - uses: actions/download-artifact@v8
         with:
           merge-multiple: true
 
-      - name: release
+      - uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
+
+      - name: package
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --latest=false --title "$GITHUB_REF_NAME" \
-            --notes "The library Sonora for iOS and Android link, with its bindings. The apps download it themselves." \
-            ./*.tar.gz
+          echo "$GH_TOKEN" | oras login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          oras push "ghcr.io/$GITHUB_REPOSITORY:$GITHUB_SHA" \
+            --artifact-type application/vnd.sonora.core \
+            --annotation "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --annotation "org.opencontainers.image.revision=$GITHUB_SHA" \
+            android.tar.gz:application/gzip ios.tar.gz:application/gzip ios-sim.tar.gz:application/gzip
+          echo "Pin it in the apps with \`scripts/core --pin $GITHUB_SHA\`." >> "$GITHUB_STEP_SUMMARY"
