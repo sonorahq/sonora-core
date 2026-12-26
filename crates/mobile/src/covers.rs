@@ -148,6 +148,13 @@ pub fn cover_key(address: String) -> String {
     blank(&address)
 }
 
+/// Whether the app may follow a redirect from the picture at `from` to `to`, which must not lead
+/// into the listener's network.
+#[uniffi::export]
+pub fn picture_may_redirect(from: String, to: String) -> bool {
+    music::picture::may_redirect(&from, &to)
+}
+
 /// `cover` with each signing parameter's value replaced in its place, since the providers compare
 /// addresses as text. Nothing when `value` has none for one of them.
 fn rewrite(cover: &str, mut value: impl FnMut(&str, &str) -> Option<String>) -> Option<String> {

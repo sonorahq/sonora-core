@@ -104,6 +104,17 @@ pub fn accepts(address: &str) -> bool {
         && Url::parse(address).is_ok_and(|url| url.scheme() == "https" && is_foreign(&url))
 }
 
+/// Whether an app that loads pictures through its system may follow a redirect from the picture at
+/// `from` to `to`. It is what [`send`] holds to, except that a public name which resolves to a
+/// private address goes unnoticed. A server may always move a picture on its own host.
+pub fn may_redirect(from: &str, to: &str) -> bool {
+    let (Ok(from), Ok(to)) = (Url::parse(from), Url::parse(to)) else {
+        return false;
+    };
+    let stays = on_web(&to) && to.host_str() == from.host_str();
+    stays || is_trusted(&origin(&to)) || check(&to).is_ok()
+}
+
 /// Fetches the picture at `address`, giving up after `timeout`. An answer that is not a success is
 /// an error, and no error names the address, which can carry credentials.
 pub async fn get(address: &str, timeout: Duration) -> Result<Vec<u8>> {
@@ -366,6 +377,23 @@ mod tests {
             "",
         ] {
             assert!(!accepts(shut), "{shut}");
+        }
+    }
+
+    #[test]
+    fn a_system_loader_follows_no_redirect_to_another_private_host() {
+        let (own, web) = ("http://192.168.7.7:4533/a", "https://example.com/a");
+        assert!(may_redirect(own, "https://192.168.7.7/a"));
+        assert!(may_redirect(own, web));
+        assert!(may_redirect(web, "http://i.scdn.co/a"));
+        for from in [own, web] {
+            for shut in [
+                "http://192.168.7.1/",
+                "http://localhost:631/",
+                "file:///etc/passwd",
+            ] {
+                assert!(!may_redirect(from, shut), "{from} to {shut}");
+            }
         }
     }
 
