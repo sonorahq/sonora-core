@@ -419,6 +419,14 @@ pub fn track(value: &Value) -> Option<Track> {
     Some(track)
 }
 
+/// A play of the listening history, with the moment it was played as when it was added, which is
+/// how the app's history reads a play.
+pub fn played(value: &Value) -> Option<Track> {
+    let mut track = track(value)?;
+    track.added_at = when(value, &["TS"]);
+    Some(track)
+}
+
 pub fn track_list(value: &Value) -> Vec<Track> {
     value
         .get("data")

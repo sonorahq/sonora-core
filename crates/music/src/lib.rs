@@ -186,6 +186,16 @@ pub struct Stream {
     pub shuffle: bool,
 }
 
+impl Stream {
+    /// How long a track has to play to count as a listen, unless it ran to its end before that.
+    const LISTENED: Duration = Duration::from_secs(30);
+
+    /// Whether the stream is long enough to count as a listen where a provider lists plays.
+    pub fn counts(&self) -> bool {
+        self.played >= Self::LISTENED || self.stopped == Cause::Finished
+    }
+}
+
 #[async_trait]
 pub trait MusicApi: Send + Sync {
     /// Diagnostics and reconciled moves from the last local scan, empty for streaming sources.

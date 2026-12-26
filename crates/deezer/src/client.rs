@@ -20,15 +20,15 @@ use music::features::{
 use music::{
     AccountChoice, Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile,
     ArtistRef, Encoding, Genre, GenreDetail, GenreItem, GenreSection, HomeFeed, Isrc, ItemId,
-    MediaKind, MusicApi, Offer, Page, Pages, Playlist, PlaylistDetail, Quality, RadioSeed,
-    ReleaseDate, SUGGESTIONS, SavedArtist, Track, UpcomingRelease, UserProfile, distinct_covers,
-    escape,
+    MediaKind, MusicApi, Offer, Page, Pages, Playlist, PlaylistDetail, Plays, Quality, RadioSeed,
+    ReleaseDate, SUGGESTIONS, SavedArtist, Stream, Track, UpcomingRelease, UserProfile,
+    distinct_covers, escape,
 };
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
 use tokio::time::Instant;
 
-use crate::{auth, decrypt, wire};
+use crate::{auth, decrypt, plays, wire};
 
 const GATEWAY: &str = "https://www.deezer.com/ajax/gw-light.php";
 const PUBLIC: &str = "https://api.deezer.com";
@@ -94,6 +94,8 @@ const UPLOAD_FORMAT: &str = "MP3_MISC";
 
 /// How many favorites a library page asks for at once.
 const LIBRARY_PAGE: u32 = 2000;
+/// How many plays one page of the listening history reads.
+const HISTORY_PAGE: u32 = 200;
 
 /// How many releases an artist page asks for. Deezer answers this many in one page, and even
 /// Bach comes to fewer than five hundred.
@@ -1539,6 +1541,43 @@ impl MusicApi for DeezerClient {
     async fn track(&self, track_id: &str) -> Result<Track> {
         let data = self.track_data(track_id).await?;
         wire::track(&data).with_context(|| format!("cannot read the deezer track {track_id}"))
+    }
+
+    async fn streamed(&self, stream: Stream) -> Result<()> {
+        let Some(listen) = plays::listen(&stream) else {
+            return Ok(());
+        };
+        self.gw("log.listen", listen)
+            .await
+            .context("cannot add the play to the deezer history")?;
+        log::debug!("deezer: reported a play of {}", stream.track_id);
+        Ok(())
+    }
+
+    async fn recently_played(&self) -> Result<Vec<Track>> {
+        Ok(self.recently_played_page(None).await?.tracks)
+    }
+
+    async fn recently_played_page(&self, from: Option<&str>) -> Result<Plays> {
+        let start: usize = from
+            .map_or(Ok(0), str::parse)
+            .context("cannot read where the next page of plays starts")?;
+        let user_id = self.user_id().await;
+        let results = self
+            .gw(
+                "user.getSongsHistory",
+                json!({ "USER_ID": user_id, "start": start, "nb": HISTORY_PAGE }),
+            )
+            .await
+            .context("cannot load the deezer history")?;
+        let rows = results["data"].as_array().map_or(&[][..], Vec::as_slice);
+        let end = start + rows.len();
+        let more = wire::number(&results, &["total"]).is_some_and(|total| end < total as usize);
+        Ok(Plays {
+            tracks: rows.iter().filter_map(wire::played).collect(),
+            next: (more && !rows.is_empty()).then(|| end.to_string()),
+            dated: true,
+        })
     }
 
     async fn credits(&self, track_id: &str) -> Result<Vec<music::Credit>> {
