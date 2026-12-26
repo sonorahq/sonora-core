@@ -432,17 +432,15 @@ impl PlexClient {
             }],
         };
         let formats: Vec<&str> = item.format.iter().map(|tag| tag.tag.as_str()).collect();
-        let compilation = formats
+        let compilation = item
+            .subformat
             .iter()
-            .any(|format| format.eq_ignore_ascii_case("compilation"));
+            .any(|tag| tag.tag.eq_ignore_ascii_case("compilation"));
         let year = item.year.unwrap_or(0);
         Album {
             cover: self.image(item.thumb.as_deref(), 300),
             cover_large: self.image(item.thumb.as_deref(), 600),
-            release_type: match formats.is_empty() {
-                true => ReleaseType::Album,
-                false => ReleaseType::from_musicbrainz(formats, compilation),
-            },
+            release_type: ReleaseType::from_musicbrainz(formats, compilation),
             release_date: item
                 .originally_available_at
                 .as_deref()
@@ -533,20 +531,24 @@ impl PlexClient {
         Ok(tracks)
     }
 
-    /// The releases of an artist.
+    /// The releases of an artist, of every kind. They are read from the library section, since the
+    /// children of an artist leave out singles, EPs, live albums and compilations. An artist of
+    /// another library, which a playlist can lead to, has nothing there and is read by its children.
     async fn artist_albums(&self, artist_id: &str) -> Result<Vec<Album>> {
-        Ok(self
+        let mut releases = self
             .listing(
-                &format!(
-                    "/library/metadata/{}/children",
-                    escape::component(artist_id)
-                ),
-                &[],
+                &self.section("/all"),
+                &[("type", ALBUMS), ("artist.id", artist_id)],
             )
-            .await?
-            .into_iter()
-            .map(|item| self.album(item))
-            .collect())
+            .await?;
+        if releases.is_empty() {
+            let children = format!(
+                "/library/metadata/{}/children",
+                escape::component(artist_id)
+            );
+            releases = self.listing(&children, &[]).await?;
+        }
+        Ok(releases.into_iter().map(|item| self.album(item)).collect())
     }
 
     /// The tracks of an artist that have been played the most.
