@@ -293,17 +293,25 @@ fn ended(pid: u32, program: &Path, data: &Path) -> bool {
     ours && unsafe { libc::kill(pid, libc::SIGKILL) } == 0
 }
 
-/// On Linux, stop Soloist when its launching thread exits.
+/// On Linux, stop Soloist when its launching thread exits and refuse to start if the app
+/// exited before the child could install the parent-death signal.
 #[cfg(target_os = "linux")]
 fn tie(command: &mut Command) {
-    // SAFETY: The pre-exec closure calls only async-signal-safe `prctl`.
+    // SAFETY: No pointers are passed to these process-control operations, and the pre-exec
+    // closure does not allocate or take locks.
     unsafe {
-        command.pre_exec(
-            || match libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) {
-                0 => Ok(()),
-                _ => Err(std::io::Error::last_os_error()),
-            },
-        );
+        let parent = libc::getpid();
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // A parent that died before prctl cannot send us the signal retroactively or
+            // receive a spawn error on the exec pipe.
+            if libc::getppid() != parent {
+                libc::_exit(libc::EXIT_FAILURE);
+            }
+            Ok(())
+        });
     }
 }
 
@@ -398,5 +406,85 @@ fn interrupt(child: &Child) {
     // SAFETY: The PID belongs to a child this process still owns.
     unsafe {
         libc::kill(pid, libc::SIGTERM);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::io::{BufRead as _, BufReader as BlockingReader, Write as _};
+    use std::os::unix::process::CommandExt as _;
+
+    // The helper starts with Sonora's normal pre-exec hook but waits before installing it.
+    // The outer test ends the launching process during that wait.
+    #[tokio::test]
+    async fn a_child_does_not_start_after_its_launcher_exits() {
+        const LAUNCHER: &str = "SONORA_TEST_SOLOIST_LAUNCHER";
+        if std::env::var_os(LAUNCHER).is_some() {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", "printf 'soloist-executed\\n'"]);
+            // SAFETY: Between fork and exec the hook only calls write and read.
+            unsafe {
+                command.pre_exec(|| {
+                    let ready = b"soloist-pre-exec\n";
+                    libc::write(libc::STDOUT_FILENO, ready.as_ptr().cast(), ready.len());
+                    let mut release = 0u8;
+                    libc::read(libc::STDIN_FILENO, (&mut release as *mut u8).cast(), 1);
+                    Ok(())
+                });
+            }
+            let mut command = Command::from(command);
+            tie(&mut command);
+            let _ = command.spawn();
+            return;
+        }
+
+        let mut launcher = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "daemon::tests::a_child_does_not_start_after_its_launcher_exits",
+                "--nocapture",
+            ])
+            .env(LAUNCHER, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = launcher.stdout.take().unwrap();
+        let mut input = launcher.stdin.take().unwrap();
+        let (line, lines) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for text in BlockingReader::new(stdout).lines().map_while(Result::ok) {
+                if line.send(text).is_err() {
+                    break;
+                }
+            }
+        });
+        let ready = loop {
+            match lines.recv_timeout(Duration::from_secs(5)) {
+                Ok(text) if text == "soloist-pre-exec" => break true,
+                Ok(_) => {}
+                Err(_) => break false,
+            }
+        };
+        // This is the test's own subprocess. Its fake child is still blocked on our pipe.
+        let _ = launcher.kill();
+        launcher.wait().unwrap();
+        assert!(ready, "the test helper never reached pre-exec");
+        input.write_all(b"1").unwrap();
+
+        let mut executed = false;
+        loop {
+            match lines.recv_timeout(Duration::from_secs(5)) {
+                Ok(text) => executed |= text == "soloist-executed",
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(error) => panic!("the test helper did not exit: {error}"),
+            }
+        }
+        reader.join().unwrap();
+        assert!(
+            !executed,
+            "Soloist ran after its launcher died during pre-exec"
+        );
     }
 }
