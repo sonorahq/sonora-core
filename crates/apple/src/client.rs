@@ -406,7 +406,7 @@ impl AppleClient {
         }
     }
 
-    /// The client the playback path fetches with, so it shares this one's connections.
+    /// The API client, also used for playback if the media client cannot be built.
     pub fn http(&self) -> &reqwest::Client {
         &self.http
     }

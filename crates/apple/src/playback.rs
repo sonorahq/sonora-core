@@ -22,10 +22,14 @@ use music::vault::Shelf;
 use music::{Ask, Encoding, PlaybackFactory, TrackId};
 use rodio::Source as _;
 use sound::decode::{self, Decoded};
-use sound::trim;
+use sound::{ranged, trim};
 
 use crate::client::AppleClient;
 use crate::stream;
+
+/// The catalog's length and loudness are optional. A retrying lookup must not hold a
+/// ready track for the full retry window.
+const DETAILS_PATIENCE: Duration = Duration::from_secs(5);
 
 /// Priming frames at the head of an Apple AAC encode, before the first frame of music.
 ///
@@ -54,12 +58,15 @@ pub struct Loaded {
 pub fn factory(client: AppleClient) -> Arc<dyn PlaybackFactory> {
     engine::factory(move |config| Apple {
         client: client.clone(),
+        media: ranged::media("apple", || client.http().clone()),
         shelf: config.vault.as_ref().map(|vault| vault.shelf("apple")),
     })
 }
 
 struct Apple {
     client: AppleClient,
+    /// A stalled read lets the download resume while the decoder still waits.
+    media: reqwest::Client,
     /// Where played tracks are kept, still encrypted the way Apple sent them.
     shelf: Option<Shelf>,
 }
@@ -91,15 +98,16 @@ impl Fetch for Apple {
         let id = track.require_provider()?;
         let (prepared, details) = tokio::join!(
             stream::prepare(
-                self.client.http(),
+                &self.media,
                 id,
                 self.client.user_token(),
                 ask.quality,
                 self.shelf.as_ref(),
             ),
-            self.client.playback_details(id),
+            tokio::time::timeout(DETAILS_PATIENCE, self.client.playback_details(id)),
         );
         let prepared = prepared?;
+        let details = details.unwrap_or_default();
         Ok(Loaded {
             duration: prepared.duration.or(details.duration),
             extended: prepared.extended,
