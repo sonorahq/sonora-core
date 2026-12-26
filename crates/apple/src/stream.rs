@@ -14,7 +14,9 @@ use music::cenc::Media;
 use music::hls::attributes;
 use music::vault::{Recording, Shelf};
 use music::{Encoding, Offer, Quality};
+use reqwest::header::{ACCEPT_ENCODING, HeaderMap, HeaderValue, USER_AGENT};
 use serde::{Deserialize, Serialize};
+use sound::ranged::{Address, Resuming};
 use widevine::{self, Cdm};
 
 use crate::auth::{self, AGENT};
@@ -205,8 +207,8 @@ async fn download(
     if resolved.key.is_some() {
         widevine::require()?;
     }
-    let response = open_asset(http, &resolved.asset, user_token).await?;
-    let total = response.content_length();
+    let asset = open_asset(http, &resolved.asset, user_token).await?;
+    let total = asset.total();
     let source = match shelf {
         Some(shelf) => {
             let (key_uri, key_id, song_id) = match &resolved.key {
@@ -223,9 +225,9 @@ async fn download(
                 extended: resolved.extended,
             };
             let facts = move || serde_json::to_vec(&facts).ok();
-            shelf.replace(adam_id, variant, facts, response)
+            shelf.replace(adam_id, variant, facts, asset)
         }
-        None => Recording::through(response),
+        None => Recording::through(asset),
     };
     match resolved.key.is_some() {
         true => Ok(Media::pulling(NAME, source, total)),
@@ -337,7 +339,7 @@ pub async fn resolve(
     };
     let request = http
         .post(PLAYBACK)
-        .header(reqwest::header::USER_AGENT, AGENT)
+        .header(USER_AGENT, AGENT)
         .header(reqwest::header::ORIGIN, "https://music.apple.com")
         .header(reqwest::header::REFERER, "https://music.apple.com/")
         .header(reqwest::header::AUTHORIZATION, format!("Bearer {bearer}"))
@@ -495,13 +497,13 @@ fn song_id(song: &serde_json::Value) -> Option<String> {
 }
 
 async fn read_playlist(http: &reqwest::Client, url: &str) -> Result<String> {
-    let response = http
-        .get(url)
-        .header(reqwest::header::USER_AGENT, AGENT)
-        .send()
+    let request = http.get(url).header(USER_AGENT, AGENT);
+    let response = send_reconnecting(request)
         .await
+        .map_err(reqwest::Error::without_url)
         .context("cannot fetch the media playlist")?
         .error_for_status()
+        .map_err(reqwest::Error::without_url)
         .context("apple refused the media playlist")?;
     if response
         .content_length()
@@ -512,6 +514,7 @@ async fn read_playlist(http: &reqwest::Client, url: &str) -> Result<String> {
     let text = response
         .text()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("cannot read the media playlist")?;
     match text.len() > TEXT_CEILING {
         true => bail!("the media playlist is implausibly long"),
@@ -594,7 +597,7 @@ async fn license(
     });
     let request = http
         .post(LICENSE)
-        .header(reqwest::header::USER_AGENT, AGENT)
+        .header(USER_AGENT, AGENT)
         .header(reqwest::header::ORIGIN, "https://music.apple.com")
         .header(reqwest::header::REFERER, "https://music.apple.com/")
         .header(reqwest::header::AUTHORIZATION, format!("Bearer {bearer}"))
@@ -636,20 +639,18 @@ async fn license(
         .context("the license is not base64")
 }
 
-/// Starts the asset request and reads its headers.
-async fn open_asset(
-    http: &reqwest::Client,
-    url: &str,
-    user_token: &str,
-) -> Result<reqwest::Response> {
-    http.get(url)
-        .header(reqwest::header::USER_AGENT, AGENT)
-        .header("x-apple-music-user-token", user_token)
-        .send()
-        .await
-        .context("cannot fetch the encrypted track")?
-        .error_for_status()
-        .context("apple refused the encrypted track")
+/// Keeps the same headers on a resumed request. Byte offsets must refer to the file itself,
+/// including on the first request, which carries no Range header.
+async fn open_asset(http: &reqwest::Client, url: &str, user_token: &str) -> Result<Resuming> {
+    let mut headers = HeaderMap::new();
+    headers.insert(USER_AGENT, HeaderValue::from_static(AGENT));
+    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    let mut token =
+        HeaderValue::from_str(user_token).context("cannot send the apple user token")?;
+    token.set_sensitive(true);
+    headers.insert("x-apple-music-user-token", token);
+    let address = Address::new(NAME, http.clone(), url.to_owned()).headers(headers);
+    Resuming::open(address).await
 }
 
 /// Sends `request` and sends it once more when the connection could not be opened. The play
@@ -663,7 +664,10 @@ async fn send_reconnecting(request: reqwest::RequestBuilder) -> reqwest::Result<
             let Some(again) = again else {
                 return Err(error);
             };
-            log::info!("apple: cannot connect, trying once more: {error}");
+            log::info!(
+                "apple: cannot connect, trying once more: {}",
+                error.without_url()
+            );
             again.send().await
         }
         answered => answered,
@@ -672,7 +676,54 @@ async fn send_reconnecting(request: reqwest::RequestBuilder) -> reqwest::Result<
 
 #[cfg(test)]
 mod tests {
+    use sound::stream::Source;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
     use super::*;
+
+    #[tokio::test]
+    async fn a_dropped_asset_resumes_at_the_first_missing_byte() {
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .ok();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/asset", listener.local_addr().unwrap());
+        let server = async {
+            for (status, body) in [
+                ("200 OK\r\nContent-Length: 8", "abcd"),
+                (
+                    "206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nContent-Length: 4",
+                    "efgh",
+                ),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    assert_ne!(socket.read_buf(&mut request).await.unwrap(), 0);
+                }
+                let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+                assert!(request.contains("x-apple-music-user-token: test\r\n"));
+                assert!(request.contains("accept-encoding: identity\r\n"));
+                assert_eq!(request.contains("range: bytes=4-\r\n"), body == "efgh");
+                let response = format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n{body}");
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        };
+        let read = async {
+            let mut source = open_asset(&reqwest::Client::new(), &url, "test")
+                .await
+                .unwrap();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = Source::chunk(&mut source).await.unwrap() {
+                bytes.extend_from_slice(&chunk);
+            }
+            assert_eq!(bytes, b"abcdefgh");
+        };
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(server, read) })
+            .await
+            .unwrap();
+    }
 
     /// What a `28:ctrp256` playlist actually looks like: one CENC key, named by its method and
     /// carrying the key id in a `data:` uri, with no `KEYFORMAT` at all.
