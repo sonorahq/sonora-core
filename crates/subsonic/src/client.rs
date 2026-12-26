@@ -19,8 +19,9 @@ use music::smart::SmartPlaylistUpdate;
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistProfile, Codec, CoverSize, Genre,
     GenreDetail, GenreItem, GenreSection, HomeFeed, ItemId, MediaKind, MusicApi, Playlist,
-    PlaylistDetail, RadioSeed, RadioStation, Report, SUGGESTIONS, SavedArtist, SmartPlaylist,
-    SmartRules, StationDraft, Track, Transcode, UserProfile, distinct_covers, iso_8601_to_epoch,
+    PlaylistDetail, Plays, RadioSeed, RadioStation, Report, SUGGESTIONS, SavedArtist,
+    SmartPlaylist, SmartRules, StationDraft, Track, Transcode, UserProfile, distinct_covers,
+    iso_8601_to_epoch,
 };
 use opensubsonic::api::lists::AlbumListType;
 use opensubsonic::data::{AlbumId3, AlbumWithSongsId3, Child, Genre as SourceGenre};
@@ -42,7 +43,9 @@ const SIMILAR_ARTISTS: usize = 6;
 const SIMILAR_RELEASES: usize = 2;
 const HOME_SONGS: i32 = 25;
 const HOME_ALBUMS: i32 = 12;
-/// How many albums playing an artist reads at once.
+/// How many of the albums played last the history reads its songs from.
+const RECENT_ALBUMS: i32 = 30;
+/// How many albums playing an artist or reading the history asks for at once.
 const ALBUM_READS: usize = 4;
 const LIBRARY_PAGE: i32 = 500;
 /// One page of the library membership walk.
@@ -1311,6 +1314,55 @@ impl MusicApi for SubsonicClient {
             .await
             .map_err(bare)
             .with_context(|| format!("cannot record a play of {track_id}"))
+    }
+
+    async fn recently_played(&self) -> Result<Vec<Track>> {
+        Ok(self.recently_played_page(None).await?.tracks)
+    }
+
+    /// Subsonic lists albums by when they were last played but not songs, so the songs are read
+    /// from those albums. OpenSubsonic servers say when each song was last played, which makes
+    /// one play per song. Any other server names no times and leaves the list empty.
+    async fn recently_played_page(&self, from: Option<&str>) -> Result<Plays> {
+        if from.is_some() {
+            return Ok(Plays::default());
+        }
+        let options = AlbumListOptions::new().size(RECENT_ALBUMS);
+        let albums = self
+            .client
+            .get_album_list2(AlbumListType::Recent, &self.scoped(options))
+            .await
+            .map_err(bare)
+            .context("cannot load the recently played albums")?;
+        let mut songs: Vec<(i64, Child)> = stream::iter(albums)
+            .map(|album| async move { self.client.get_album(&album.id).await })
+            .buffer_unordered(ALBUM_READS)
+            .filter_map(|album| async {
+                album
+                    .map_err(|error| {
+                        log::warn!(
+                            "subsonic: cannot read a recently played album: {}",
+                            bare(error)
+                        );
+                    })
+                    .ok()
+            })
+            .flat_map(|album| stream::iter(album.song))
+            .filter_map(|song| async { Some((iso_8601_to_epoch(song.played.as_deref())?, song)) })
+            .collect()
+            .await;
+        songs.sort_by_key(|(played, _)| std::cmp::Reverse(*played));
+        Ok(Plays {
+            tracks: songs
+                .into_iter()
+                .map(|(played, song)| Track {
+                    added_at: Some(played),
+                    ..self.song(song)
+                })
+                .collect(),
+            next: None,
+            dated: true,
+        })
     }
 
     async fn playlists(&self) -> Result<Vec<Playlist>> {
@@ -2710,6 +2762,15 @@ mod tests {
                 )
             }
             "getStarred2" => r#""starred2": {"song": [], "album": [], "artist": []}"#.to_owned(),
+            "getAlbumList2" if target.contains("type=recent") => {
+                r#""albumList2": {"album": [{"id": "al-in", "name": "Morning View"}, {"id": "al-out", "name": "Science"}]}"#.to_owned()
+            }
+            "getAlbum" if target.contains("id=al-in") => {
+                r#""album": {"id": "al-in", "name": "Morning View", "song": [{"id": "s-old", "isDir": false, "title": "Mexico", "played": "2026-12-01T10:00:00Z"}, {"id": "s-never", "isDir": false, "title": "Warning"}]}"#.to_owned()
+            }
+            "getAlbum" if target.contains("id=al-out") => {
+                r#""album": {"id": "al-out", "name": "Science", "song": [{"id": "s-new", "isDir": false, "title": "Vitamin", "played": "2026-12-02T10:00:00.5Z"}]}"#.to_owned()
+            }
             "getAlbumList2" => r#""albumList2": {"album": []}"#.to_owned(),
             "getArtists" => r#""artists": {"index": []}"#.to_owned(),
             "search3" => r#""searchResult3": {"song": [], "album": [], "artist": []}"#.to_owned(),
@@ -2774,6 +2835,19 @@ mod tests {
         assert!(logo.contains("/rest/getCoverArt") && logo.contains("id=ra-ra-1_6740a1f0"));
         assert_eq!(stations[0].cover, None);
         assert_eq!(stations[1].server_cover, None);
+    }
+
+    #[tokio::test]
+    async fn the_history_lists_played_songs_newest_first() {
+        let stub = Stub::start().await;
+        let plays = stub.client(None).recently_played_page(None).await.unwrap();
+        let heard: Vec<_> = plays
+            .tracks
+            .iter()
+            .map(|track| (track.provider_id().unwrap(), track.added_at.unwrap()))
+            .collect();
+        assert_eq!(heard, [("s-new", 1_796_205_600), ("s-old", 1_796_119_200)]);
+        assert!(plays.dated);
     }
 
     /// Every browsing, searching, starring, genre and home call the scope belongs on sends it.
