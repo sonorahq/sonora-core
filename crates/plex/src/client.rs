@@ -532,17 +532,23 @@ impl PlexClient {
     }
 
     /// The releases of an artist, of every kind. They are read from the library section, since the
-    /// children of an artist leave out singles, EPs, live albums and compilations.
+    /// children of an artist leave out singles, EPs, live albums and compilations. An artist of
+    /// another library, which a playlist can lead to, has nothing there and is read by its children.
     async fn artist_albums(&self, artist_id: &str) -> Result<Vec<Album>> {
-        Ok(self
+        let mut releases = self
             .listing(
                 &self.section("/all"),
                 &[("type", ALBUMS), ("artist.id", artist_id)],
             )
-            .await?
-            .into_iter()
-            .map(|item| self.album(item))
-            .collect())
+            .await?;
+        if releases.is_empty() {
+            let children = format!(
+                "/library/metadata/{}/children",
+                escape::component(artist_id)
+            );
+            releases = self.listing(&children, &[]).await?;
+        }
+        Ok(releases.into_iter().map(|item| self.album(item)).collect())
     }
 
     /// The tracks of an artist that have been played the most.
