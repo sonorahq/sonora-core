@@ -3,12 +3,14 @@
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
-use music::features::{AiMarks, Radio};
+use futures::{StreamExt as _, stream};
+use music::features::{AiMarks, Radio, SmartPlaylists};
 use music::{
-    Album, GenreDetail, GenreItem, GenreSection, ItemId, ReleaseType, SectionLink, Track, TrackId,
+    Album, GenreDetail, GenreItem, GenreSection, ItemId, Playlist, ReleaseType, SectionLink, Track,
+    TrackId,
 };
 
 use crate::ai::drop_marked;
@@ -50,6 +52,16 @@ pub const ADDED_LIMIT: usize = 20;
 /// The Fluent keys the added shelves are titled with, the names of the pages they open.
 pub const RELEASES_TITLE: &str = "nav-releases";
 pub const EDITORS_TITLE: &str = "nav-new";
+
+/// The Fluent key over the shelf of playable stations and smart playlists.
+pub const STATIONS_TITLE: &str = "home-stations";
+
+/// How many smart-playlist rules requests may be in flight at once.
+const RULE_READS: usize = 4;
+
+/// The deadline gives each provider enough time for a rules read and any follow-up requests
+/// it needs, while bounding how long a stalled response blocks the other cards.
+const RULE_WAIT: Duration = Duration::from_secs(6);
 
 /// The Fluent key over the shelf of what was played lately. A provider that puts it over a shelf of
 /// its own vouches that the shelf holds what Sonora played too.
@@ -449,8 +461,96 @@ fn artist_key(track: &Track) -> &str {
 /// and the editors' picks. A shelf the provider has of one of these gives way to Sonora's, so none
 /// is there twice, and leads the page itself where Sonora has none. `drawn` is the page the
 /// listener looks at. A shelf already drawn there stays where it is with the cards it has, and one
-/// that only arrives now goes to the end, so nothing moves under their eyes.
+/// that only arrives now goes to the end, so nothing moves under their eyes. `stations` leads all of
+/// them, and is the one shelf that takes new cards at its end while it is drawn. A shelf of
+/// nothing but stations that are all on it gives way to it.
 pub fn composed(
+    sections: &[GenreSection],
+    played: Option<&GenreSection>,
+    released: &[Album],
+    editors: Option<&GenreSection>,
+    stations: Option<GenreSection>,
+    drawn: Option<&[GenreSection]>,
+) -> Vec<GenreSection> {
+    let shown = drawn.and_then(|page| {
+        let at = page
+            .iter()
+            .position(|section| section.title == STATIONS_TITLE)?;
+        Some((&page[..at], &page[at], &page[at + 1..]))
+    });
+    let row = match shown {
+        Some((_, shelf, _)) => Some(extended_stations(shelf, stations)),
+        None => stations,
+    };
+    let Some(row) = row else {
+        return led(sections, played, released, editors, drawn);
+    };
+    let sections: Vec<GenreSection> = sections
+        .iter()
+        .filter(|section| {
+            !section
+                .items
+                .iter()
+                .all(|item| matches!(item, GenreItem::Station(_)) && holds(&row, item))
+        })
+        .cloned()
+        .collect();
+    // The other shelves know their places on a page without Stations.
+    let others = match shown {
+        Some((before, _, after)) => Some([before, after].concat()),
+        None => drawn.map(<[GenreSection]>::to_vec),
+    };
+    let others = others.as_deref().filter(|page| !page.is_empty());
+    let mut page = led(&sections, played, released, editors, others);
+    let at = match (shown, drawn) {
+        (Some((before, ..)), _) => stations_position(before, &page),
+        (None, Some(_)) => page.len(),
+        (None, None) => 0,
+    };
+    page.insert(at, row);
+    page
+}
+
+/// Where Stations goes back on a page: after the closest shelf that preceded it and is still there,
+/// or first if none is.
+fn stations_position(preceding: &[GenreSection], page: &[GenreSection]) -> usize {
+    preceding
+        .iter()
+        .rev()
+        .find_map(|section| {
+            page.iter()
+                .position(|kept| kept == section)
+                .or_else(|| page.iter().position(|kept| kept.title == section.title))
+        })
+        .map_or(0, |position| position + 1)
+}
+
+/// The drawn Stations shelf with the cards of `fresh` it lacks at its end. No card on it moves or
+/// changes.
+fn extended_stations(shown: &GenreSection, fresh: Option<GenreSection>) -> GenreSection {
+    let mut shelf = shown.clone();
+    for item in fresh.into_iter().flat_map(|fresh| fresh.items) {
+        if shelf.items.len() >= ADDED_LIMIT {
+            break;
+        }
+        if !holds(&shelf, &item) {
+            shelf.items.push(item);
+        }
+    }
+    shelf
+}
+
+/// Whether a card of the same station or playlist is on `shelf`, whatever cover and name it has there.
+fn holds(shelf: &GenreSection, item: &GenreItem) -> bool {
+    shelf.items.iter().any(|card| match (card, item) {
+        (GenreItem::Station(card), GenreItem::Station(item)) => card.id == item.id,
+        (GenreItem::Playlist(card), GenreItem::Playlist(item)) => card.id == item.id,
+        _ => false,
+    })
+}
+
+/// The page [`composed`] makes, before Stations goes on it.
+fn led(
     sections: &[GenreSection],
     played: Option<&GenreSection>,
     released: &[Album],
@@ -516,6 +616,124 @@ pub fn quick_picks(recent: &[GenreItem], picks: &[GenreItem]) -> Vec<GenreItem> 
         .collect()
 }
 
+/// The verified cards and unresolved rule lookups in the order the provider listed them.
+#[derive(Clone, Default)]
+pub struct SmartPlaylistScan {
+    entries: Vec<PlaylistRules>,
+}
+
+#[derive(Clone)]
+enum PlaylistRules {
+    Confirmed(Playlist),
+    Pending(Playlist),
+}
+
+impl SmartPlaylistScan {
+    /// The playlists whose rules the provider confirmed.
+    pub fn playlists(&self) -> impl Iterator<Item = &Playlist> {
+        self.entries.iter().filter_map(|entry| match entry {
+            PlaylistRules::Confirmed(playlist) => Some(playlist),
+            PlaylistRules::Pending(_) => None,
+        })
+    }
+
+    /// Whether a rule read failed or ran out of time and can be tried again.
+    pub fn incomplete(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| matches!(entry, PlaylistRules::Pending(_)))
+    }
+
+    /// Tries the unresolved reads again while retaining the positions of verified cards.
+    pub async fn retry(self, smart: &dyn SmartPlaylists) -> Self {
+        read_playlist_rules(self.entries.into_iter(), smart).await
+    }
+}
+
+/// Read-only is also used for ordinary playlists that the user cannot edit. Ask the rules API
+/// before showing one, keeping the listing order and limiting the number of concurrent reads.
+pub async fn smart_playlists(
+    playlists: Vec<Playlist>,
+    smart: &dyn SmartPlaylists,
+) -> SmartPlaylistScan {
+    let mut seen = HashSet::new();
+    let candidates = playlists
+        .into_iter()
+        .filter(|playlist| playlist.read_only && !playlist.name.is_empty())
+        .filter(|playlist| seen.insert(playlist.id.clone()))
+        .map(PlaylistRules::Pending);
+    read_playlist_rules(candidates, smart).await
+}
+
+async fn read_playlist_rules(
+    candidates: impl Iterator<Item = PlaylistRules>,
+    smart: &dyn SmartPlaylists,
+) -> SmartPlaylistScan {
+    let warned = Once::new();
+    let checks = stream::iter(candidates)
+        .map(async |entry| {
+            let PlaylistRules::Pending(playlist) = entry else {
+                return Some(entry);
+            };
+            let read = smart.smart_playlist(playlist.id.as_str());
+            match tokio::time::timeout(RULE_WAIT, read).await {
+                Ok(Ok(detail)) => detail
+                    .rules
+                    .is_some()
+                    .then_some(PlaylistRules::Confirmed(playlist)),
+                Ok(Err(error)) => {
+                    warned.call_once(|| {
+                        log::warn!("home: cannot read a playlist's rules: {error:#}")
+                    });
+                    Some(PlaylistRules::Pending(playlist))
+                }
+                Err(_) => Some(PlaylistRules::Pending(playlist)),
+            }
+        })
+        .buffered(RULE_READS)
+        .filter_map(std::future::ready);
+    let mut checks = std::pin::pin!(checks);
+    let mut scan = SmartPlaylistScan::default();
+    let mut confirmed = 0;
+    while let Some(entry) = checks.next().await {
+        confirmed += usize::from(matches!(entry, PlaylistRules::Confirmed(_)));
+        scan.entries.push(entry);
+        if confirmed == ADDED_LIMIT {
+            break;
+        }
+    }
+    scan
+}
+
+/// Collects distinct playable stations from the feed, followed by the verified smart playlists.
+/// The two keep their own card types and playback behavior.
+pub fn stations_shelf<'a>(
+    plays_stations: bool,
+    recent: &[GenreItem],
+    sections: &[GenreSection],
+    smart: impl IntoIterator<Item = &'a Playlist>,
+) -> Option<GenreSection> {
+    let mut seen = HashSet::new();
+    let stations = sections
+        .iter()
+        .flat_map(|section| &section.items)
+        .chain(recent)
+        .filter(|item| {
+            plays_stations
+                && matches!(item, GenreItem::Station(station) if seen.insert(station.id.clone()))
+        })
+        .cloned();
+    let items: Vec<_> = stations
+        .chain(smart.into_iter().cloned().map(GenreItem::Playlist))
+        .take(ADDED_LIMIT)
+        .collect();
+    (!items.is_empty()).then(|| GenreSection {
+        title: STATIONS_TITLE.to_owned(),
+        items,
+        more: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -524,14 +742,17 @@ mod tests {
 
     use anyhow::Result;
     use async_trait::async_trait;
-    use music::features::Radio;
+    use music::features::{Radio, SmartPlaylists};
+    use music::smart::{SmartPlaylist, SmartPlaylistUpdate, SmartRules};
     use music::{
-        Album, ArtistRef, GenreItem, GenreSection, ItemId, ReleaseType, SectionLink, Track, TrackId,
+        Album, ArtistRef, GenreItem, GenreSection, ItemId, Playlist, ReleaseType, SectionLink,
+        Station, Track, TrackId,
     };
 
     use super::{
         ADDED_LIMIT, ALBUM_COUNT, ALBUM_EVERY, EDITORS_TITLE, LIMIT, NEWEST_TITLE, PLAYED_TITLE,
-        RELEASES_TITLE, SIMILAR_COUNT, composed, library_mix, mixed, played_shelf, quick_picks,
+        RELEASES_TITLE, RULE_WAIT, SIMILAR_COUNT, STATIONS_TITLE, composed, library_mix, mixed,
+        played_shelf, quick_picks, smart_playlists, stations_shelf,
     };
 
     fn track(name: &str, index: usize, artist: usize) -> Track {
@@ -734,14 +955,14 @@ mod tests {
             shelf("Recently Played", 2),
             shelf("New releases for you", 2),
         ];
-        let page = composed(&feed, Some(&played), &albums(1), Some(&editors), None);
+        let page = composed(&feed, Some(&played), &albums(1), Some(&editors), None, None);
         assert_eq!(
             titles(&page),
             [PLAYED_TITLE, RELEASES_TITLE, EDITORS_TITLE, "Mixes"]
         );
 
         // With nothing to put in their place the service's own lead.
-        let page = composed(&feed, None, &[], None, None);
+        let page = composed(&feed, None, &[], None, None, None);
         assert_eq!(
             titles(&page),
             ["Recently Played", "New releases for you", "Mixes"]
@@ -753,7 +974,7 @@ mod tests {
             shelf(NEWEST_TITLE, 2),
             shelf(PLAYED_TITLE, 2),
         ];
-        let page = composed(&own, Some(&played), &[], None, None);
+        let page = composed(&own, Some(&played), &[], None, None, None);
         assert_eq!(titles(&page), [PLAYED_TITLE, NEWEST_TITLE, "Mixes"]);
         assert_eq!(page[0], own[2]);
     }
@@ -761,9 +982,9 @@ mod tests {
     #[test]
     fn a_drawn_page_keeps_its_shelves_in_place() {
         let feed = [shelf("Mixes", 2), shelf("New releases", 2)];
-        let drawn = composed(&feed, None, &[], None, None);
+        let drawn = composed(&feed, None, &[], None, None, None);
         let played = shelf(PLAYED_TITLE, 1);
-        let page = composed(&feed, Some(&played), &albums(1), None, Some(&drawn));
+        let page = composed(&feed, Some(&played), &albums(1), None, None, Some(&drawn));
         assert_eq!(titles(&page), ["New releases", "Mixes", PLAYED_TITLE]);
     }
 
@@ -808,5 +1029,206 @@ mod tests {
         let picks = [song.clone(), other.clone(), album.clone()];
         let shown = quick_picks(&[album.clone(), song.clone()], &picks);
         assert_eq!(shown, [album, song, other]);
+    }
+
+    #[test]
+    fn stations_lead_the_page_and_stay_beside_the_shelf_they_follow() {
+        let stations = || Some(shelf(STATIONS_TITLE, 1));
+        let feed = [shelf("one", 1), shelf("two", 1)];
+        let page = composed(&feed, None, &[], None, stations(), None);
+        assert_eq!(titles(&page), [STATIONS_TITLE, "one", "two"]);
+
+        let drawn = composed(&feed, None, &[], None, None, None);
+        let late = composed(&feed, None, &[], None, stations(), Some(&drawn));
+        assert_eq!(titles(&late), ["one", "two", STATIONS_TITLE]);
+
+        // A shelf that leaves takes its place with it, so Stations moves up beside the one before.
+        let feed = [shelf("one", 1), shelf("three", 1)];
+        let page = composed(&feed, None, &[], None, stations(), Some(&late));
+        assert_eq!(titles(&page), ["one", STATIONS_TITLE, "three"]);
+
+        // Until the feed is in, Stations is all there is, and the rest then lands under it.
+        let alone = composed(&[], None, &[], None, stations(), None);
+        let page = composed(&feed, None, &[], None, stations(), Some(&alone));
+        assert_eq!(titles(&page), [STATIONS_TITLE, "one", "three"]);
+    }
+
+    #[test]
+    fn a_shelf_of_the_same_stations_gives_way() {
+        let mut recovered = station("a");
+        if let GenreItem::Station(station) = &mut recovered {
+            station.cover = Some("another".to_owned());
+        }
+        let section = |title: &str, items: Vec<GenreItem>| GenreSection {
+            title: title.to_owned(),
+            items,
+            more: None,
+        };
+        let feed = [
+            section(
+                "Picks",
+                vec![station("a"), GenreItem::Playlist(playlist("p", false))],
+            ),
+            section("Stations for You", vec![station("b"), recovered]),
+        ];
+        let stations = || stations_shelf(true, &[], &feed, &[]);
+        let page = composed(&feed, None, &[], None, stations(), None);
+        assert_eq!(titles(&page), [STATIONS_TITLE, "Picks"]);
+        assert_eq!(page[0].items, [station("a"), station("b")]);
+        let again = composed(&feed, None, &[], None, stations(), Some(&page));
+        assert_eq!(again, page);
+        // A provider whose stations do not play keeps its shelf.
+        let page = composed(&feed, None, &[], None, None, None);
+        assert_eq!(titles(&page), ["Picks", "Stations for You"]);
+    }
+
+    #[test]
+    fn drawn_stations_only_take_new_cards_at_their_end() {
+        let native = station("shared id");
+        let smart = playlist("shared id", true);
+        let mut renamed = smart.clone();
+        renamed.name = "a changed name".to_owned();
+        let stations = |plays: bool, smart: &[Playlist]| {
+            stations_shelf(plays, std::slice::from_ref(&native), &[], smart)
+        };
+        let over = |drawn: Option<GenreSection>, fresh| {
+            let drawn = composed(&[], None, &[], None, drawn, None);
+            let page = composed(&[], None, &[], None, fresh, Some(&drawn));
+            page.into_iter().next().unwrap().items
+        };
+
+        let fresh = || stations(true, std::slice::from_ref(&renamed));
+        let first = stations(false, std::slice::from_ref(&smart));
+        assert_eq!(
+            over(first, fresh()),
+            [GenreItem::Playlist(smart), native.clone()]
+        );
+        assert_eq!(
+            over(stations(true, &[]), fresh()),
+            [native.clone(), GenreItem::Playlist(renamed.clone())]
+        );
+
+        let many: Vec<_> = (0..ADDED_LIMIT)
+            .map(|index| playlist(&format!("playlist {index}"), true))
+            .collect();
+        let full = over(stations(true, &[]), stations(false, &many));
+        assert_eq!(full.len(), ADDED_LIMIT);
+        assert_eq!(full[0], native);
+    }
+
+    fn playlist(id: &str, read_only: bool) -> Playlist {
+        Playlist {
+            id: ItemId::provider(id),
+            name: id.to_owned(),
+            read_only,
+            ..Playlist::default()
+        }
+    }
+
+    fn station(id: &str) -> GenreItem {
+        GenreItem::Station(Station {
+            id: ItemId::provider(id),
+            name: id.to_owned(),
+            cover: None,
+        })
+    }
+
+    #[test]
+    fn the_shelf_keeps_item_types_and_deduplicates_stations_from_the_feed() {
+        let personal = station("personal");
+        let recent = [personal.clone(), station("recent")];
+        let sections = [GenreSection {
+            items: vec![
+                GenreItem::Playlist(playlist("ordinary", false)),
+                personal.clone(),
+            ],
+            ..GenreSection::default()
+        }];
+        let smart = playlist("from rules", true);
+        let shelf = stations_shelf(true, &recent, &sections, std::slice::from_ref(&smart)).unwrap();
+        assert_eq!(
+            shelf.items,
+            [personal, station("recent"), GenreItem::Playlist(smart)]
+        );
+        assert!(stations_shelf(false, &recent, &sections, &[]).is_none());
+        assert!(stations_shelf(true, &[], &[], &[]).is_none());
+    }
+
+    #[derive(Default)]
+    struct Rules {
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl SmartPlaylists for Rules {
+        async fn smart_playlist(&self, id: &str) -> anyhow::Result<SmartPlaylist> {
+            if id == "stalled" {
+                return std::future::pending().await;
+            }
+            let mut calls = self.calls.lock().unwrap();
+            let first = !calls.iter().any(|called| called == id);
+            calls.push(id.to_owned());
+            drop(calls);
+            let rules = match id {
+                "plain" => None,
+                "first" if first => anyhow::bail!("connection reset"),
+                "first" | "smart" => Some(SmartRules::default()),
+                _ => panic!("unexpected rules lookup: {id}"),
+            };
+            Ok(SmartPlaylist {
+                rules,
+                synced: id == "smart",
+                ..SmartPlaylist::default()
+            })
+        }
+
+        async fn create_smart_playlist(&self, _: &str, _: &SmartRules) -> anyhow::Result<String> {
+            unreachable!();
+        }
+
+        async fn update_smart_playlist(
+            &self,
+            _: &str,
+            _: SmartPlaylistUpdate,
+        ) -> anyhow::Result<SmartPlaylist> {
+            unreachable!();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_partial_rules_scan_retries_only_failures_in_listing_order() {
+        let smart = playlist("smart", true);
+        let first = playlist("first", true);
+        let rules = Rules::default();
+        let candidates = vec![
+            playlist("manual", false),
+            playlist("plain", true),
+            first.clone(),
+            smart.clone(),
+            smart.clone(),
+        ];
+        let scan = smart_playlists(candidates, &rules).await;
+        assert!(scan.incomplete());
+        assert_eq!(scan.playlists().collect::<Vec<_>>(), [&smart]);
+
+        let scan = scan.retry(&rules).await;
+        assert!(!scan.incomplete());
+        assert_eq!(scan.playlists().collect::<Vec<_>>(), [&first, &smart]);
+        assert_eq!(
+            *rules.calls.lock().unwrap(),
+            ["plain", "first", "smart", "first"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_lookup_releases_the_cards_after_its_deadline() {
+        let rules = Rules::default();
+        let smart = playlist("smart", true);
+        let began = tokio::time::Instant::now();
+        let scan = smart_playlists(vec![playlist("stalled", true), smart.clone()], &rules).await;
+
+        assert_eq!(began.elapsed(), RULE_WAIT);
+        assert!(scan.incomplete());
+        assert_eq!(scan.playlists().collect::<Vec<_>>(), [&smart]);
     }
 }

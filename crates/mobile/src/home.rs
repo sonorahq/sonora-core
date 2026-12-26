@@ -1,6 +1,6 @@
-//! Puts the home page together: the shelves of what was played lately, of new releases and of
-//! editors' picks, then what the service lists, and a mix of the library where the service picks nothing. The rules and
-//! figures are `logic::home`'s.
+//! Puts the home page together: the shelves of stations, of what was played lately, of new releases
+//! and of editors' picks, then what the service lists, and a mix of the library where the service picks
+//! nothing. The rules and figures are `logic::home`'s.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use anyhow::Result;
 use logic::home::{
-    PLAYED_TITLE, RECENT_LIMIT, RETRIES, blank, composed, editors_shelf, library_mix, played_shelf,
-    pruned, quick_picks,
+    PLAYED_TITLE, RECENT_LIMIT, RETRIES, SmartPlaylistScan, blank, composed, editors_shelf,
+    library_mix, played_shelf, pruned, quick_picks, smart_playlists, stations_shelf,
 };
-use music::features::{EditorsPicks, Radio};
-use music::{Album, GenreItem, GenreSection, SectionLink, Track};
+use music::features::{EditorsPicks, Radio, SmartPlaylists, Stations};
+use music::{Album, GenreItem, GenreSection, Playlist, SectionLink, Track};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
@@ -29,6 +29,9 @@ use crate::session::{Accounts, Signed};
 
 /// How long the stored editors' picks stand in for the provider's own.
 const KEEP_EDITORS: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// How long the provider has to list the playlists that may be smart.
+const LIST_WAIT: Duration = Duration::from_secs(12);
 
 /// Where a home feed lands as it fills. Every call carries the whole feed so far, so each one
 /// replaces the last. Called from a background thread, also after `home` has returned.
@@ -83,6 +86,10 @@ struct Parts {
     /// What was played lately: at first what the phone logged, then with what the provider remembers
     /// from other devices.
     played: Option<GenreSection>,
+    /// Whether the provider plays the stations its feed lists.
+    plays_stations: bool,
+    /// The playlists the provider fills by rules, which stand beside its stations.
+    smart: Vec<Playlist>,
     feeding: bool,
     /// The provider's shelves as they came, when some list a playlist without its name.
     unnamed: Option<Vec<GenreSection>>,
@@ -173,23 +180,30 @@ impl Parts {
         quick_picks.is_empty() && !self.mixed
     }
 
-    /// What was played lately, the new releases and the editors' picks, then the provider's other
-    /// shelves. `held` is the page on screen, whose
-    /// shelves stay where they are.
+    /// The stations, what was played lately, the new releases and the editors' picks, then the
+    /// provider's other shelves. `held` is the page on screen, whose shelves stay where they are.
+    /// The stations wait for no feed, and the other added shelves do.
     fn compose(
         &self,
         sections: &[GenreSection],
         held: Option<&Vec<GenreSection>>,
     ) -> Vec<GenreSection> {
-        if sections.is_empty() && (self.feeding || self.recent.is_empty()) {
-            return Vec::new();
-        }
         let held = held.map(Vec::as_slice);
+        let stations = stations_shelf(
+            self.plays_stations,
+            &self.recent,
+            &self.sections,
+            &self.smart,
+        );
+        if sections.is_empty() && (self.feeding || self.recent.is_empty()) {
+            return composed(&[], None, &[], None, stations, held);
+        }
         composed(
             sections,
             self.played.as_ref(),
             &self.released,
             self.editors.as_ref(),
+            stations,
             held,
         )
     }
@@ -320,6 +334,40 @@ impl Read {
                 .ok();
         }
         self.change(|parts| parts.editors = shelf);
+    }
+
+    /// Reads which playlists the provider fills by rules, for the shelf of stations. What does not
+    /// answer is read again after every pause, and what did stays on the page meanwhile.
+    async fn smart(&self) {
+        let Some(smart) = self.signed.features.get::<dyn SmartPlaylists>() else {
+            return;
+        };
+        let mut pauses = RETRIES.into_iter();
+        let mut scan: Option<SmartPlaylistScan> = None;
+        loop {
+            let read = match scan.take() {
+                Some(scan) => Some(scan.retry(smart.as_ref()).await),
+                None => match tokio::time::timeout(LIST_WAIT, self.signed.api.playlists()).await {
+                    Ok(Ok(playlists)) => Some(smart_playlists(playlists, smart.as_ref()).await),
+                    Ok(Err(error)) => {
+                        log::warn!("home: no smart playlists: {error:#}");
+                        None
+                    }
+                    Err(_) => None,
+                },
+            };
+            if let Some(scan) = &read {
+                self.change(|parts| parts.smart = scan.playlists().cloned().collect());
+                if !scan.incomplete() {
+                    return;
+                }
+            }
+            scan = read;
+            let Some(pause) = pauses.next() else {
+                return;
+            };
+            tokio::time::sleep(pause).await;
+        }
     }
 
     /// Names the playlists the feed listed without a name, and gives the ones without a picture
@@ -483,6 +531,7 @@ impl Homes {
                 released,
                 editors: stored,
                 played,
+                plays_stations: signed.features.has::<dyn Stations>(),
                 feeding: true,
                 ..Parts::default()
             };
@@ -506,7 +555,7 @@ impl Homes {
                     .ok();
                 read.finish().await;
             };
-            futures::join!(first, read.pick());
+            futures::join!(first, read.pick(), read.smart());
         });
         if let Some(before) = self.reads().insert(owner, task.abort_handle()) {
             before.abort();
@@ -561,7 +610,7 @@ fn identity(item: &GenreItem) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use logic::home::{EDITORS_TITLE, RELEASES_TITLE};
+    use logic::home::{EDITORS_TITLE, RELEASES_TITLE, STATIONS_TITLE};
 
     use music::{ArtistRef, ItemId, TrackId};
 
@@ -642,6 +691,19 @@ mod tests {
         assert_eq!(titles(&empty.drawn()), [RELEASES_TITLE, EDITORS_TITLE]);
         empty.feeding = true;
         assert!(titles(&empty.drawn()).is_empty());
+    }
+
+    #[test]
+    fn stations_stand_first_without_waiting_for_the_feed() {
+        let mut parts = Parts {
+            feeding: true,
+            smart: vec![Playlist::default()],
+            ..Parts::default()
+        };
+        assert_eq!(titles(&parts.drawn()), [STATIONS_TITLE]);
+        let alone = parts.drawn_over(&Drawn::default());
+        parts.sections = vec![shelf("one", &[1], None)];
+        assert_eq!(titles(&parts.drawn_over(&alone)), [STATIONS_TITLE, "one"]);
     }
 
     #[test]

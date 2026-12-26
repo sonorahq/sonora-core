@@ -488,6 +488,7 @@ fn played(title: &str) -> bool {
 fn heading(title: &str) -> String {
     let words = match title {
         "home-quick-picks" => "Quick picks",
+        "home-stations" => "Stations",
         "home-recently-added" => "Recently added",
         "home-newest-releases" => "Newest releases",
         "home-recently-played" => "Recently played",
