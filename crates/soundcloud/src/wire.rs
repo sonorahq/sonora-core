@@ -163,7 +163,7 @@ pub(crate) fn track(value: &Value) -> Option<Track> {
             .or_else(|| millis(value, "duration"))
             .unwrap_or_default(),
         release_date: released.and_then(ReleaseDate::parse),
-        explicit: publisher["explicit"].as_bool().unwrap_or(false),
+        explicit: explicit(value),
         genres: shown(value, "genre")
             .map(|genre| vec![genre.to_owned()])
             .unwrap_or_default(),
@@ -176,6 +176,13 @@ pub(crate) fn track(value: &Value) -> Option<Track> {
         .into(),
         ..Track::default()
     })
+}
+
+/// Whether the publisher marks the track explicit. A [`stub`] says nothing and is not.
+fn explicit(track: &Value) -> bool {
+    track["publisher_metadata"]["explicit"]
+        .as_bool()
+        .unwrap_or(false)
 }
 
 /// Whether the account hears the whole track. api-v2 answers each account with its own
@@ -314,7 +321,7 @@ pub(crate) fn is_album(value: &Value) -> bool {
 }
 
 /// A release: on SoundCloud an album, an EP, a single or a compilation is a playlist that says
-/// which it is.
+/// which it is. It counts as explicit when one of the songs it lists in full does.
 pub(crate) fn album(value: &Value) -> Option<Album> {
     let user = &value["user"];
     let released = shown(value, "release_date")
@@ -339,6 +346,7 @@ pub(crate) fn album(value: &Value) -> Option<Album> {
         track_count: count(value),
         release_date: released,
         label: shown(value, "label_name").unwrap_or_default().to_owned(),
+        explicit: rows(&value["tracks"]).iter().any(explicit),
         ..Album::default()
     })
 }
@@ -397,6 +405,7 @@ pub(crate) fn single(value: &Value) -> Option<Album> {
         year: track.release_date.map_or(0, |date| date.year() as i32),
         track_count: 1,
         release_date: track.release_date,
+        explicit: track.explicit,
         ..Album::default()
     })
 }

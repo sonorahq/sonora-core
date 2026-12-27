@@ -65,6 +65,8 @@ const BRIDGE: &str = r#"(() => {
 
 /// How many tracks a session keeps for playlists opened again.
 const KNOWN: usize = 10_000;
+/// How many releases a session keeps for the tracks that pointed at them.
+const RELEASES: usize = 1_000;
 /// How many waveform addresses a session keeps for song pages about to draw them.
 const WAVEFORMS: usize = 64;
 
@@ -126,6 +128,9 @@ struct Inner {
     /// Where the waveforms of the tracks lately read one by one are kept, by track id, so the
     /// song page that read a track draws its waveform without reading the track again.
     waveforms: std::sync::Mutex<HashMap<String, String>>,
+    /// The releases that tracks pointing at one turned out to come out on, by track id, so the
+    /// shelves of an album page do not look the page's release up once more.
+    releases: std::sync::Mutex<HashMap<String, String>>,
 }
 
 impl SoundCloudClient {
@@ -147,6 +152,7 @@ impl SoundCloudClient {
                 challenging: Mutex::new(()),
                 known: std::sync::Mutex::new(HashMap::new()),
                 waveforms: std::sync::Mutex::new(HashMap::new()),
+                releases: std::sync::Mutex::new(HashMap::new()),
             }),
         };
         let me = client.get("me", &[]).await?;
@@ -216,6 +222,23 @@ impl SoundCloudClient {
     /// only once.
     pub(crate) fn waveform_of(&self, track: &str) -> Option<String> {
         self.inner.waveforms.lock().ok()?.remove(track)
+    }
+
+    /// Keeps `release` as the one `track` came out on, for [`release_of`](Self::release_of). The
+    /// store starts over once it holds [`RELEASES`] of them.
+    pub(crate) fn note_release(&self, track: &str, release: &str) {
+        let Ok(mut releases) = self.inner.releases.lock() else {
+            return;
+        };
+        if releases.len() >= RELEASES {
+            releases.clear();
+        }
+        releases.insert(track.to_owned(), release.to_owned());
+    }
+
+    /// The release `track` came out on, when this session looked it up before.
+    pub(crate) fn release_of(&self, track: &str) -> Option<String> {
+        self.inner.releases.lock().ok()?.get(track).cloned()
     }
 
     /// The web player's `client_id` in use, which stream urls carry too.

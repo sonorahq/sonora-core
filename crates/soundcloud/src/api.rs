@@ -16,16 +16,17 @@ use base64::engine::general_purpose::STANDARD;
 use futures::{StreamExt as _, TryStreamExt as _};
 use jiff::civil::Date;
 use music::cover::{self, CoverLimits};
+use music::editions;
 use music::features::{
     CollectionRadio, CommentLikes, CommentWriting, Comments, NewReleases, PlaylistCovers,
     PlaylistOrder, PlaylistVisibility, Radio, Reposts, ServerShares, Waveforms,
 };
 use music::{
-    Album, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Comment, Contributor, CoverSize,
-    Credit, Engagement, Fans, Feed, Found, Genre, GenreDetail, GenreItem, GenreSection, HomeFeed,
-    MediaKind, Mixed, MusicApi, Page, Pages, PlayedFrom, Playlist, PlaylistDetail, Plays,
-    RadioSeed, ReleaseDate, SavedArtist, SearchPart, Track, TrackId, TrackNotes, UserProfile,
-    order,
+    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Comment,
+    Contributor, CoverSize, Credit, Engagement, Fans, Feed, Found, Genre, GenreDetail, GenreItem,
+    GenreSection, HomeFeed, ItemId, MediaKind, Mixed, MusicApi, Page, Pages, PlayedFrom, Playlist,
+    PlaylistDetail, Plays, RadioSeed, ReleaseDate, SUGGESTIONS, SavedArtist, SearchPart, Track,
+    TrackId, TrackNotes, UserProfile, order,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -65,6 +66,10 @@ const TOP: usize = 10;
 
 /// How many releases an artist page opens with, before its catalogue reads the rest.
 const RELEASES: &str = "24";
+
+/// How many of an artist's sets the shelves of an album page are picked from, the most one request
+/// answers.
+const BESIDE: usize = 200;
 
 /// How many playlists a genre page lists beside the genre's chart.
 const GENRE_PLAYLISTS: &str = "20";
@@ -590,7 +595,11 @@ impl MusicApi for SoundCloudClient {
     }
 
     async fn album(&self, album_id: &str) -> Result<AlbumDetail> {
+        let pointer = album_id.strip_prefix(wire::TRACK_ALBUM);
         let album_id = self.release(album_id).await?;
+        if let Some(track) = pointer {
+            self.note_release(track, &album_id);
+        }
         if let Some(track) = album_id.strip_prefix(wire::TRACK_RELEASE) {
             return self.single(track).await;
         }
@@ -623,12 +632,38 @@ impl MusicApi for SoundCloudClient {
                 track.cover = cover.clone();
             }
         }
+        album.explicit |= tracks.iter().any(|track| track.explicit);
         album.date_tracks(&mut tracks);
         Ok(AlbumDetail {
             album,
             tracks,
             release_at: None,
         })
+    }
+
+    /// The uploader's other sets, read in one request. DataDome answers a burst with a captcha,
+    /// so singles uploaded outside any set, which take a listing of their own, are left out.
+    async fn album_catalogue(
+        &self,
+        album_id: &str,
+        artist_id: Option<&str>,
+    ) -> Result<AlbumCatalogue> {
+        let Some(artist_id) = artist_id else {
+            return Ok(AlbumCatalogue::default());
+        };
+        let noted = album_id
+            .strip_prefix(wire::TRACK_ALBUM)
+            .and_then(|track| self.release_of(track));
+        let own = match noted {
+            Some(release) => release,
+            None => self.release(album_id).await?,
+        };
+        let path = format!("users/{}/albums", numeric(artist_id)?);
+        let sets = self
+            .first(&path, BESIDE, |page| wire::rows(page).to_vec())
+            .await
+            .context("cannot load more from the artist")?;
+        Ok(beside(&sets, &ItemId::provider(own)))
     }
 
     async fn album_tracks(&self, album_id: &str) -> Result<Vec<Track>> {
@@ -1627,6 +1662,31 @@ fn releases(sets: &[Value]) -> Vec<Album> {
         .collect()
 }
 
+/// The shelves of the page of the release `own`, out of its uploader's sets.
+fn beside(sets: &[Value], own: &ItemId) -> AlbumCatalogue {
+    let mut listing = music::newest_first(releases(sets));
+    if !listing.iter().any(|album| album.id == *own) {
+        // a set left out as part of another still has a page, and that other is its version
+        listing.extend(
+            sets.iter()
+                .filter_map(wire::album)
+                .find(|album| album.id == *own),
+        );
+    }
+    let versions = editions::versions(&listing, own);
+    let also_like = editions::distinct(listing)
+        .into_iter()
+        .filter(|album| album.id != *own)
+        .filter(|album| !versions.iter().any(|version| version.id == album.id))
+        .take(SUGGESTIONS)
+        .collect();
+    AlbumCatalogue {
+        versions,
+        also_like,
+        similar: Vec::new(),
+    }
+}
+
 /// The urn of a selection or an item.
 fn urn(value: &Value) -> &str {
     wire::text(value, "urn").unwrap_or_default()
@@ -1688,4 +1748,56 @@ fn follow_signature(me: &str, artist: &str, client_id: &str) -> String {
         ((hash >> 1) + ((hash & 1) << 23) + u32::from(byte)) & 0x00FF_FFFF
     });
     format!("{FOLLOW_VERSION}:{hash:x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(id: u64, title: &str, released: &str, songs: &[u64]) -> Value {
+        let tracks: Vec<Value> = songs.iter().map(|id| json!({ "id": id })).collect();
+        json!({
+            "id": id, "title": title, "is_album": true, "set_type": "album",
+            "release_date": released, "track_count": songs.len(), "tracks": tracks,
+            "user": { "id": 7, "username": "Artist" },
+        })
+    }
+
+    fn names(albums: &[Album]) -> Vec<&str> {
+        albums.iter().map(|album| album.name.as_str()).collect()
+    }
+
+    #[test]
+    fn an_album_page_parts_its_versions_from_the_uploaders_other_sets() {
+        let mut sets = vec![
+            set(1, "Night", "2020-01-01T00:00:00Z", &[1, 2]),
+            set(2, "Night (Deluxe)", "2021-01-01T00:00:00Z", &[1, 2, 3]),
+            set(3, "Day", "2022-01-01T00:00:00Z", &[4, 5]),
+            set(4, "Day (Slowed)", "2023-01-01T00:00:00Z", &[6, 7]),
+        ];
+        let page = beside(&sets, &ItemId::provider("2"));
+        assert_eq!(names(&page.versions), ["Night"]);
+        assert_eq!(names(&page.also_like), ["Day"]);
+
+        // a single uploaded outside any set is in no listing of sets
+        let page = beside(&sets, &ItemId::provider("soundcloud:tracks:9"));
+        assert!(page.versions.is_empty());
+        assert_eq!(names(&page.also_like), ["Day", "Night"]);
+
+        // a bonus disc filed under the album's name stays out of listings but has a page
+        sets[1] = set(5, "Night", "2020-01-01T00:00:00Z", &[2]);
+        let page = beside(&sets, &ItemId::provider("5"));
+        assert_eq!(names(&page.versions), ["Night"]);
+        assert_eq!(names(&page.also_like), ["Day"]);
+    }
+
+    #[test]
+    fn a_set_is_explicit_by_a_song_it_lists_in_full() {
+        let mut release = set(1, "Night", "2020-01-01T00:00:00Z", &[1, 2]);
+        assert!(!wire::album(&release).unwrap().explicit);
+        release["tracks"][0] = json!({
+            "id": 1, "title": "Song", "publisher_metadata": { "explicit": true },
+        });
+        assert!(wire::album(&release).unwrap().explicit);
+    }
 }
