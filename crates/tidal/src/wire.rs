@@ -2,15 +2,17 @@
 //! contract and fields come and go between endpoints, so every read goes through tolerant
 //! helpers rather than derived structs.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use jiff::SignedDuration;
 use jiff::civil::Date;
 use music::{
     Album, ArtistRef, Contributor, Credit, Follower, Genre, GenreItem, GenreSection, ItemId,
     Playlist, ReleaseType, SavedArtist, Track, TrackId, calendar, editions,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// The cover size used in lists, and the one used on a page header.
 pub const COVER: u32 = 320;
@@ -506,6 +508,84 @@ pub fn distinct(releases: Vec<Release>) -> Vec<Album> {
     kept.into_iter().map(|release| release.album).collect()
 }
 
+/// The releases of a catalogue listing apart from those in Dolby Atmos alone, newest first. The
+/// masters [`distinct`] folds stay apart, since one can hold a song the others lack, and the one it
+/// prefers comes first among the releases of a day.
+pub fn masters(mut releases: Vec<Release>) -> Vec<Album> {
+    releases.retain(|release| !release.atmos_only);
+    releases.sort_by_key(|release| {
+        Reverse((release.album.explicit, release.hires, release.popularity))
+    });
+    music::newest_first(releases.into_iter().map(|release| release.album).collect())
+}
+
+/// The songs of `releases` out of an answer of Tidal's published api that came with
+/// `items.artists`. The answer carries only the first songs of a long release, so a release whose
+/// songs are not all there is left out.
+pub fn release_songs(answer: &Value, releases: &[Album]) -> HashMap<ItemId, Vec<Track>> {
+    let listed = answer["data"].as_array().into_iter().flatten();
+    listed
+        .filter_map(|row| {
+            let id = text(row, "id")?;
+            let release = releases.iter().find(|release| release.id.as_str() == id)?;
+            let items = &row["relationships"]["items"];
+            let songs: Vec<Track> = items["data"]
+                .as_array()?
+                .iter()
+                .filter(|item| text(item, "type") == Some("tracks"))
+                .map(|item| published_track(answer, item, release))
+                .collect::<Option<_>>()?;
+            let whole =
+                items["links"].get("next").is_none() && songs.len() >= release.track_count as usize;
+            whole.then(|| (release.id.clone(), songs))
+        })
+        .collect()
+}
+
+/// A track of Tidal's published api, put into the shape [`track`] reads. `item` is its row in the
+/// track list of `release`. One whose artists are not all in the answer is not read.
+fn published_track(answer: &Value, item: &Value, release: &Album) -> Option<Track> {
+    let id = text(item, "id")?;
+    let object = included(answer, "tracks", id)?;
+    let about = &object["attributes"];
+    let credited = &object["relationships"]["artists"];
+    if credited["links"].get("next").is_some() {
+        return None;
+    }
+    let artists: Vec<Value> = credited["data"]
+        .as_array()?
+        .iter()
+        .map(|artist| {
+            let id = text(artist, "id")?;
+            let name = text(&included(answer, "artists", id)?["attributes"], "name")?;
+            Some(json!({ "id": id, "name": name }))
+        })
+        .collect::<Option<_>>()?;
+    let streams = about["availability"]
+        .as_array()
+        .is_some_and(|ways| ways.iter().any(|way| way.as_str() == Some("STREAM")));
+    let length: SignedDuration = text(about, "duration")?.parse().ok()?;
+    let mut track = track(&json!({
+        "id": id,
+        "title": about["title"],
+        "version": about["version"],
+        "isrc": about["isrc"],
+        "explicit": about["explicit"],
+        "ai": about["ai"],
+        "duration": length.as_secs(),
+        "popularity": decimal(about, "popularity").map(|share| (share * 100.0).round()),
+        "allowStreaming": streams,
+        "audioModes": about["mediaTags"],
+        "trackNumber": item["meta"]["trackNumber"],
+        "volumeNumber": item["meta"]["volumeNumber"],
+        "artists": artists,
+    }))?;
+    track.album = release.name.as_str().into();
+    track.album_id = Some(release.id.clone());
+    track.cover = release.cover.as_deref().map(Into::into);
+    Some(track)
+}
+
 /// An artist's portrait, or the album cover Tidal names in its place for an artist it keeps no
 /// portrait of, which is what its own players draw then. Tidal serves a cover at both portrait
 /// sizes.
@@ -953,13 +1033,13 @@ fn atmos_only(value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use jiff::civil::date;
-    use music::{GenreItem, ReleaseType};
+    use music::{GenreItem, ItemId, ReleaseType};
     use serde_json::json;
 
     use super::{
-        PORTRAIT, PORTRAIT_LARGE, account, album, artist, explore_links, genre, members,
-        page_sections, page_versions, playlist, portrait, release_list, released_since, versions,
-        with_explore,
+        PORTRAIT, PORTRAIT_LARGE, account, album, artist, explore_links, genre, masters, members,
+        page_sections, page_versions, playlist, portrait, release_list, release_songs,
+        released_since, versions, with_explore,
     };
 
     #[test]
@@ -976,6 +1056,69 @@ mod tests {
         };
         assert_eq!(kept(date(2026, 6, 23)), (2, true));
         assert_eq!(kept(date(2020, 1, 1)), (4, false));
+    }
+
+    #[test]
+    fn a_release_an_answer_cuts_short_is_left_out() {
+        let release = |id: &str, tracks: u32| {
+            album(&json!({"id": id, "title": "Pike", "cover": "aa-bb", "numberOfTracks": tracks}))
+                .unwrap()
+        };
+        let row = |id: &str, track: &str, links: serde_json::Value| {
+            json!({"id": id, "relationships": {"items": {"links": links, "data": [
+                {"id": track, "type": "tracks", "meta": {"volumeNumber": 2, "trackNumber": 3}},
+                {"id": "11", "type": "videos", "meta": {"volumeNumber": 2, "trackNumber": 4}}
+            ]}}})
+        };
+        let answer = json!({
+            "data": [
+                row("1", "10", json!({})),
+                row("2", "10", json!({"next": "/more"})),
+                row("3", "10", json!({})),
+                row("4", "12", json!({}))
+            ],
+            "included": [
+                {"id": "10", "type": "tracks",
+                 "attributes": {"title": "Hush", "version": "Live", "isrc": "X", "duration": "PT1H2M3S",
+                                "popularity": 0.546, "explicit": true, "availability": ["STREAM"],
+                                "mediaTags": ["LOSSLESS"]},
+                 "relationships": {"artists": {"data": [{"id": "7", "type": "artists"}]}}},
+                {"id": "12", "type": "tracks",
+                 "attributes": {"title": "Cut", "duration": "PT3M", "availability": ["STREAM"]},
+                 "relationships": {"artists": {"data": [{"id": "7", "type": "artists"},
+                                                        {"id": "8", "type": "artists"}]}}},
+                {"id": "7", "type": "artists", "attributes": {"name": "Buckethead"}}
+            ]
+        });
+        let releases = [("1", 1), ("2", 1), ("3", 2), ("4", 1)].map(|(id, n)| release(id, n));
+        let songs = release_songs(&answer, &releases);
+        assert_eq!(songs.len(), 1);
+        let [song] = songs[&ItemId::provider("1")].as_slice() else {
+            panic!("the video counts as a song");
+        };
+        assert_eq!(song.name, "Hush (Live)");
+        assert_eq!(song.duration.as_secs(), 3723);
+        assert_eq!((song.disc_number, song.track_number), (2, 3));
+        assert_eq!(song.popularity, 55);
+        assert_eq!(&*song.album, "Pike");
+        assert_eq!(&*song.artists, "Buckethead");
+        assert!(song.playable && song.explicit);
+    }
+
+    #[test]
+    fn an_atmos_master_never_stands_in_for_the_stereo_one() {
+        let twin = |id: u32, mode: &str, popularity: u32| {
+            json!({"id": id, "title": "Seeing Green", "releaseDate": "2021-05-14", "numberOfTracks": 1,
+                   "audioModes": [mode], "popularity": popularity})
+        };
+        let page = json!({"items": [
+            twin(1, "STEREO", 10), twin(2, "DOLBY_ATMOS", 90), twin(3, "STEREO", 20)
+        ]});
+        let ids: Vec<ItemId> = masters(release_list(&page))
+            .into_iter()
+            .map(|album| album.id)
+            .collect();
+        assert_eq!(ids, ["3", "1"].map(ItemId::provider));
     }
 
     #[test]
