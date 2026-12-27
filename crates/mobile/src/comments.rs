@@ -107,6 +107,49 @@ struct Held {
     answers: HashMap<String, Answers>,
     /// Counts the times the listing was started over, so replies asked for before are left out.
     round: u64,
+    /// Counts what the listener wrote and took off, so a listing asked for before leaves it be.
+    changes: u64,
+    /// The likes on their way, by comment.
+    likes: HashMap<String, Liking>,
+}
+
+/// The changes of one like that the service has not answered yet.
+struct Liking {
+    /// How the comment stands for the service.
+    known: bool,
+    waiting: usize,
+}
+
+impl Held {
+    /// Shows a like before the service has it, and answers whether that changes anything.
+    fn like(&mut self, id: &str, liked: bool) -> bool {
+        let changed = self.discussion.like(id, liked);
+        if changed {
+            let liking = self.likes.entry(id.to_owned());
+            liking
+                .or_insert(Liking {
+                    known: !liked,
+                    waiting: 0,
+                })
+                .waiting += 1;
+        }
+        changed
+    }
+
+    /// Takes in how the service answered a like, `taken` being what it has now unless it refused.
+    /// After the last answer the comment stands as the service has it.
+    fn liked(&mut self, id: &str, taken: Option<bool>) {
+        let Some(liking) = self.likes.get_mut(id) else {
+            return;
+        };
+        liking.known = taken.unwrap_or(liking.known);
+        liking.waiting -= 1;
+        if liking.waiting == 0 {
+            let known = liking.known;
+            self.likes.remove(id);
+            self.discussion.like(id, known);
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -383,16 +426,23 @@ impl SongComments {
     pub async fn reload(self: Arc<Self>) -> Result<CommentSheet, CoreError> {
         self.run(|own| async move {
             let mut listing = own.listing.lock().await;
-            let mut anew = Listing::Unread;
-            let first = next(&mut anew, own.open()).await?;
-            {
+            let mut anew;
+            loop {
+                let before = own.held().changes;
+                anew = Listing::Unread;
+                let first = next(&mut anew, own.open()).await?;
                 let mut held = own.held();
+                // What was written meanwhile may be missing from this page, and what was deleted in it.
+                if held.changes != before {
+                    continue;
+                }
                 held.discussion.restart();
                 held.answers.clear();
                 held.round += 1;
                 held.read = true;
                 held.ended = first.is_none();
                 held.discussion.admit(first.unwrap_or_default());
+                break;
             }
             *listing = anew;
             if own.held().discussion.comments().len() < FEW {
@@ -509,6 +559,7 @@ impl SongComments {
             let mut held = own.held();
             let id = written.id.clone();
             held.discussion.place(written);
+            held.changes += 1;
             own.found(&held, &id).context("the comment is gone")
         })
         .await
@@ -523,7 +574,9 @@ impl SongComments {
                 .get()
                 .context("the service takes no comments")?;
             service.delete_comment(&own.id, &comment_id).await?;
-            own.held().discussion.remove(&comment_id);
+            let mut held = own.held();
+            held.discussion.remove(&comment_id);
+            held.changes += 1;
             Ok(())
         })
         .await
@@ -537,7 +590,7 @@ impl SongComments {
         liked: bool,
     ) -> Result<SongComment, CoreError> {
         self.run(|own| async move {
-            let changed = own.held().discussion.like(&comment_id, liked);
+            let changed = own.held().like(&comment_id, liked);
             if changed {
                 let written = async {
                     let _liking = own.liking.lock().await;
@@ -548,10 +601,10 @@ impl SongComments {
                         .context("the service takes no likes on comments")?;
                     service.set_comment_liked(&own.id, &comment_id, liked).await
                 };
-                if let Err(error) = written.await {
-                    own.held().discussion.like(&comment_id, !liked);
-                    return Err(error);
-                }
+                let written = written.await;
+                own.held()
+                    .liked(&comment_id, written.is_ok().then_some(liked));
+                written?;
             }
             let held = own.held();
             own.found(&held, &comment_id).context("the comment is gone")

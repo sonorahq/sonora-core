@@ -45,6 +45,8 @@ struct Talkative {
     refuses: AtomicBool,
     reads: AtomicUsize,
     writes: Mutex<Vec<String>>,
+    /// Holds the next listing back until it is let go.
+    gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 
 impl Talkative {
@@ -73,6 +75,10 @@ impl Comments for Talkative {
         self.reads.fetch_add(1, Ordering::Relaxed);
         tokio::task::yield_now().await;
         let listing = self.listings.lock().unwrap().pop_front();
+        let gate = self.gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.await.ok();
+        }
         Ok(pages(listing.context("nothing left to read")?))
     }
     async fn comment_replies(&self, _: &str, _: &str) -> Result<Pages<Comment>> {
@@ -84,6 +90,7 @@ impl Comments for Talkative {
 #[async_trait]
 impl CommentLikes for Talkative {
     async fn set_comment_liked(&self, _: &str, comment: &str, liked: bool) -> Result<()> {
+        tokio::task::yield_now().await;
         self.write(format!("like {comment} {liked}"))
     }
 }
@@ -247,6 +254,40 @@ async fn a_reload_that_fails_leaves_what_is_shown() {
     assert_eq!(shown(&comments.sheet()), ["old"]);
     let sheet = comments.reload().await.unwrap();
     assert_eq!(shown(&sheet), ["new", "older"]);
+}
+
+#[tokio::test]
+async fn a_reload_keeps_what_was_written_while_it_read() {
+    let rig = rig(vec![
+        vec![Some(vec![comment("a")])],
+        vec![Some(vec![comment("a")])],
+        vec![Some(vec![comment("mine"), comment("a")])],
+    ]);
+    let comments = rig.comments;
+    comments.clone().more().await.unwrap();
+    let (open, gate) = tokio::sync::oneshot::channel();
+    *rig.service.gate.lock().unwrap() = Some(gate);
+    let reload = tokio::spawn(comments.clone().reload());
+    while rig.service.gate.lock().unwrap().is_some() {
+        tokio::task::yield_now().await;
+    }
+    comments.post("mine".into(), 0, None).await.unwrap();
+    open.send(()).unwrap();
+    assert_eq!(shown(&reload.await.unwrap().unwrap()), ["mine", "a"]);
+}
+
+#[tokio::test]
+async fn likes_refused_one_after_the_other_end_where_they_began() {
+    let rig = rig(vec![vec![Some(vec![comment("a")])]]);
+    let comments = rig.comments;
+    comments.clone().more().await.unwrap();
+    rig.service.refuses.store(true, Ordering::Relaxed);
+    let (liked, taken_back) = futures::join!(
+        comments.clone().set_liked("a".into(), true),
+        comments.clone().set_liked("a".into(), false)
+    );
+    assert!(liked.is_err() && taken_back.is_err());
+    assert!(!comments.sheet().threads[0].comment.liked);
 }
 
 #[tokio::test]
