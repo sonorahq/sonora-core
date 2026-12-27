@@ -428,8 +428,10 @@ pub trait Profiles: Send + Sync {
         Ok(self.user(user_id).await?.who)
     }
 
-    /// The link that opens the profile on the service, or `None` where it has no public page.
-    fn user_url(&self, user_id: &str) -> Option<String>;
+    /// [`UserDetail::artist`] alone, for a link to an account opened where only music can be.
+    async fn artist_page(&self, user_id: &str) -> Result<Option<ItemId>> {
+        Ok(self.user(user_id).await?.artist)
+    }
 }
 
 /// The accounts that follow an account, and those it follows, can be listed.

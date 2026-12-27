@@ -8,11 +8,12 @@ use anyhow::{Context as _, Result};
 use music::features::Stations;
 use music::link::Linked;
 use music::{
-    Album, ArtistRef, ItemId, Mixed, MusicApi, Playlist, RadioStation, SavedArtist, SearchPart,
-    Station, Track, TrackId,
+    Album, ArtistRef, Features, ItemId, Mixed, MusicApi, Playlist, RadioStation, SavedArtist,
+    SearchPart, Station, Track, TrackId,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::links;
 use crate::pages::Peek;
 
 /// How many hits of each kind a search shows.
@@ -277,12 +278,8 @@ pub struct SearchRows<'a> {
 
 /// Loads the linked item's metadata without changing the active provider or playback. A station
 /// is read through `stations`, the provider's own.
-pub async fn linked_hit(
-    client: &dyn MusicApi,
-    stations: Option<&dyn Stations>,
-    linked: Linked,
-) -> Result<Hit> {
-    match linked {
+pub async fn linked_hit(client: &dyn MusicApi, features: &Features, linked: Linked) -> Result<Hit> {
+    match links::as_music(linked, features).await? {
         Linked::Track(id) => Ok(Hit::Song(Box::new(client.track(&id).await?))),
         Linked::Artist(id) => {
             let artist = client.artist(&id).await?;
@@ -314,7 +311,9 @@ pub async fn linked_hit(
             }))
         }
         Linked::Station(id) => {
-            let stations = stations.context("the provider plays no stations")?;
+            let stations = features
+                .get::<dyn Stations>()
+                .context("the provider plays no stations")?;
             Ok(Hit::Station(Box::new(stations.station(&id).await?)))
         }
         _ => anyhow::bail!("link has no searchable metadata"),

@@ -10,7 +10,8 @@ use async_trait::async_trait;
 use futures::StreamExt as _;
 use music::features::{AccountFollows, Circles, Profiles};
 use music::{
-    Circle, Contributor, Follower, GenreItem, Pages, SHELF, UserDetail, UserShelf, UserShelfKind,
+    Circle, Contributor, Follower, GenreItem, ItemId, Pages, SHELF, UserDetail, UserShelf,
+    UserShelfKind,
 };
 use serde_json::Value;
 
@@ -40,10 +41,9 @@ impl Profiles for SoundCloudClient {
         wire::person(&user).context("soundcloud answered without the account")
     }
 
-    /// SoundCloud's pages go by permalink, which only the account itself names, so the link comes
-    /// from `server_share` as an artist's does.
-    fn user_url(&self, _user_id: &str) -> Option<String> {
-        None
+    async fn artist_page(&self, user_id: &str) -> Result<Option<ItemId>> {
+        let user = self.raw_user(numeric(user_id)?).await?;
+        Ok(wire::account(&user).and_then(|page| page.artist))
     }
 }
 

@@ -432,6 +432,7 @@ pub(crate) fn account(user: &Value) -> Option<UserDetail> {
             .filter(|handle| !handle.eq_ignore_ascii_case(&who.name))
             .map(str::to_owned),
         about: shown(user, "description").map(str::to_owned),
+        url: shown(user, "permalink_url").map(str::to_owned),
         banner: banner(user),
         followers: user["followers_count"].as_u64(),
         following: user["followings_count"].as_u64(),

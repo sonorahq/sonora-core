@@ -19,6 +19,8 @@ pub struct UserDetail {
     pub handle: Option<String>,
     /// What the account wrote about itself, as plain text.
     pub about: Option<String>,
+    /// The link that opens the page on the service, or `None` where it has no public one.
+    pub url: Option<String>,
     /// A wide picture for the top of the page.
     pub banner: Option<String>,
     /// Left empty rather than zero when the service does not say.
@@ -70,6 +72,7 @@ pub enum UserShelfKind {
     /// Playlists of others the account saved.
     SavedPlaylists,
     Albums,
+    TopAlbums,
     TopArtists,
     RecentArtists,
     /// Artists the account follows or marked as favorites.

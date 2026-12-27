@@ -35,6 +35,7 @@ impl Profiles for DeezerClient {
         let own = who.id == listener;
         if wire::hidden(data) && !own {
             return Ok(UserDetail {
+                url: Some(page_url(&who.id)),
                 who,
                 ..UserDetail::default()
             });
@@ -72,6 +73,11 @@ impl Profiles for DeezerClient {
                 GenreItem::Album,
             ),
             UserShelf::of(
+                UserShelfKind::TopAlbums,
+                read(wire::rows(&home["top_album"]), wire::album),
+                GenreItem::Album,
+            ),
+            UserShelf::of(
                 UserShelfKind::TopArtists,
                 read(wire::rows(&home["top_artist"]), wire::saved_artist),
                 GenreItem::Artist,
@@ -87,6 +93,7 @@ impl Profiles for DeezerClient {
             following: wire::number(data, &["NB_FOLLOWING"]),
             followed: data["FOLLOW"].as_bool().filter(|_| !own),
             shelves: shelves.into_iter().flatten().collect(),
+            url: Some(page_url(&who.id)),
             who,
             ..UserDetail::default()
         })
@@ -98,11 +105,6 @@ impl Profiles for DeezerClient {
             .await
             .context("cannot read a deezer profile")?;
         wire::account(&page["DATA"]["USER"]).context("the deezer profile names no account")
-    }
-
-    fn user_url(&self, user_id: &str) -> Option<String> {
-        let id = escape::component(user_id);
-        Some(format!("https://www.deezer.com/profile/{id}"))
     }
 }
 
@@ -246,4 +248,11 @@ fn circle_page(rows: &[Value], total: usize) -> Page<Follower> {
             .map(|who| Follower { who, artist: None })
             .collect(),
     }
+}
+
+fn page_url(user_id: &str) -> String {
+    format!(
+        "https://www.deezer.com/profile/{}",
+        escape::component(user_id)
+    )
 }

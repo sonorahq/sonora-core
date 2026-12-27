@@ -33,6 +33,16 @@ impl<'a> Account<'a> {
             None => Self::User(id),
         }
     }
+
+    fn url(self) -> String {
+        match self {
+            Self::User(id) => format!("https://tidal.com/user/{}", escape::component(id)),
+            Self::Page(page) => match page.strip_prefix('@') {
+                Some(handle) => format!("https://tidal.com/@{}", escape::component(handle)),
+                None => format!("https://tidal.com/artist/{}", escape::component(page)),
+            },
+        }
+    }
 }
 
 #[async_trait]
@@ -71,6 +81,7 @@ impl Profiles for TidalClient {
             about: wire::text(&page["header"]["biography"], "text")
                 .map(wire::plain_bio)
                 .filter(|about| !about.is_empty()),
+            url: Some(Account::read(user_id).url()),
             banner: standing.banner,
             followers: standing.followers,
             following: standing.following,
@@ -86,16 +97,6 @@ impl Profiles for TidalClient {
             Account::Page(page) => self.account_page(page).await?["item"]["data"].take(),
         };
         Ok(self.who(&found, user_id, wire::PORTRAIT).await)
-    }
-
-    fn user_url(&self, user_id: &str) -> Option<String> {
-        Some(match Account::read(user_id) {
-            Account::User(id) => format!("https://tidal.com/user/{}", escape::component(id)),
-            Account::Page(page) => match page.strip_prefix('@') {
-                Some(handle) => format!("https://tidal.com/@{}", escape::component(handle)),
-                None => format!("https://tidal.com/artist/{}", escape::component(page)),
-            },
-        })
     }
 }
 

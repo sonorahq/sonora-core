@@ -40,11 +40,6 @@ impl Profiles for SpotifyClient {
             .remove(id)
             .with_context(|| format!("cannot read who {id} is"))
     }
-
-    fn user_url(&self, user_id: &str) -> Option<String> {
-        let id = escape::component(username(user_id));
-        Some(format!("https://open.spotify.com/user/{id}"))
-    }
 }
 
 #[async_trait]
@@ -135,6 +130,10 @@ fn detail(id: &str, found: Profile, me: &str) -> UserDetail {
             name,
             avatar: wire::playlist_image(&found.image_url),
         },
+        url: Some(format!(
+            "https://open.spotify.com/user/{}",
+            escape::component(id)
+        )),
         banner: None,
         followers: found.followers_count,
         following: found.following_count,
