@@ -9,6 +9,7 @@ mod decrypt;
 mod links;
 mod playback;
 mod plays;
+mod profiles;
 mod wire;
 
 use std::sync::Arc;
@@ -16,8 +17,8 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use music::features::{
-    AiMarks, CollectionRadio, Downloads, IsrcLookup, Keeps, NewReleases, PlaylistCovers,
-    PlaylistOrder, PublicService, Qualities, Radio, ServiceIds,
+    AccountFollows, AiMarks, Circles, CollectionRadio, Downloads, IsrcLookup, Keeps, NewReleases,
+    PlaylistCovers, PlaylistOrder, Profiles, PublicService, Qualities, Radio, ServiceIds,
 };
 use music::{
     AccountChoice, AccountChoices, AccountKind, Features, InputSource, MusicApi as _,
@@ -116,6 +117,9 @@ fn session(client: DeezerClient, profile: music::UserProfile) -> ProviderSession
             .with::<dyn PlaylistCovers>(api.clone())
             .with::<dyn PlaylistOrder>(api.clone())
             .with::<dyn IsrcLookup>(api.clone())
+            .with::<dyn Profiles>(api.clone())
+            .with::<dyn Circles>(api.clone())
+            .with::<dyn AccountFollows>(api.clone())
             .with::<dyn AiMarks>(marks)
             .fact(Keeps)
             .fact(Downloads)

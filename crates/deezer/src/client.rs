@@ -446,13 +446,12 @@ impl DeezerClient {
             self.remember_member(id).await;
             return Ok(());
         }
-        let account = id
-            .parse::<u64>()
-            .map(Value::from)
-            .unwrap_or_else(|_| Value::from(id));
-        self.gw("user.loginMulti", json!({ "account_id": account }))
-            .await
-            .context("cannot switch to that deezer profile")?;
+        self.gw(
+            "user.loginMulti",
+            json!({ "account_id": wire::numeric(id) }),
+        )
+        .await
+        .context("cannot switch to that deezer profile")?;
         self.remember_member(id).await;
         if let Err(error) = self.gw("deezer.userAutolog", json!({})).await {
             log::debug!("deezer: userAutolog after a profile switch failed: {error:#}");
@@ -474,7 +473,7 @@ impl DeezerClient {
         FORMATS[first.max(plan).min(FORMATS.len() - 1)]
     }
 
-    async fn user_id(&self) -> String {
+    pub(crate) async fn user_id(&self) -> String {
         self.inner.session.read().await.profile.id.clone()
     }
 
@@ -637,7 +636,7 @@ impl DeezerClient {
 
     /// A gateway call with the current api token. One retry with a refreshed token when the
     /// first answer complains, which is how an expired `checkForm` shows up.
-    async fn gw(&self, method: &str, body: Value) -> Result<Value> {
+    pub(crate) async fn gw(&self, method: &str, body: Value) -> Result<Value> {
         let token = self.inner.session.read().await.api_token.clone();
         match self.gw_raw(method, &token, body.clone()).await {
             Ok(results) => Ok(results),
@@ -764,7 +763,7 @@ impl DeezerClient {
     /// A public REST call, paced to the api's quota and asked again with a growing wait
     /// when the quota is spent. Fails after `RETRIES` refusals in a row, or at once on any
     /// other error.
-    async fn public(&self, path: &str) -> Result<Value> {
+    pub(crate) async fn public(&self, path: &str) -> Result<Value> {
         let mut attempt = 0;
         loop {
             self.pace().await;
@@ -841,23 +840,28 @@ impl DeezerClient {
         Ok(answer)
     }
 
-    /// One `deezer.pageProfile` tab: the user's favorite albums, artists or playlists,
-    /// including the private ones the public api hides.
-    async fn profile_tab(&self, tab: &str) -> Result<Vec<Value>> {
+    /// The rows of one `deezer.pageProfile` tab of the listener's: their favorite albums, artists
+    /// or playlists, including the private ones the public api hides.
+    pub(crate) async fn profile_tab(&self, tab: &str) -> Result<Vec<Value>> {
         let user_id = self.user_id().await;
-        let results = self
+        let page = self.profile_page(&user_id, tab, LIBRARY_PAGE).await?;
+        Ok(wire::rows(&page["TAB"][tab]).to_vec())
+    }
+
+    /// One tab of an account's page, with who the account is beside it. An account that keeps its
+    /// page private answers with no tab, and one Deezer does not know is an error. Deezer heeds
+    /// `rows` for songs and answers every other list whole.
+    pub(crate) async fn profile_page(&self, user_id: &str, tab: &str, rows: u32) -> Result<Value> {
+        let page = self
             .gw(
                 "deezer.pageProfile",
-                json!({ "user_id": user_id, "tab": tab, "nb": LIBRARY_PAGE }),
+                json!({ "user_id": user_id, "tab": tab, "nb": rows }),
             )
             .await?;
-        Ok(results
-            .get("TAB")
-            .and_then(|tabs| tabs.get(tab))
-            .and_then(|section| section.get("data"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default())
+        match page.is_object() {
+            true => Ok(page),
+            false => bail!("deezer knows no account {user_id}"),
+        }
     }
 
     /// One page of the user's favorite songs from `start`, newest first, and how many rows the

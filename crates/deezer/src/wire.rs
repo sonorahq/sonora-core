@@ -5,8 +5,9 @@
 use std::time::Duration;
 
 use music::{
-    AccountChoice, Album, ArtistRef, CoverOrigin, Credit, Genre, GenreItem, GenreSection, ItemId,
-    Playlist, ReleaseType, SavedArtist, Track, TrackId, TrackMeta, UserProfile, calendar, escape,
+    AccountChoice, Album, ArtistRef, Contributor, CoverOrigin, Credit, Genre, GenreItem,
+    GenreSection, ItemId, Playlist, ReleaseType, SavedArtist, Track, TrackId, TrackMeta,
+    UserProfile, calendar, escape,
 };
 use serde_json::Value;
 
@@ -29,6 +30,21 @@ pub fn id(value: &Value) -> Option<String> {
         .map(str::to_owned)
         .or_else(|| value.as_i64().map(|number| number.to_string()))
         .filter(|id| !id.is_empty() && id != "0")
+}
+
+/// An id as the number the gateway takes in some of its calls.
+pub fn numeric(id: &str) -> Value {
+    id.parse::<u64>()
+        .map_or_else(|_| Value::from(id), Value::from)
+}
+
+/// What a listing of either api holds, empty when there is none.
+pub fn rows(listing: &Value) -> &[Value] {
+    listing
+        .get("data")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
 }
 
 /// The first non-empty string under any of `keys`.
@@ -93,6 +109,33 @@ pub fn profile(user: &Value) -> UserProfile {
         display_name: plain(user, &["BLOG_NAME"]).unwrap_or_else(|| "Deezer".to_owned()),
         avatar: image("user", text(user, &["USER_PICTURE"]), 300),
     }
+}
+
+/// An account from either api. The public api links to a blank picture for an account that has
+/// none, which is left out.
+pub fn account(value: &Value) -> Option<Contributor> {
+    let id = value.get("USER_ID").or_else(|| value.get("id"))?;
+    let id = self::id(id)?;
+    let avatar = image("user", text(value, &["USER_PICTURE"]), 500).or_else(|| {
+        text(value, &["picture_big"])
+            .filter(|url| !url.contains("/user//"))
+            .map(str::to_owned)
+    });
+    Some(Contributor {
+        name: plain(value, &["BLOG_NAME", "name"])
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| id.clone()),
+        avatar,
+        id,
+    })
+}
+
+/// Whether the `DATA` of an account's page belongs to one that shows nothing to the listener,
+/// being private, deleted or blocked. The web player decides it the same way.
+pub fn hidden(data: &Value) -> bool {
+    !truthy(data, &["IS_PUBLIC"])
+        || truthy(data, &["IS_BLOCKED"])
+        || text(&data["USER"], &["ACTIVATION"]) == Some("2")
 }
 
 /// One member of `deezer.getChildAccounts` as a profile to pick, captioned the way the web
@@ -530,8 +573,9 @@ pub fn playlist(value: &Value, user_id: &str) -> Option<Playlist> {
         owned: !owner_id.is_empty() && owner_id == user_id,
         collaborative: false,
         blend: false,
+        // 0 is public, 1 private and 2 collaborative
         public: number(value, &["STATUS"])
-            .map(|status| status == 1)
+            .map(|status| status != 1)
             .unwrap_or_else(|| truthy(value, &["public"])),
         cover: image(kind, md5, 300)
             .or_else(|| text(value, &["picture_medium"]).map(str::to_owned)),
@@ -745,4 +789,54 @@ pub fn unlocks_at(songs: &Value) -> Option<i64> {
         })
         .filter(|at| *at > now)
         .max()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{account, hidden, playlist};
+
+    #[test]
+    fn an_account_reads_the_same_from_both_apis() {
+        let gateway = json!({ "USER_ID": "42", "BLOG_NAME": "Some &amp; One", "USER_PICTURE": "" });
+        let public = json!({
+            "id": 42,
+            "name": "Some & One",
+            "picture_big": "https://cdn-images.dzcdn.net/images/user//500x500-000000-80-0-0.jpg",
+        });
+        let read = account(&gateway).unwrap();
+
+        assert_eq!(Some(&read), account(&public).as_ref());
+        assert_eq!(read.name, "Some & One");
+        assert_eq!(read.avatar, None);
+    }
+
+    #[test]
+    fn a_private_a_blocked_and_a_deleted_account_are_hidden() {
+        let page = |public, blocked, activation| {
+            hidden(&json!({
+                "IS_PUBLIC": public,
+                "IS_BLOCKED": blocked,
+                "USER": { "ACTIVATION": activation },
+            }))
+        };
+
+        assert!(!page(true, false, "1"));
+        assert!(page(false, false, "1"));
+        assert!(page(true, true, "1"));
+        assert!(page(true, false, "2"));
+    }
+
+    #[test]
+    fn only_a_playlist_of_status_one_is_private() {
+        let public = |status| {
+            let row = json!({ "PLAYLIST_ID": "1", "TITLE": "Mix", "STATUS": status });
+            playlist(&row, "").unwrap().public
+        };
+
+        assert!(public(0));
+        assert!(!public(1));
+        assert!(public(2));
+    }
 }
