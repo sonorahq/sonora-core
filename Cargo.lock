@@ -3910,7 +3910,7 @@ dependencies = [
 [[package]]
 name = "spotiffi"
 version = "0.1.0"
-source = "git+https://github.com/sonorahq/spotiffi?rev=19b385c3c32f44c165307c049f57b3bcc9559eae#19b385c3c32f44c165307c049f57b3bcc9559eae"
+source = "git+https://github.com/sonorahq/spotiffi?rev=34859b20f24db62a174a96fc3cae007b87821851#34859b20f24db62a174a96fc3cae007b87821851"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -5427,7 +5427,7 @@ dependencies = [
 [[package]]
 name = "ytmusic"
 version = "0.1.0"
-source = "git+https://github.com/sonorahq/ytmusic-rs?rev=a91eb0279e78a0e9db52016f0d233d8711157cd6#a91eb0279e78a0e9db52016f0d233d8711157cd6"
+source = "git+https://github.com/sonorahq/ytmusic-rs?rev=ac918c0ce4e6c6f3e6706ee08116c239218171fb#ac918c0ce4e6c6f3e6706ee08116c239218171fb"
 dependencies = [
  "anyhow",
  "async-trait",
