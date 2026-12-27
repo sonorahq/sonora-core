@@ -146,6 +146,7 @@ fn scan_running(
     let mut folders = Vec::new();
     let mut reached = Vec::new();
     let mut unavailable = Vec::new();
+    let mut links = Links::default();
     for root in roots {
         reached.push(root.clone());
         walk(
@@ -153,6 +154,7 @@ fn scan_running(
             &remembered,
             &mut files,
             &mut folders,
+            &mut links,
             &progress,
             &mut unavailable,
         );
@@ -733,6 +735,34 @@ fn group_artists(
         .collect()
 }
 
+/// How many links to one folder a walk follows. Links to folders of more links would otherwise
+/// double the walk with every step.
+const LINKED: usize = 16;
+
+/// How often a walk entered each folder through a link.
+#[derive(Default)]
+pub(super) struct Links(HashMap<PathBuf, usize>);
+
+impl Links {
+    /// Whether to walk into the folder `path`. A link that leads back up to a folder it lies in is
+    /// left alone, and so is one more link to a folder entered [`LINKED`] times.
+    pub(super) fn opens(&mut self, path: &Path) -> bool {
+        if !std::fs::symlink_metadata(path).is_ok_and(|info| info.is_symlink()) {
+            return true;
+        }
+        let Ok(target) = path.canonicalize() else {
+            return false;
+        };
+        let above = path.parent().and_then(|parent| parent.canonicalize().ok());
+        if above.is_some_and(|above| above.starts_with(&target)) {
+            return false;
+        }
+        let entered = self.0.entry(target).or_default();
+        *entered += 1;
+        *entered <= LINKED
+    }
+}
+
 /// Collects audio files and portrait folders in sorted order. The index supplies the listing
 /// for an unchanged folder, and only files with unreadable index rows need a stat in that folder.
 fn walk(
@@ -740,6 +770,7 @@ fn walk(
     remembered: &Remembered,
     files: &mut Vec<Found>,
     folders: &mut Vec<Folder>,
+    links: &mut Links,
     progress: &progress::Scan,
     unavailable: &mut Vec<(PathBuf, String)>,
 ) {
@@ -815,7 +846,17 @@ fn walk(
                 if !progress.live() {
                     return;
                 }
-                walk(child, remembered, files, folders, progress, unavailable);
+                if links.opens(child) {
+                    walk(
+                        child,
+                        remembered,
+                        files,
+                        folders,
+                        links,
+                        progress,
+                        unavailable,
+                    );
+                }
             }
         }
         Some(listing) => {
@@ -840,7 +881,9 @@ fn walk(
             here.sort();
             folders[at].images = here
                 .iter()
-                .filter(|(path, folder)| !folder && path.file_name().is_some_and(wire::is_art))
+                .filter(|(path, folder)| {
+                    !folder && path.file_name().is_some_and(wire::is_art) && path.is_file()
+                })
                 .map(|(path, _)| path.clone())
                 .collect();
             for (path, folder) in here {
@@ -848,7 +891,17 @@ fn walk(
                     return;
                 }
                 if folder {
-                    walk(&path, remembered, files, folders, progress, unavailable);
+                    if links.opens(&path) {
+                        walk(
+                            &path,
+                            remembered,
+                            files,
+                            folders,
+                            links,
+                            progress,
+                            unavailable,
+                        );
+                    }
                 } else if is_audio_file(&path) {
                     let Some((mtime, size)) = stat(&path) else {
                         unavailable.push((
@@ -886,8 +939,9 @@ pub(super) fn is_folder(entry: &std::fs::DirEntry, path: &Path) -> bool {
 
 /// Modification time at filesystem precision and file size. Keeping subsecond precision makes
 /// an immediate rescan notice a rename or edit made in the same second as the preceding scan.
+/// `None` for anything but a file, since opening a pipe that nobody writes to never returns.
 fn stat(path: &Path) -> Option<(i64, u64)> {
-    let metadata = std::fs::metadata(path).ok()?;
+    let metadata = std::fs::metadata(path).ok().filter(Metadata::is_file)?;
     Some((modified(&metadata)?, metadata.len()))
 }
 
@@ -1471,6 +1525,7 @@ mod tests {
             &Remembered::default(),
             &mut found,
             &mut folders,
+            &mut Links::default(),
             &music::progress::start(),
             &mut Vec::new(),
         );
@@ -1490,6 +1545,50 @@ mod tests {
                 dir.join("a/b"),
                 dir.join("a/b/c")
             ]
+        );
+    }
+
+    /// Links back up and links to folders of links double the paths at every step, and a pipe named
+    /// like a song blocks whoever opens it.
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_ends_with_links_in_a_circle_and_a_pipe() {
+        use std::os::unix::fs::symlink;
+
+        let _scanning = alone();
+        let (_root, dir, _) = scratch();
+        let (_other, elsewhere, _) = scratch();
+        touch(&dir.join("a/song.mp3"));
+        touch(&elsewhere.join("linked.mp3"));
+        symlink(&dir, dir.join("a/up")).unwrap();
+        symlink(dir.join("a"), dir.join("a/here")).unwrap();
+        for step in 0..40 {
+            let (from, to) = (format!("steps/{step}"), format!("steps/{}", step + 1));
+            std::fs::create_dir_all(dir.join(&from)).unwrap();
+            std::fs::create_dir_all(dir.join(&to)).unwrap();
+            symlink(dir.join(&to), dir.join(&from).join("one")).unwrap();
+            symlink(dir.join(&to), dir.join(&from).join("two")).unwrap();
+        }
+        symlink(&elsewhere, dir.join("b")).unwrap();
+        std::process::Command::new("mkfifo")
+            .arg(dir.join("pipe.mp3"))
+            .status()
+            .unwrap();
+
+        let mut found = Vec::new();
+        walk(
+            &dir,
+            &Remembered::default(),
+            &mut found,
+            &mut Vec::new(),
+            &mut Links::default(),
+            &music::progress::start(),
+            &mut Vec::new(),
+        );
+        let paths: Vec<PathBuf> = found.into_iter().map(|file| file.path).collect();
+        assert_eq!(
+            paths,
+            vec![dir.join("a/song.mp3"), dir.join("b/linked.mp3")]
         );
     }
 

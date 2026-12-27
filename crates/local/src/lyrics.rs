@@ -71,7 +71,7 @@ fn read(path: &Path) -> Result<Option<Lyrics>> {
 fn sidecar(path: &Path) -> Option<Lyrics> {
     SIDECARS.iter().find_map(|extension| {
         let sidecar_path = path.with_extension(extension);
-        match fs::read_to_string(&sidecar_path) {
+        match contents(&sidecar_path) {
             Ok(text) if extension.eq_ignore_ascii_case("ttml") => {
                 tags::ttml_lyrics(&sidecar_path, &text)
             }
@@ -83,6 +83,19 @@ fn sidecar(path: &Path) -> Option<Lyrics> {
             }
         }
     })
+}
+
+/// The text of a sidecar no larger than a sheet may be. Only a file is read, since a pipe or a device
+/// beside the song would never end.
+fn contents(path: &Path) -> std::io::Result<String> {
+    let info = fs::metadata(path)?;
+    if !info.is_file() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    if info.len() > lyrics::LARGEST_SHEET as u64 {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
+    fs::read_to_string(path)
 }
 
 /// Timed lyrics from an `.lrc` file. A file with no timed line is read as plain text, as the

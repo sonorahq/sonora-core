@@ -10,6 +10,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::time::MissedTickBehavior;
 use tokio_tungstenite::Connector;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::wire::{Reply, Request};
 
@@ -25,6 +26,9 @@ const BURST_GAP: Duration = Duration::from_millis(150);
 const UNANSWERED: u32 = 3;
 /// How long connecting may take before it counts as out of reach.
 const CONNECT: Duration = Duration::from_secs(10);
+
+/// The largest message taken from the server, far above a state with a full queue.
+const LARGEST_REPLY: usize = 4 * 1024 * 1024;
 
 /// What the link hears.
 pub enum Heard {
@@ -74,7 +78,9 @@ async fn run(
     heard: UnboundedSender<Heard>,
 ) {
     let connector = music::tls::websocket().map(Connector::Rustls);
-    let connecting = tokio_tungstenite::connect_async_tls_with_config(&url, None, false, connector);
+    let limits = WebSocketConfig::default().max_message_size(Some(LARGEST_REPLY));
+    let connecting =
+        tokio_tungstenite::connect_async_tls_with_config(&url, Some(limits), false, connector);
     let socket = match tokio::time::timeout(CONNECT, connecting).await {
         Ok(Ok((socket, _))) => socket,
         Ok(Err(error)) => {

@@ -306,9 +306,9 @@ impl Listening {
         self.room.as_ref().is_some_and(Room::hosting)
     }
 
-    /// The code for the log, so the logs of two members can be read side by side.
+    /// The end of the code for the log, so the logs of two members can be read side by side.
     fn tag(&self) -> &str {
-        self.room.as_ref().map_or("?", |room| &room.code)
+        self.room.as_ref().map_or("?", Room::tag)
     }
 
     fn send(&self, request: Request) {
@@ -574,7 +574,8 @@ impl Deck {
                 state,
             } => {
                 log::info!(
-                    "listening {code}: in a session of {} on {provider}",
+                    "listening {}: in a session of {} on {provider}",
+                    rooms::room::tag(&code),
                     members.len()
                 );
                 let acts = self.acts;
@@ -721,7 +722,7 @@ impl Deck {
         let Some(room) = &mut self.listening.room else {
             return;
         };
-        log::info!("listening {}: {} members", room.code, members.len());
+        log::info!("listening {}: {} members", room.tag(), members.len());
         room.members = members;
         room.needs = asked_for(needs);
     }
@@ -742,7 +743,7 @@ impl Deck {
             return;
         };
         if here.as_ref() != Some(&room.provider) {
-            log::info!("listening {}: going over to {}", room.code, room.provider);
+            log::info!("listening {}: going over to {}", room.tag(), room.provider);
             let provider = room.provider.clone();
             self.listening.following = true;
             self.listener.session_follows(provider);

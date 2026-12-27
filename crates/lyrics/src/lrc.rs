@@ -84,7 +84,14 @@ const HEADER_TAGS: &[&str] = &[
     "ar", "al", "ti", "au", "lr", "by", "re", "ve", "la", "id", "#", "tool", "length", "offset",
 ];
 
+/// The most times one line may be sung. Every stamp gets a copy of the line, so a sheet that is all
+/// stamps would grow with the square of its size.
+const REPEATS: usize = 32;
+
+/// The timed lines of an LRC sheet, none when it has none. What lies past
+/// [`LARGEST_SHEET`](crate::LARGEST_SHEET) is not read.
 pub fn parse(lrc: &str) -> Vec<LyricsLine> {
+    let lrc = crate::fitting(lrc);
     let mut shift = 0i64;
     let mut lines: Vec<LyricsLine> = Vec::new();
     for line in lrc.lines() {
@@ -413,9 +420,15 @@ fn marks(text: &str) -> Vec<Range<usize>> {
     marks
 }
 
+/// `text` without the letters inside `marks`, which are in order. It starts at byte `at` of the text
+/// the marks were found in.
 fn outside(text: &str, at: usize, marks: &[Range<usize>]) -> String {
     text.char_indices()
-        .filter(|(index, _)| !marks.iter().any(|mark| mark.contains(&(at + index))))
+        .filter(|(index, _)| {
+            let place = at + index;
+            let mark = marks.partition_point(|mark| mark.end <= place);
+            !marks.get(mark).is_some_and(|mark| mark.contains(&place))
+        })
         .map(|(_, letter)| letter)
         .collect()
 }
@@ -829,7 +842,9 @@ fn read(line: &str) -> Vec<LyricsLine> {
             break;
         };
         let Some(at) = stamp_of(stamp) else { break };
-        stamps.push(at);
+        if stamps.len() < REPEATS {
+            stamps.push(at);
+        }
         rest = tail.trim_start();
     }
 
@@ -1253,5 +1268,15 @@ mod tests {
         assert_eq!(stamp_of("18446744073709551615:00"), None);
         assert_eq!(stamp_of("307445734561825000:00"), None);
         assert_eq!(parse("[00:1e30]lost\n[00:01.00]kept").len(), 1);
+    }
+
+    /// Every stamp on a line gets a copy of it, so a sheet that is all stamps took gigabytes.
+    #[test]
+    fn a_line_of_nothing_but_stamps_does_not_multiply() {
+        let sheet = format!("{}{}", "[0:1]".repeat(20_000), "<0:1>a".repeat(20_000));
+        assert_eq!(parse(&sheet).len(), REPEATS);
+        let marks = "<1>".repeat(100_000);
+        assert!(parse(&format!("[0:1]a{marks}")).len() <= 1);
+        assert!(parse(&"[0:1]a\n".repeat(200_000)).len() < 100_000);
     }
 }

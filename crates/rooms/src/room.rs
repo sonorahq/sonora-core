@@ -9,7 +9,7 @@ use music::{Track, TrackId, TrackMeta, picture};
 use crate::wire::{Capability, Member};
 
 /// How many upcoming tracks are shared. The server keeps no more than this either.
-const UPCOMING: usize = 100;
+pub(crate) const UPCOMING: usize = 100;
 /// How many of the collection's upcoming tracks are shared after the ones queued by hand. The
 /// rest follow as playback reaches them, so starting a song from a big library does not hand the
 /// session all of it.
@@ -71,6 +71,12 @@ pub struct Room {
 }
 
 impl Room {
+    /// The end of the code, for the log. Two members can still match their logs by it, while whoever
+    /// reads one cannot join.
+    pub fn tag(&self) -> &str {
+        tag(&self.code)
+    }
+
     /// Whether the session's members each play from their own provider, finding the others'
     /// songs on it. Otherwise every member plays from `provider` for now.
     pub fn cross_provider(&self) -> bool {
@@ -118,6 +124,16 @@ pub fn asked_for(needs: &[String]) -> Vec<Capability> {
             }
         })
         .collect()
+}
+
+/// The last two digits of a session's `code`, all a log may hold of it.
+pub fn tag(code: &str) -> &str {
+    let start = code
+        .char_indices()
+        .rev()
+        .nth(1)
+        .map_or(0, |(start, _)| start);
+    &code[start..]
 }
 
 /// Whether a track means anything to the other members, which a file on this disk and a station of

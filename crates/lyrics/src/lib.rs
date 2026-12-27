@@ -25,14 +25,23 @@ pub fn stamp(millis: u64) -> Option<Duration> {
     Some(Duration::from_millis(millis)).filter(|at| *at <= LAST_STAMP)
 }
 
+/// The most bytes a sheet may take. The longest songs with a stamp on every syllable stay well under
+/// it, and what a parser makes of a sheet grows to many times its size.
+pub const LARGEST_SHEET: usize = 512 * 1024;
+
+/// The start of `text` that fits in [`LARGEST_SHEET`].
+fn fitting(text: &str) -> &str {
+    &text[..text.floor_char_boundary(LARGEST_SHEET)]
+}
+
 /// The provider that reads a local file's own tags.
 pub const LOCAL: &str = "Local";
 
 /// Plain unsynced lyrics without an LRC header left in the text. [`romanize::Romanizer`] adds
-/// the romanization once the sheet is shown.
+/// the romanization once the sheet is shown. Text past [`LARGEST_SHEET`] is left out.
 pub fn plain(text: impl Into<String>) -> Lyrics {
     Lyrics::Plain {
-        text: lrc::untagged(&text.into()),
+        text: lrc::untagged(fitting(&text.into())),
         romanized: None,
     }
 }

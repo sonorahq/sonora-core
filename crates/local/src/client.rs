@@ -1243,14 +1243,14 @@ impl PlaylistFiles for LocalClient {
 /// scan left out rather than one this walk invented.
 fn audio_files(folder: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    gather(folder, &mut found);
+    gather(folder, &mut scan::Links::default(), &mut found);
     found
 }
 
 /// Adds the music files of `folder`, and of every folder inside it, to `found`. A folder that
 /// cannot be read contributes nothing and is logged: a playlist of what was reachable is worth
 /// more than no playlist at all.
-fn gather(folder: &Path, found: &mut Vec<PathBuf>) {
+fn gather(folder: &Path, links: &mut scan::Links, found: &mut Vec<PathBuf>) {
     let listing = match std::fs::read_dir(folder) {
         Ok(listing) => listing,
         Err(error) => {
@@ -1269,7 +1269,8 @@ fn gather(folder: &Path, found: &mut Vec<PathBuf>) {
     here.sort();
     for (path, folder) in here {
         match folder {
-            true => gather(&path, found),
+            true if links.opens(&path) => gather(&path, links, found),
+            true => {}
             false if scan::is_audio_file(&path) => found.push(path),
             false => {}
         }

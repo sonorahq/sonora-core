@@ -883,7 +883,7 @@ fn folder_cover(dir: &Path) -> Option<String> {
         .ok()?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .filter(|path| path.file_name().is_some_and(is_art))
+        .filter(|path| path.file_name().is_some_and(is_art) && path.is_file())
         .collect();
     cover_among(&images)
 }

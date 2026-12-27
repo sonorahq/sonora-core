@@ -18,7 +18,12 @@ pub struct Sheet {
     pub writers: Vec<String>,
 }
 
+/// Reads a TTML sheet, and refuses one larger than [`LARGEST_SHEET`](crate::LARGEST_SHEET) or nested
+/// deeper than any song needs.
 pub fn parse(xml: &str) -> Result<Sheet> {
+    if xml.len() > crate::LARGEST_SHEET {
+        bail!("the ttml is too large");
+    }
     let document = Document::parse(xml).context("cannot read the ttml")?;
     if !is_shallow(&document) {
         bail!("the ttml nests too deep");

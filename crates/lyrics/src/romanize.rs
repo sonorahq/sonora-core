@@ -8,6 +8,13 @@ use music::{Lyrics, LyricsHit, LyricsLane, LyricsLine, LyricsWord, RomanizedText
 
 use super::japanese::Readings;
 
+/// The most bytes of a line that is romanized. A Japanese line is read again from every change of
+/// script on, so its cost grows with the square of its length.
+const LONGEST_LINE: usize = 2_000;
+
+/// The most pairs of letters compared to time a romanization. Each takes eight bytes while it lasts.
+const COMPARED: usize = 2_000_000;
+
 /// The writing systems whose lyrics are given a romanization.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Scripts(u8);
@@ -220,7 +227,7 @@ impl Romanizer {
     }
 
     fn line(&mut self, text: &str, system: WritingSystem) -> Option<RomanizedText> {
-        if !text.chars().any(non_latin_letter) {
+        if text.len() > LONGEST_LINE || !text.chars().any(non_latin_letter) {
             return None;
         }
         let held = &self.lines[system_index(system)];
@@ -287,6 +294,7 @@ fn convert(text: &str, system: WritingSystem, readings: &mut Readings) -> Option
 /// what each reads as on its own. A word can read differently inside its line, so the two spellings
 /// are aligned and a word starts where the letters around its start are. A word left with no letters
 /// gives its time to the part before it.
+/// `None` for a line longer than [`COMPARED`] allows.
 fn timed(text: &str, words: &[(&LyricsWord, String)]) -> Option<Vec<LyricsWord>> {
     let letters = |text: &str| -> Vec<char> {
         text.chars()
@@ -307,6 +315,9 @@ fn timed(text: &str, words: &[(&LyricsWord, String)]) -> Option<Vec<LyricsWord>>
         .flat_map(|(at, letter)| letter.to_lowercase().map(move |letter| (at, letter)))
         .collect::<Vec<_>>();
     let whole = places.iter().map(|(_, letter)| *letter).collect::<Vec<_>>();
+    if (alone.len() + 1).saturating_mul(whole.len() + 1) > COMPARED {
+        return None;
+    }
     let shared = shared_letters(&alone, &whole);
     let cuts = starts
         .iter()
@@ -771,5 +782,36 @@ mod tests {
         assert_eq!(read(Scripts::ALL, false), ("мир", Some("mir")));
         assert_eq!(read(Scripts::ALL, true), ("mir", Some("мир")));
         assert_eq!(read(Scripts::NONE, true), ("мир", None));
+    }
+
+    /// Anyone can publish a sheet. These took gigabytes or the whole stack, which ends the app.
+    #[test]
+    fn a_line_no_song_has_is_shown_without_a_romanization() {
+        for (line, words) in [
+            ("では", 20_000),
+            ("漢か", 20_000),
+            ("가", 20_000),
+            ("가", 600),
+        ] {
+            let words: Vec<LyricsWord> = (0..words)
+                .map(|at| LyricsWord {
+                    start: Duration::from_millis(at),
+                    end: Duration::from_millis(at + 1),
+                    text: line.to_owned(),
+                })
+                .collect();
+            let mut sheet = Lyrics::Synced {
+                lines: vec![LyricsLine {
+                    text: words.iter().map(|word| word.text.as_str()).collect(),
+                    words: Some(words),
+                    ..LyricsLine::default()
+                }]
+                .into(),
+            };
+            Romanizer::new(Scripts::ALL).sheet(&mut sheet);
+        }
+        let tails = "では".repeat(300);
+        let read = convert(&tails, WritingSystem::Japanese, &mut Readings::default());
+        assert!(read.is_some_and(|read| read.text.contains("dewa")));
     }
 }
