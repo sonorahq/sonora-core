@@ -236,9 +236,17 @@ async fn replies_kept_apart_are_read_until_the_last() {
         let thread = comments.clone().more_replies("a".into()).await.unwrap();
         assert_eq!((thread.replies.len(), thread.more_replies), (read, true));
     }
+    // a reply of the listener's own does not stand in for the one still to be read
+    comments
+        .clone()
+        .post("mine".into(), 0, Some("a".into()))
+        .await
+        .unwrap();
+    let thread = comments.sheet().threads.remove(0);
+    assert_eq!((thread.reply_count, thread.more_replies), (4, true));
     // the service counted one it does not hand out
     let thread = comments.more_replies("a".into()).await.unwrap();
-    assert_eq!((thread.reply_count, thread.more_replies), (3, false));
+    assert_eq!((thread.reply_count, thread.more_replies), (4, false));
 }
 
 #[tokio::test]
@@ -274,6 +282,31 @@ async fn a_reload_keeps_what_was_written_while_it_read() {
     comments.post("mine".into(), 0, None).await.unwrap();
     open.send(()).unwrap();
     assert_eq!(shown(&reload.await.unwrap().unwrap()), ["mine", "a"]);
+}
+
+#[tokio::test]
+async fn a_reload_keeps_a_like_the_service_took_while_it_read() {
+    let liked = Comment {
+        liked: true,
+        likes: Some(1),
+        ..comment("a")
+    };
+    let rig = rig(vec![
+        vec![Some(vec![comment("a")])],
+        vec![Some(vec![comment("a")])],
+        vec![Some(vec![liked])],
+    ]);
+    let comments = rig.comments;
+    comments.clone().more().await.unwrap();
+    let (open, gate) = tokio::sync::oneshot::channel();
+    *rig.service.gate.lock().unwrap() = Some(gate);
+    let reload = tokio::spawn(comments.clone().reload());
+    while rig.service.gate.lock().unwrap().is_some() {
+        tokio::task::yield_now().await;
+    }
+    comments.set_liked("a".into(), true).await.unwrap();
+    open.send(()).unwrap();
+    assert!(reload.await.unwrap().unwrap().threads[0].comment.liked);
 }
 
 #[tokio::test]

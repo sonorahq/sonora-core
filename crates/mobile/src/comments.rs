@@ -107,7 +107,7 @@ struct Held {
     answers: HashMap<String, Answers>,
     /// Counts the times the listing was started over, so replies asked for before are left out.
     round: u64,
-    /// Counts what the listener wrote and took off, so a listing asked for before leaves it be.
+    /// Counts what the listener wrote, took off and liked, so a listing asked for before leaves it be.
     changes: u64,
     /// The likes on their way, by comment.
     likes: HashMap<String, Liking>,
@@ -142,7 +142,10 @@ impl Held {
         let Some(liking) = self.likes.get_mut(id) else {
             return;
         };
-        liking.known = taken.unwrap_or(liking.known);
+        if let Some(taken) = taken {
+            liking.known = taken;
+            self.changes += 1;
+        }
         liking.waiting -= 1;
         if liking.waiting == 0 {
             let known = liking.known;

@@ -122,6 +122,9 @@ impl Discussion {
     pub fn place(&mut self, comment: Comment) {
         self.count = self.count.map(|count| count + 1);
         if let Some(parent) = comment.parent.clone() {
+            for parent in self.copies(&parent) {
+                parent.reply_count += 1;
+            }
             self.replies.entry(parent).or_default().push(comment);
             return;
         }
