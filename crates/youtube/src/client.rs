@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,7 @@ use music::features::{
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Comment,
     Contributor, Feed, Genre, GenreDetail, HomeFeed, ItemId, MediaKind, MusicApi, Pages, Playlist,
-    PlaylistDetail, RadioSeed, SavedArtist, SkipSegment, Track, UserProfile, escape,
+    PlaylistDetail, RadioSeed, SavedArtist, SkipSegment, Track, TrackId, UserProfile, escape,
 };
 use tokio::task::JoinSet;
 use ytmusic::YtMusic;
@@ -80,6 +80,8 @@ struct ReadReleases {
     artist: String,
     since: Instant,
     songs: HashMap<ItemId, Vec<Track>>,
+    /// The music videos whose recordings stand on the releases in their place.
+    replaced: HashSet<TrackId>,
 }
 
 impl ReadReleases {
@@ -88,6 +90,7 @@ impl ReadReleases {
             artist: artist.to_owned(),
             since: Instant::now(),
             songs: HashMap::new(),
+            replaced: HashSet::new(),
         }
     }
 }
@@ -215,6 +218,7 @@ impl YouTubeClient {
             Err(error) if !is_block(&error) => self.api.album(release.as_str()).await?,
             answered => answered?,
         };
+        let mut videos: HashSet<TrackId> = HashSet::new();
         let mut recordings: Vec<(usize, &Track)> = Vec::new();
         let mut unknown = false;
         for (place, track) in detail.tracks.iter().enumerate() {
@@ -222,6 +226,7 @@ impl YouTubeClient {
                 continue;
             }
             let video = wire::track(track.clone());
+            videos.extend(video.id.clone());
             match known.iter().find(|song| music::same_song(song, &video)) {
                 Some(song) => recordings.push((place, song)),
                 None => unknown |= !music::artist_songs(vec![video], artist_id).is_empty(),
@@ -244,9 +249,12 @@ impl YouTubeClient {
             song.duration = recording.duration;
             song.playable = recording.playable;
         }
-        self.read_releases(artist_id)
-            .songs
-            .insert(release.clone(), songs.clone());
+        for id in songs.iter().filter_map(|song| song.id.as_ref()) {
+            videos.remove(id);
+        }
+        let mut read = self.read_releases(artist_id);
+        read.replaced.extend(videos);
+        read.songs.insert(release.clone(), songs.clone());
         Ok(songs)
     }
 
@@ -327,6 +335,13 @@ impl YouTubeClient {
             }
         }
         drop(reads);
+        // a video runs longer than its recording, so nothing else tells that they are one song
+        let read = self.read_releases(artist_id);
+        tracks.retain(|track| {
+            let id = track.id.as_ref();
+            !id.is_some_and(|id| read.replaced.contains(id))
+        });
+        drop(read);
         Ok(EverySong {
             tracks: music::credited(tracks, artist_id),
             releases,
