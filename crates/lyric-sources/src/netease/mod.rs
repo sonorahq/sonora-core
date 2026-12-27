@@ -273,7 +273,7 @@ fn writers(text: &str) -> Vec<String> {
 }
 
 fn parse_yrc(yrc: &str) -> Vec<LyricsLine> {
-    let mut lines: Vec<LyricsLine> = yrc.lines().filter_map(read_yrc).collect();
+    let mut lines: Vec<LyricsLine> = lyrics::fitting(yrc).lines().filter_map(read_yrc).collect();
     lrc::normalize(&mut lines);
     lines
 }

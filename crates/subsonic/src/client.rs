@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use engine::Loudness;
 use futures::{StreamExt as _, stream};
 use music::Library;
-use music::answer::{Bounded as _, MOST_ENTRIES};
+use music::answer::{self, Bounded as _, MOST_ENTRIES};
 use music::cover::{self, CoverLimits};
 use music::escape;
 use music::features::{
@@ -1337,9 +1337,11 @@ impl MusicApi for SubsonicClient {
                     .filter(|(_, fresh)| *fresh)
                     .map(|(song, _)| self.song(song)),
             );
-            let ended = fetched < LIBRARY_PAGE as usize || !matches!(turn, Turn::More);
-            if ended || tracks.len() >= MOST_ENTRIES {
+            if fetched < LIBRARY_PAGE as usize {
                 break;
+            }
+            if matches!(turn, Turn::Stalled) || tracks.len() >= MOST_ENTRIES {
+                return Err(answer::endless());
             }
             offset += fetched as i32;
         }
@@ -1564,8 +1566,11 @@ impl MusicApi for SubsonicClient {
                     .filter(|(_, fresh)| *fresh)
                     .map(|(album, _)| self.convert_album(album)),
             );
-            if !matches!(turn, Turn::More) || albums.len() >= MOST_ENTRIES {
+            if matches!(turn, Turn::End) {
                 break;
+            }
+            if matches!(turn, Turn::Stalled) || albums.len() >= MOST_ENTRIES {
+                return Err(answer::endless());
             }
             offset += fetched as i32;
         }

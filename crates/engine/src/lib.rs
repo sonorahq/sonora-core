@@ -1178,7 +1178,10 @@ impl<F: Fetch> Playing<F> {
     ) -> Option<Self> {
         let (source, base) = fetch.open_near(id, &loaded, at)?;
         if !source.is_playable() {
-            log::warn!("playback: {id} claims a format that cannot be played");
+            log::warn!(
+                "playback: {} claims a format that cannot be played",
+                logged(id)
+            );
             return None;
         }
         let gain = normalisation(normalise, fetch.loudness(&loaded));

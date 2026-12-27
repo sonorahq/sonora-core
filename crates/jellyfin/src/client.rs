@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use engine::Loudness;
 use futures::{StreamExt as _, stream};
-use music::answer::{Bounded as _, MOST_ENTRIES};
+use music::answer::{self, Bounded as _, MOST_ENTRIES};
 use music::connect::Connect;
 use music::cover::{self, CoverLimits};
 use music::escape;
@@ -524,7 +524,11 @@ impl JellyfinClient {
                 }
                 start += fetched;
                 let done = fetched < LIBRARY_PAGE || total.is_some_and(|total| start >= total);
-                if done || start >= MOST_ENTRIES {
+                if done {
+                    return;
+                }
+                if start >= MOST_ENTRIES {
+                    sender.send(Err(answer::endless())).await.ok();
                     return;
                 }
             }

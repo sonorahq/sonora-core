@@ -30,7 +30,7 @@ pub fn stamp(millis: u64) -> Option<Duration> {
 pub const LARGEST_SHEET: usize = 512 * 1024;
 
 /// The start of `text` that fits in [`LARGEST_SHEET`].
-fn fitting(text: &str) -> &str {
+pub fn fitting(text: &str) -> &str {
     &text[..text.floor_char_boundary(LARGEST_SHEET)]
 }
 
@@ -243,6 +243,7 @@ pub fn reshape(hits: &mut [LyricsHit]) {
     {
         if let Some(conformed) = shape::conform(&hit.lyrics, &guide) {
             hit.lyrics = conformed;
+            fit(&mut hit.lyrics);
         }
     }
 }
@@ -942,7 +943,10 @@ mod tests {
         assert!(text.lines().all(|line| line.len() <= LONGEST_LINE));
 
         let mut synced = Lyrics::Synced {
-            lines: vec![line(0, 1, &long); 10_000].into(),
+            lines: std::iter::once(line(0, 1, &long))
+                .chain((0..10_000).map(|_| line(0, 1, "la")))
+                .collect::<Vec<_>>()
+                .into(),
         };
         fit(&mut synced);
         let Lyrics::Synced { lines } = synced else {

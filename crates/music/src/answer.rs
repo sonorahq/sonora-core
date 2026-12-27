@@ -15,6 +15,12 @@ const LARGEST: usize = 128 * 1024 * 1024;
 /// never sends its last page would otherwise be read for ever.
 pub const MOST_ENTRIES: usize = 2_000_000;
 
+/// Why a listing that passed [`MOST_ENTRIES`] or began to repeat itself failed. What came of it is not
+/// the whole, so it must not pass for the listener's library.
+pub fn endless() -> anyhow::Error {
+    anyhow::anyhow!("the server's listing does not end")
+}
+
 /// The readers to use in place of `json` and `text`, which take whatever a server sends.
 pub trait Bounded {
     /// Reads the body as json.

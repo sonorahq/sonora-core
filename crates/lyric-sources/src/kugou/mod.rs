@@ -249,7 +249,9 @@ fn decode(content: &str) -> Result<String> {
         .map(|(index, byte)| byte ^ CIPHER[index % CIPHER.len()])
         .collect();
     let mut text = String::new();
+    // a few bytes unpack into as many as they like
     flate2::read::ZlibDecoder::new(unmasked.as_slice())
+        .take(lyrics::LARGEST_SHEET as u64)
         .read_to_string(&mut text)
         .context("cannot inflate the kugou sheet")?;
     Ok(text)

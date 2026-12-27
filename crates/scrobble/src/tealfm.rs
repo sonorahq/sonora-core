@@ -90,7 +90,7 @@ impl TealFm {
                 .context("cannot reach the atproto server")?;
             let answer = accepted(answer, "refreshSession").await?;
             answer
-                .json::<Created>()
+                .json_within::<Created>()
                 .await
                 .context("cannot read the refreshed atproto session")
         };

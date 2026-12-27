@@ -1,6 +1,7 @@
 //! Where the Sonora Sessions server is: the official one, or one the listener runs, whose address
 //! is read leniently and checked before it is trusted.
 
+use music::answer::Bounded as _;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -58,7 +59,10 @@ pub async fn check(http: reqwest::Client, socket: Url) -> Result<()> {
     if !answer.status().is_success() {
         bail!("the server answered {}", answer.status());
     }
-    let body = answer.text().await.context("cannot read the answer")?;
+    let body = answer
+        .text_within()
+        .await
+        .context("cannot read the answer")?;
     if body.trim() != "ok" {
         bail!("the server does not answer as a Sonora Sessions server");
     }

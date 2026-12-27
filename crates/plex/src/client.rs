@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use engine::Loudness;
-use music::answer::{Bounded as _, MOST_ENTRIES};
+use music::answer::{self, Bounded as _, MOST_ENTRIES};
 use music::features::{CollectionRadio, PlaylistOrder, Radio, SmartPlaylists};
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, ArtistRef, Genre,
@@ -282,8 +282,11 @@ impl PlexClient {
             let total = page.total_size;
             items.extend(page.metadata);
             let ended = fetched == 0 || total.is_some_and(|total| items.len() >= total);
-            if ended || items.len() >= MOST_ENTRIES {
+            if ended {
                 return Ok(items);
+            }
+            if items.len() >= MOST_ENTRIES {
+                return Err(answer::endless());
             }
         }
     }
@@ -325,7 +328,11 @@ impl PlexClient {
                 }
                 start += fetched;
                 let ended = fetched == 0 || total.is_some_and(|total| start >= total);
-                if ended || start >= MOST_ENTRIES {
+                if ended {
+                    return;
+                }
+                if start >= MOST_ENTRIES {
+                    sender.send(Err(answer::endless())).await.ok();
                     return;
                 }
             }
