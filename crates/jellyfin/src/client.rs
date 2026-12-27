@@ -49,8 +49,22 @@ const RELEASE_FIELDS: &str = "ChildCount,DateCreated,Genres,Studios,ProviderIds"
 const ARTIST_FIELDS: &str = "ChildCount,DateCreated,Overview";
 /// The disc and track order an album is heard in.
 const ALBUM_ORDER: &str = "ParentIndexNumber,IndexNumber,SortName";
-/// The order the songs list and an artist's songs come in.
+/// The order the songs list comes in.
 const SONG_ORDER: &str = "AlbumArtist,Album,ParentIndexNumber,IndexNumber,SortName";
+/// Lists an artist's songs newest first by their year, then by album title, disc and track. Jellyfin
+/// sorts a key that has no direction of its own the way the first key goes, so every key names one.
+const ARTIST_ORDER: [(&str, &str); 5] = [
+    ("ProductionYear", "Descending"),
+    ("Album", "Ascending"),
+    ("ParentIndexNumber", "Ascending"),
+    ("IndexNumber", "Ascending"),
+    ("SortName", "Ascending"),
+];
+/// What puts an artist's popular songs ahead of [`ARTIST_ORDER`].
+const POPULAR: [(&str, &str); 2] = [
+    ("PlayCount", "Descending"),
+    ("CommunityRating", "Descending"),
+];
 /// How many popular songs an artist page leads with.
 const TOP_TRACKS: usize = 10;
 /// How long a station is. Jellyfin's instant mix is one list, so this is the whole of it.
@@ -147,6 +161,13 @@ impl Query {
 
     pub(crate) fn newest(self, by: &str) -> Self {
         self.with("SortBy", by).with("SortOrder", "Descending")
+    }
+
+    /// Sorts by each key in the direction beside it.
+    fn ordered(self, keys: &[(&str, &str)]) -> Self {
+        let (by, order): (Vec<_>, Vec<_>) = keys.iter().copied().unzip();
+        self.with("SortBy", by.join(","))
+            .with("SortOrder", order.join(","))
     }
 
     pub(crate) fn favorites(self) -> Self {
@@ -698,13 +719,14 @@ impl JellyfinClient {
         .await
     }
 
-    /// The artist's songs the user plays most, ranked by the server's play counts.
+    /// The artist's songs the user plays most, ranked by the server's play counts. Songs the
+    /// user has not played and nobody has rated come in the order of [`ARTIST_ORDER`].
     async fn top_songs(&self, artist_id: &str) -> Result<Vec<Track>> {
         let found = self
             .list(
                 Query::kind("Audio")
                     .with("ArtistIds", artist_id)
-                    .newest("PlayCount,CommunityRating,SortName")
+                    .ordered(&[&POPULAR[..], &ARTIST_ORDER[..]].concat())
                     .limit(TOP_TRACKS),
             )
             .await?;
@@ -887,22 +909,22 @@ impl MusicApi for JellyfinClient {
         })
     }
 
-    /// Popular songs first, then every other song of the artist's albums, newest album first.
+    /// Popular songs first, then every other song that credits the artist, newest first. The
+    /// server names them in one listing, guest songs and compilations included.
     async fn artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
         let (top, all) = tokio::join!(
             self.top_songs(artist_id),
             self.all(
                 Query::kind("Audio")
                     .with("ArtistIds", artist_id)
-                    .newest("ProductionYear,Album")
-                    .with(
-                        "SortBy",
-                        "ProductionYear,Album,ParentIndexNumber,IndexNumber"
-                    ),
+                    .ordered(&ARTIST_ORDER),
                 |covers, item| Some(covers.track(item)),
             ),
         );
-        let mut tracks = top.unwrap_or_default();
+        let mut tracks = top.unwrap_or_else(|error| {
+            log::warn!("jellyfin: cannot rank the songs of {artist_id}: {error:#}");
+            Vec::new()
+        });
         tracks.extend(all.with_context(|| format!("cannot load the songs of {artist_id}"))?);
         Ok(music::artist_songs(tracks, artist_id))
     }
@@ -2206,6 +2228,41 @@ mod tests {
         assert_eq!(albums.query["AlbumArtistIds"], "a1");
         assert_eq!(albums.query["IncludeItemTypes"], "MusicAlbum");
         assert_eq!(albums.query["Recursive"], "true");
+    }
+
+    #[tokio::test]
+    async fn an_artists_songs_run_past_one_page_with_a_direction_for_every_key() {
+        crypto();
+        let total = LIBRARY_PAGE + 1;
+        let mock = Mock::start(move |seen| {
+            let numbers = match seen.query.get("StartIndex") {
+                Some(start) => {
+                    let start: usize = start.parse().unwrap();
+                    start..(start + LIBRARY_PAGE).min(total)
+                }
+                None => LIBRARY_PAGE..total,
+            };
+            let page: Vec<_> = numbers
+                .map(|n| serde_json::json!({ "Id": format!("t{n}"), "Name": format!("song {n}") }))
+                .collect();
+            (200, items(serde_json::Value::Array(page), total))
+        })
+        .await;
+
+        let songs = mock.client().artist_tracks("a1").await.unwrap();
+
+        assert_eq!(songs.len(), total);
+        assert_eq!(songs[0].name, format!("song {LIBRARY_PAGE}"));
+        assert_eq!(songs[1].name, "song 0");
+        for seen in mock.seen() {
+            let keys: Vec<_> = seen.query["SortBy"].split(',').collect();
+            let directions: Vec<_> = seen.query["SortOrder"].split(',').collect();
+            assert_eq!(keys.len(), directions.len());
+            for (key, direction) in keys.into_iter().zip(directions) {
+                let falls = matches!(key, "PlayCount" | "CommunityRating" | "ProductionYear");
+                assert_eq!(direction == "Descending", falls, "{key} goes {direction}");
+            }
+        }
     }
 
     #[tokio::test]
