@@ -10,6 +10,7 @@ Relative HTTP paths use Spotify’s regional API host. Search and Lyrics send `a
 | --- | --- | --- |
 | Discovery and offline recovery | `GET apresolve.spotify.com/v2?type=accesspoint&type=dealer&type=spclient` | Finds regional servers and checks whether Spotify is reachable. |
 | OAuth | `POST accounts.spotify.com/api/token` | Exchanges or refreshes sign-in tokens. Sends form data and receives JSON. |
+| Profiles | `POST` and `DELETE /socialgraph/v2/following?format=json` | Follows people by URI, or stops following them. |
 | Playlist cover upload | `POST image-upload.spotify.com/v4/playlist` | Sends a JPEG and receives an upload token. |
 | Connect player commands | `POST /connect-state/v1/player/command/from/{from}/to/{to}` | Sends playback and queue commands as gzipped JSON. Forward queue jumps name the target in `skip_next`. History jumps use `play` with the selected track and its context when available. |
 | Connect transfer | `POST /connect-state/v1/connect/transfer/from/{from}/to/{to}` | Moves playback between devices. |
@@ -34,7 +35,10 @@ commands it sends to other devices and reads the queue Spotify reports.
 | Browse | `GET /browsita/v1/browse` | Supplies music categories and directory links for the flat Browse grid. |
 | Home | `GET /casita/v1/home/default` | Loads Home shelves and shortcuts. |
 | Lyrics | `GET /color-lyrics/v3/track/{id}` | Loads lyrics and timing. |
-| Profiles | `GET /user-profile-view/v3/profile/{user}` | Loads a profile, follower and following counts, and public playlists. |
+| Profiles | `GET /user-profile-view/v3/profile/{user}` | Loads a profile, whether the account follows it, its counts, recently played artists, and first public playlists. |
+| Profiles | `GET /user-profile-view/v3/profile/{user}/playlists` | Loads the public playlists past the first ones. |
+| Profiles | `GET /user-profile-view/v3/profile/{user}/followers` | Lists every follower at once. |
+| Profiles | `GET /user-profile-view/v3/profile/{user}/following` | Lists every followed artist and person at once. |
 | Saved music | `POST /collection/v2/paging` | Reads pages of saved music. |
 | Library pins | `POST /collection/v2/paging` · `ylpin` | Reads the account's Spotify pins. |
 | Library pins | `POST /collection/v2/delta` · `ylpin` | Reads pin changes of the last 89 days, since a paging read can lag behind a pin made through another region. |
