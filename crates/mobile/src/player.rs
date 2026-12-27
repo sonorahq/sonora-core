@@ -1382,6 +1382,7 @@ impl Deck {
 
     /// Leaves the deck with nothing playing.
     fn rest(&mut self) {
+        self.silence();
         self.ticket += 1;
         self.status = Status::Idle;
         self.wants_play = false;
@@ -2443,11 +2444,20 @@ impl Deck {
     /// Leaves the current track paused where it stands, with nothing of it in the engine, so
     /// play tries it again.
     fn stall(&mut self) {
+        self.silence();
         self.wants_play = false;
         self.unloaded = true;
         self.paused_at = None;
         self.stand(self.now());
         self.status = Status::Paused;
+    }
+
+    /// Pauses the engine as playback stops, whatever it holds. It may have gone on by itself to a song
+    /// that was lined up, which would play on behind a deck that shows a pause.
+    fn silence(&self) {
+        if let Some(engine) = &self.engine {
+            engine.player.pause();
+        }
     }
 
     /// The devices of the current track's account while it plays on one of them.

@@ -200,6 +200,15 @@ impl Spares {
     }
 }
 
+/// Where a chunk lies in the output queue.
+#[derive(Clone)]
+struct Place {
+    /// How many samples were queued before it since the last clear.
+    start: u64,
+    /// The sample of the queue it may not go past, which `Queue::cut` moves in from the far end.
+    limit: Arc<AtomicU64>,
+}
+
 /// One packet in the output queue, which ends once the cue moves on a generation and counts
 /// itself out of `live` as it ends or drops. The last one out clears the published format, and
 /// its buffer goes back to the spares when it drops.
@@ -207,6 +216,7 @@ struct Chunk {
     samples: Vec<f32>,
     /// The next sample to hand out.
     at: usize,
+    place: Place,
     channels: ChannelCount,
     rate: SampleRate,
     /// Where the chunk announces its format to the chain as it starts playing.
@@ -222,10 +232,21 @@ struct Chunk {
     spares: Spares,
 }
 
+impl Place {
+    /// The start of an empty queue, with nothing cut from it.
+    fn first() -> Self {
+        Self {
+            start: 0,
+            limit: Arc::new(AtomicU64::new(u64::MAX)),
+        }
+    }
+}
+
 impl Chunk {
     /// A chunk of `packet` for cue generation `born`, which a clear since retires.
     fn new(
         packet: Packet,
+        place: Place,
         born: u32,
         format: &PublishedFormat,
         cue: &Cue,
@@ -236,6 +257,7 @@ impl Chunk {
         Self {
             samples: packet.samples,
             at: 0,
+            place,
             channels: packet.channels,
             rate: packet.rate,
             format: format.clone(),
@@ -247,6 +269,26 @@ impl Chunk {
             queued: true,
             spares: spares.clone(),
         }
+    }
+
+    /// How many samples it still has to play, which is none once a clear has retired it or a cut
+    /// took it back. A cut inside a frame leaves that frame whole, so the channels stay in step.
+    fn left(&self) -> usize {
+        if self.generation.load(Ordering::Relaxed) != self.born {
+            return 0;
+        }
+        let allowed = self
+            .place
+            .limit
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.place.start);
+        let end = usize::try_from(allowed).map_or(self.samples.len(), |allowed| {
+            let whole = usize::from(self.channels.get());
+            let length = self.samples.len();
+            let end = allowed.max(self.at).min(length);
+            end.next_multiple_of(whole).min(length)
+        });
+        end.saturating_sub(self.at)
     }
 
     /// Hands in what was played and counts the chunk out, once. What a retired chunk played
@@ -269,14 +311,11 @@ impl Iterator for Chunk {
     type Item = f32;
 
     fn next(&mut self) -> Option<f32> {
-        if self.generation.load(Ordering::Relaxed) != self.born {
+        if self.left() == 0 {
             self.end();
             return None;
         }
-        let Some(&sample) = self.samples.get(self.at) else {
-            self.end();
-            return None;
-        };
+        let sample = self.samples[self.at];
         if self.at == 0 {
             self.format.publish(self.rate, self.channels, self.born);
         }
@@ -292,7 +331,7 @@ impl Iterator for Chunk {
 }
 
 impl Source for Chunk {
-    /// What is left of the packet, and nothing once a clear has retired it. rodio reads the
+    /// What is left of the packet, and nothing once a clear or a cut has retired it. rodio reads the
     /// format again only where a span ends, so a span that ran on past this packet would play
     /// the next one in this one's channel count.
     ///
@@ -301,10 +340,7 @@ impl Source for Chunk {
     ///
     /// TODO: When updating rodio, check if this behavior changed, and adjust this code accordingly.
     fn current_span_len(&self) -> Option<usize> {
-        match self.generation.load(Ordering::Relaxed) == self.born {
-            true => Some(self.samples.len() - self.at),
-            false => Some(0),
-        }
+        Some(self.left())
     }
 
     fn channels(&self) -> ChannelCount {
@@ -356,6 +392,8 @@ struct Queue {
     resampler: RealtimeResampler,
     /// The cue generation the audio the resampler holds belongs to.
     generation: u32,
+    /// Where the next chunk goes.
+    end: Place,
     /// Whether the player runs while the output is paused, only to let retired chunks out.
     draining: bool,
 }
@@ -442,6 +480,13 @@ impl Paced {
         self.queue.flush(born)
     }
 
+    /// Takes back everything queued from sample `at` on, counted since the last clear, while what
+    /// lies before it plays on. Returns where the next write starts, which is `at` or a frame
+    /// before it.
+    pub fn cut(&mut self, at: u64) -> u64 {
+        self.queue.cut(at)
+    }
+
     /// Samples already written that the resampler has yet to queue, at the device's rate. Added
     /// to what the writes returned, it is where the next write starts, to within a frame.
     pub fn held_back(&self) -> usize {
@@ -494,6 +539,7 @@ impl Queue {
             spares: Spares::new(),
             resampler,
             generation,
+            end: Place::first(),
             draining: false,
         }
     }
@@ -569,6 +615,26 @@ impl Queue {
         self.resampler.samples_outstanding()
     }
 
+    /// `Paced::cut`. After a clear nothing is left to take back.
+    fn cut(&mut self, at: u64) -> u64 {
+        let born = self.cue.generation();
+        if self.cue.cleared() {
+            return at;
+        }
+        // The resampler may still hold the last samples before `at`.
+        self.flush(born);
+        let at = at.min(self.end.start);
+        let taken = std::mem::replace(
+            &mut self.end,
+            Place {
+                start: at,
+                ..Place::first()
+            },
+        );
+        taken.limit.store(at, Ordering::Relaxed);
+        at
+    }
+
     /// Queues what the resampler has ready in pieces of `frames` frames, as audio of cue
     /// generation `born`, and returns how many samples that added. A partial piece waits for the
     /// next write (except the tail of a span, which is queued as it is).
@@ -599,8 +665,11 @@ impl Queue {
         if std::mem::take(&mut self.draining) {
             self.player.pause();
         }
+        let place = self.end.clone();
+        self.end.start += queued as u64;
         let chunk = Chunk::new(
             packet,
+            place,
             born,
             &self.format,
             &self.cue,
@@ -619,6 +688,7 @@ impl Queue {
             return;
         }
         self.generation = born;
+        self.end = Place::first();
         self.resampler.reset();
     }
 }
@@ -677,6 +747,7 @@ mod tests {
                 let packet = packet(samples.to_vec(), channels, 48_000).unwrap();
                 player.append(Chunk::new(
                     packet,
+                    Place::first(),
                     cue.generation(),
                     format,
                     &cue,
@@ -741,6 +812,63 @@ mod tests {
         );
         player.play();
         assert!(chain.take(256).any(|sample| sample != 0.));
+    }
+
+    /// A track taken back is cut off on its first sample, whether or not the resampler ran it
+    /// into the one before, and what is written after the cut follows that one directly.
+    #[test]
+    fn a_cut_takes_back_a_track_on_its_first_sample() {
+        const DEVICE: u32 = 48_000;
+        let write = |queue: &mut Queue, level: f32, rate: u32| {
+            let samples = vec![level; 2 * 1_024];
+            queue.write(packet(samples, 2, rate).unwrap()) as u64
+        };
+        for rate in [DEVICE, 44_100] {
+            for following in [0, 6] {
+                let (cue, _) = Cue::new();
+                let (player, source) = rodio::Player::new();
+                let format = PublishedFormat::default();
+                let mut queue = Queue::new(Arc::new(player), format, DEVICE, cue.clone());
+                let mut join: u64 = (0..6).map(|_| write(&mut queue, 0.25, rate)).sum();
+                join += queue.held_back() as u64;
+                for _ in 0..following {
+                    write(&mut queue, -0.5, rate);
+                }
+
+                let end = queue.cut(join);
+                assert!(end <= join && join - end <= 2, "{end} for {join}");
+                let mut heard: Vec<f32> = source.take(end as usize + 512).collect();
+                // the output is silent from the cut on
+                assert!(
+                    heard
+                        .split_off(end as usize)
+                        .iter()
+                        .all(|&sample| sample == 0.)
+                );
+                assert_eq!(cue.played(), end, "the end before the cut is never heard");
+                // the resampler rounds the edge of a step, so only its middle is a flat line
+                assert!(
+                    heard[2_048..end as usize - 2_048]
+                        .iter()
+                        .all(|&sample| (sample - 0.25).abs() < 0.01)
+                );
+                assert_eq!(write(&mut queue, 0.75, DEVICE), 2_048);
+                assert_eq!(queue.end.start, end + 2_048);
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_inside_a_frame_leaves_the_frame_whole() {
+        let (cue, _) = Cue::new();
+        let (player, source) = rodio::Player::new();
+        let format = PublishedFormat::default();
+        let mut queue = Queue::new(Arc::new(player), format, 48_000, cue.clone());
+        queue.write(packet(vec![0.25; 101], 1, 48_000).unwrap());
+        queue.write(packet(vec![0.5; 200], 2, 48_000).unwrap());
+        assert_eq!(queue.cut(102), 102);
+        assert_eq!(source.take(512).filter(|&sample| sample == 0.5).count(), 2);
+        assert_eq!(cue.played(), 103);
     }
 
     /// A player and the chain its queue plays through, as an output opens them.

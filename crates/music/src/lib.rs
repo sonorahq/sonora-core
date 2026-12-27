@@ -1019,7 +1019,8 @@ pub trait Player: Send + Sync {
     fn preload(&self, track_id: &TrackId, segue: bool) -> Result<()>;
 
     /// Takes back what `preload` lined up behind the current track, as when a change of repeat
-    /// altered what follows it. An engine that cannot is left as it is.
+    /// altered what follows it. It is not heard after this unless it is loaded or lined up again,
+    /// even when the engine had gone on to it. An engine that cannot is left as it is.
     fn unline(&self) {}
 
     /// Names the collection the next `load` or `load_paused_at` plays inside, given only while

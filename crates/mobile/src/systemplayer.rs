@@ -665,6 +665,7 @@ impl Bridge {
                         ..lined
                     },
                 ),
+                None if serial > now.serial => self.came_too_late(state),
                 // A song before this one. Right after a start it is only a late report.
                 None if now.heard && now.expects.is_none() => {
                     state.dropped();
@@ -739,6 +740,22 @@ impl Bridge {
         }
         state.tell(PlaybackEvent::Ended { id: Some(id) });
         None
+    }
+
+    /// The player went on to a song that was taken out of line, before it heard of that. The song
+    /// is silenced and the queue says what comes instead.
+    fn came_too_late(self: &Arc<Self>, state: &mut State) -> Option<Command> {
+        let now = state.now.as_mut()?;
+        let (over, id) = (now.over(), now.id.clone());
+        now.play &= !over;
+        state.app(|app| app.pause());
+        state.dropped();
+        if over {
+            state.tell(PlaybackEvent::Ended { id: Some(id) });
+            return None;
+        }
+        self.restore(state);
+        Some(Command::Next)
     }
 
     /// The player stopped sounding without being told to. At the end of its queue the button for
@@ -959,11 +976,10 @@ impl Player for Remote {
         }
         let Some(now) = &mut state.now else { return };
         now.play = false;
-        if !now.sent {
-            return;
+        if now.sent {
+            now.expect(SystemPlayerState::Paused, SETTLE);
+            state.app(|app| app.pause());
         }
-        now.expect(SystemPlayerState::Paused, SETTLE);
-        state.app(|app| app.pause());
         state.app(|app| app.output(AppleOutput::Paused));
     }
 
