@@ -1208,29 +1208,32 @@ impl AppleClient {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The library id of a catalog artist, if the listener has one. A catalog artist has no
-    /// `library` relationship, so the library is searched for the artist's name and the hit
-    /// whose catalog artist is this one is kept.
-    async fn library_artist(&self, id: &str) -> Result<Option<String>> {
+    /// The name of a catalog artist.
+    pub(crate) async fn artist_name(&self, id: &str) -> Result<String> {
         let body = self
             .get(
                 &self.catalog(&format!("/artists/{}", escape::component(id))),
                 &[("fields[artists]", "name")],
             )
             .await?;
-        let artist: wire::Answer = wire::answer(&body);
-        let name = artist
+        wire::answer::<IgnoredAny>(&body)
             .data
             .first()
-            .and_then(|row| row.attributes.as_ref())
-            .and_then(|attributes| attributes.name.as_str())
-            .with_context(|| format!("apple music has no artist {id}"))?;
+            .and_then(|row| wire::text(&row.attributes.as_ref()?.name))
+            .with_context(|| format!("apple music has no artist {id}"))
+    }
+
+    /// The library id of a catalog artist, if the listener has one. A catalog artist has no
+    /// `library` relationship, so the library is searched for the artist's name and the hit
+    /// whose catalog artist is this one is kept.
+    async fn library_artist(&self, id: &str) -> Result<Option<String>> {
+        let name = self.artist_name(id).await?;
         let limit = HITS.to_string();
         let found = self
             .get(
                 "/me/library/search",
                 &[
-                    ("term", name),
+                    ("term", &name),
                     ("types", "library-artists"),
                     ("include[library-artists]", "catalog"),
                     ("limit", &limit),
@@ -3452,7 +3455,7 @@ fn folder_link(id: &str) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::mem::DropGuard;
 
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -3533,14 +3536,14 @@ mod tests {
 
     /// A stand-in for Apple's API on a local port. Each request takes the next queued answer
     /// and the last one repeats, and every request is recorded by its method and target.
-    struct Stub {
+    pub(crate) struct Stub {
         api: String,
         asked: Arc<Mutex<Vec<String>>>,
         _task: DropGuard<tokio::task::JoinHandle<()>, fn(tokio::task::JoinHandle<()>)>,
     }
 
     impl Stub {
-        async fn start(answers: Vec<(u16, &'static str)>) -> Self {
+        pub(crate) async fn start(answers: Vec<(u16, &'static str)>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let api = format!("http://{}", listener.local_addr().unwrap());
             let asked = Arc::new(Mutex::new(Vec::new()));
@@ -3559,7 +3562,7 @@ mod tests {
             }
         }
 
-        fn client(&self) -> AppleClient {
+        pub(crate) fn client(&self) -> AppleClient {
             rustls::crypto::ring::default_provider()
                 .install_default()
                 .ok();
@@ -3577,7 +3580,7 @@ mod tests {
             }
         }
 
-        fn asked(&self) -> Vec<String> {
+        pub(crate) fn asked(&self) -> Vec<String> {
             self.asked.lock().unwrap().clone()
         }
     }

@@ -350,6 +350,8 @@ pub struct Relation<'a> {
     /// that came back without one names a song Apple has since pulled.
     #[serde(deserialize_with = "loose")]
     pub data: Option<Vec<Resource<'a>>>,
+    /// Where the rest of the rows are, when Apple did not send all of them along.
+    pub next: Leaf<'a>,
 }
 
 /// The named views an artist or an album page is asked for.
