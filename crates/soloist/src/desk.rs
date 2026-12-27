@@ -2217,6 +2217,10 @@ mod tests {
     }
 
     fn load(desk: &mut Desk, current: &str, lineup: &[&str]) {
+        load_at(desk, current, lineup, Duration::ZERO);
+    }
+
+    fn load_at(desk: &mut Desk, current: &str, lineup: &[&str], at: Duration) {
         desk.order(Order::Lineup(QueueWindow {
             upcoming: lineup
                 .iter()
@@ -2226,7 +2230,7 @@ mod tests {
         }));
         desk.order(Order::Load {
             id: TrackId::Provider(current.to_owned()),
-            at: Duration::ZERO,
+            at,
             playing: true,
         });
     }
@@ -2321,8 +2325,10 @@ mod tests {
                 .to_string(),
             );
             desk.set_jam(false);
-            load(&mut desk, "guest-pick", &["next"]);
+            desk.outbox.clear();
+            load_at(&mut desk, "guest-pick", &["next"], Duration::from_secs(40));
             assert_eq!(desk.write.is_none(), active);
+            assert!(desk.outbox.is_empty());
         }
     }
 
@@ -2345,12 +2351,15 @@ mod tests {
                     report(&mut desk, "guest-pick", "jam");
                 }
                 match step {
-                    0 => desk.set_jam(false),
-                    1 => load(&mut desk, "guest-pick", &["next"]),
+                    0 => {
+                        desk.set_jam(false);
+                        desk.outbox.clear();
+                    }
+                    1 => load_at(&mut desk, "guest-pick", &["next"], Duration::from_secs(40)),
                     _ => {}
                 }
             }
-            assert!(desk.write.is_none());
+            assert!(desk.write.is_none() && desk.outbox.is_empty());
             assert!(desk.want.as_ref().is_some_and(Want::started));
             assert!(
                 !std::iter::from_fn(|| received.try_recv().ok()).any(|event| matches!(
