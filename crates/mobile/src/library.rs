@@ -549,6 +549,15 @@ impl Libraries {
         Ok(songs)
     }
 
+    /// The favorite songs as far as they are known, or as the last launch kept them. It starts no
+    /// load, so a page that asks again on every change of the library cannot keep one going that fails.
+    pub async fn known_likes(&self, slug: &str, signed: &Arc<Signed>) -> Arc<Vec<Track>> {
+        let shelf = self.shelf(slug, Some(signed));
+        self.open_early(slug).await;
+        let rows = shelf.held();
+        rows.favorites().songs.clone()
+    }
+
     /// Whether more favorite songs are on their way to a list that has `shown` of them. A list the
     /// listener narrowed down is all they asked for, and a catalog brings its favorites in one go.
     pub fn arriving(&self, slug: &str, shown: usize) -> bool {

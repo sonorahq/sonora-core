@@ -5,7 +5,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use futures::StreamExt as _;
-use moka::{future::Cache, sync::Cache as SyncCache};
+use moka::{future::Cache, policy::EvictionPolicy, sync::Cache as SyncCache};
 use music::Features;
 use music::features::SongPages;
 use music::{
@@ -200,7 +200,8 @@ impl CatalogBackend for ApiBackend {
     }
 }
 
-/// The latest answers of one kind. Several callers asking for the same id share one read.
+/// The latest answers of one kind. Several callers asking for the same id share one read, and the
+/// answer asked for longest ago makes room for a new one.
 pub struct CatalogCache<T> {
     cache: Cache<String, Arc<T>>,
     ready: SyncCache<String, Weak<T>>,
@@ -209,8 +210,14 @@ pub struct CatalogCache<T> {
 impl<T: Send + Sync + 'static> CatalogCache<T> {
     pub fn new(capacity: usize) -> Self {
         Self {
-            cache: Cache::new(capacity as u64),
-            ready: SyncCache::new(capacity as u64),
+            cache: Cache::builder()
+                .max_capacity(capacity as u64)
+                .eviction_policy(EvictionPolicy::lru())
+                .build(),
+            ready: SyncCache::builder()
+                .max_capacity(capacity as u64)
+                .eviction_policy(EvictionPolicy::lru())
+                .build(),
         }
     }
 
@@ -1069,6 +1076,18 @@ mod tests {
                 featured: Vec::new(),
                 sections: Vec::new(),
             })
+        }
+    }
+
+    /// A cache that weighs how often an answer is asked for turns new ones away once it is full.
+    #[tokio::test]
+    async fn a_full_cache_holds_what_was_read_last() {
+        let cache = CatalogCache::new(2);
+        for id in ["a", "b", "c", "d", "e"] {
+            cache.load(id, async { Ok(id.to_owned()) }).await.unwrap();
+            cache.cache.run_pending_tasks().await;
+            cache.ready.run_pending_tasks();
+            assert!(cache.peek(id).is_some(), "{id}");
         }
     }
 

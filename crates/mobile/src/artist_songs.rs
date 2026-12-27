@@ -38,11 +38,7 @@ impl Sonora {
                     (music::artist_songs(artist.top_tracks.clone(), &id), false)
                 }
             };
-            let liked = library
-                .likes(&provider, Some(&signed), false)
-                .await
-                .inspect_err(|error| log::warn!("artist: no favorites: {error:#}"))
-                .unwrap_or_default();
+            let liked = library.known_likes(&provider, &signed).await;
             let arranged = tokio::task::spawn_blocking(move || {
                 let (songs, whole) = known;
                 let songs = music::with_favorites(songs, favorites(&liked, &id));
