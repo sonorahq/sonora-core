@@ -10,6 +10,7 @@ uniffi::setup_scaffolding!();
 mod android;
 mod apple;
 mod arrange;
+mod artist_songs;
 mod borrowed;
 mod browse;
 mod catalogue;

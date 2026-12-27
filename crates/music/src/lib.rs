@@ -315,6 +315,13 @@ pub trait MusicApi: Send + Sync {
         Ok(self.artist(artist_id).await?.top_tracks)
     }
 
+    /// Every song of the artist's releases, popular ones first, for a page that lists them all. A
+    /// provider whose `artist_tracks` stops short of that, so that playback starts sooner, reads
+    /// the rest here.
+    async fn all_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
+        self.artist_tracks(artist_id).await
+    }
+
     async fn artist_profile(&self, artist_id: &str) -> Result<ArtistProfile>;
     async fn artist_images(&self, ids: Vec<String>) -> Result<HashMap<String, String>>;
 
@@ -1728,6 +1735,54 @@ pub fn artist_songs(tracks: Vec<Track>, artist_id: &str) -> Vec<Track> {
         .collect()
 }
 
+/// Puts the listener's favorites by an artist among all of the artist's `songs`, so a list of these
+/// narrowed down to the favorites holds every one of them. A favorite from another release takes
+/// the place of the same song, and one that is not there at all goes to the end.
+pub fn with_favorites<'a>(
+    mut songs: Vec<Track>,
+    favorites: impl IntoIterator<Item = &'a Track>,
+) -> Vec<Track> {
+    let favorites: Vec<&Track> = favorites.into_iter().collect();
+    let liked: HashSet<&TrackId> = favorites
+        .iter()
+        .filter_map(|track| track.id.as_ref())
+        .collect();
+    let mut held = HashSet::new();
+    let mut titled: HashMap<String, Vec<usize>> = HashMap::new();
+    for (at, song) in songs.iter().enumerate() {
+        match song.id.as_ref().and_then(|id| liked.get(id)) {
+            Some(id) => {
+                held.insert(*id);
+            }
+            None => titled.entry(song_title(&song.name)).or_default().push(at),
+        }
+    }
+    for favorite in favorites {
+        if favorite.id.as_ref().is_some_and(|id| !held.insert(id)) {
+            continue;
+        }
+        let mut track = favorite.clone();
+        let copies = titled.get_mut(&song_title(&favorite.name));
+        let copy = copies.and_then(|copies| {
+            let place = copies
+                .iter()
+                .position(|&at| songs[at].duration.abs_diff(favorite.duration) <= SAME_SONG)?;
+            Some(copies.swap_remove(place))
+        });
+        match copy {
+            Some(at) => {
+                track.added_at = songs[at].added_at;
+                if let Some(count) = songs[at].meta.playcount {
+                    track.meta.edit(|meta| meta.playcount = Some(count));
+                }
+                songs[at] = track;
+            }
+            None => songs.push(track),
+        }
+    }
+    songs
+}
+
 /// A track title reduced to what tells songs apart: lowercase, without a remaster note in
 /// brackets or after a dash, and with its spacing collapsed.
 fn song_title(name: &str) -> String {
@@ -1818,5 +1873,38 @@ mod tests {
             iso_8601_to_epoch(Some("2021-03-20T10:45:07-03:00")),
             Some(afternoon)
         );
+    }
+
+    fn named(id: &str, name: &str, seconds: u64) -> Track {
+        Track {
+            id: Some(TrackId::from(id)),
+            name: name.to_owned(),
+            duration: Duration::from_secs(seconds),
+            playable: true,
+            ..Track::default()
+        }
+    }
+
+    #[test]
+    fn favorites_take_the_place_of_the_same_song_and_none_is_left_out() {
+        let mut counted = named("album", "Homesick", 200);
+        counted.meta.edit(|meta| meta.playcount = Some(7));
+        let songs = vec![
+            named("held", "All I Want", 203),
+            counted,
+            named("live", "If It Means a Lot to You", 300),
+        ];
+        let favorites = [
+            named("single", "Homesick (Remastered 2019)", 202),
+            named("again", "Homesick", 201),
+            named("held", "All I Want", 203),
+            named("studio", "If It Means a Lot to You", 243),
+        ];
+
+        let listed = with_favorites(songs, &favorites);
+
+        let ids: Vec<_> = listed.iter().filter_map(Track::provider_id).collect();
+        assert_eq!(ids, ["held", "single", "live", "again", "studio"]);
+        assert_eq!(listed[1].meta.playcount, Some(7));
     }
 }

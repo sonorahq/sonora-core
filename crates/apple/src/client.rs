@@ -2313,6 +2313,10 @@ impl MusicApi for AppleClient {
         recommend::artist_tracks(self, artist_id).await
     }
 
+    async fn all_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
+        recommend::all_artist_tracks(self, artist_id).await
+    }
+
     async fn artist_profile(&self, artist_id: &str) -> Result<ArtistProfile> {
         let id = self.catalog_artist(artist_id).await?;
         let body = self

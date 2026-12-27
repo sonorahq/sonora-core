@@ -50,6 +50,8 @@ const HOME_ALBUMS: &str = "12";
 /// How many items one request asks for by id.
 const IDS: usize = 400;
 const SIMILAR_ARTISTS: &str = "10";
+/// Lists the songs of an artist by album, newest first, and each album as it is heard.
+const ARTIST_ORDER: &str = "album.year:desc,album.titleSort,track.absoluteIndex";
 /// How long an ordinary request waits for the server. A stream has no such limit.
 const TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT: Duration = Duration::from_secs(5);
@@ -900,6 +902,24 @@ impl MusicApi for PlexClient {
         _known: &[Track],
     ) -> Result<ArtistCatalogue> {
         Ok(ArtistCatalogue::default())
+    }
+
+    /// The songs played most, then every other one, newest album first.
+    async fn artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
+        let query = [
+            ("type", TRACKS),
+            ("artist.id", artist_id),
+            ("sort", ARTIST_ORDER),
+        ];
+        let section = self.section("/all");
+        let (popular, all) = tokio::join!(
+            self.popular_tracks(artist_id),
+            self.listing(&section, &query),
+        );
+        let mut tracks = popular.unwrap_or_default();
+        let all = all.context("cannot load the songs of the artist")?;
+        tracks.extend(all.into_iter().map(|item| self.track(item)));
+        Ok(music::artist_songs(tracks, artist_id))
     }
 
     async fn artist_profile(&self, artist_id: &str) -> Result<ArtistProfile> {

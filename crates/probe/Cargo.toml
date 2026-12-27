@@ -19,6 +19,7 @@ plex.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 serde_json.workspace = true
+soundcloud.workspace = true
 spotify.workspace = true
 storage.workspace = true
 subsonic.workspace = true

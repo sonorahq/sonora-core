@@ -3,13 +3,14 @@
 //! versions and related albums of an album with more from the same artist and its neighbours beside
 //! them. A view that comes back empty leaves its rail off the page rather than failing it.
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 
 use anyhow::{Context as _, Result};
 use jiff::civil::Date;
 use music::{
-    Album, AlbumCatalogue, ArtistCatalogue, ItemId, ReleaseDate, SUGGESTIONS, SavedArtist, Track,
-    editions, escape,
+    Album, AlbumCatalogue, ArtistCatalogue, ItemId, MusicApi as _, ReleaseDate, SUGGESTIONS,
+    SavedArtist, Track, editions, escape,
 };
 
 use crate::client::{ALBUM_ARTISTS, AppleClient, Missing};
@@ -191,6 +192,57 @@ pub(crate) async fn artist_tracks(client: &AppleClient, artist_id: &str) -> Resu
         }
     }
     Ok(music::artist_songs(tracks, &artist_id))
+}
+
+/// Apple's ranked songs of an artist and behind them the ones only the track lists of their releases
+/// name, newest release first. An artist who is in the library alone has the songs of their page.
+pub(crate) async fn all_artist_tracks(client: &AppleClient, artist_id: &str) -> Result<Vec<Track>> {
+    let artist_id = match client.catalog_artist(artist_id).await {
+        Ok(id) => id,
+        Err(_) if AppleClient::is_mine(artist_id) => {
+            return Ok(client.artist(artist_id).await?.top_tracks);
+        }
+        Err(error) => return Err(error),
+    };
+    let (ranked, listed) = tokio::join!(
+        artist_tracks(client, &artist_id),
+        release_tracks(client, &artist_id),
+    );
+    let mut tracks = ranked?;
+    tracks.extend(listed?);
+    Ok(music::artist_songs(tracks, &artist_id))
+}
+
+/// The songs of every release of a catalog artist, which Apple sends along with the releases.
+async fn release_tracks(client: &AppleClient, artist_id: &str) -> Result<Vec<Track>> {
+    let path = client.catalog(&format!("/artists/{}/albums", escape::component(artist_id)));
+    let limit = ALBUM_PAGE.to_string();
+    let mut releases = Vec::new();
+    for page in 0..ALBUM_PAGES {
+        let offset = (page * ALBUM_PAGE).to_string();
+        let query = [
+            ("limit", limit.as_str()),
+            ("offset", &offset),
+            ("include", "tracks"),
+            ("include[songs]", "artists,albums"),
+        ];
+        let body = match client.get(&path, &query).await {
+            Err(error) if error.is::<Missing>() => break,
+            answered => answered.context("cannot read the songs of the artist's albums")?,
+        };
+        let outline = wire::outline(&body);
+        releases.extend(outline.read(&|row: &wire::Resource<'_>| {
+            let songs = row.relationships.tracks.rows().iter();
+            let songs = songs.filter(|song| song.kind.as_str() == Some("songs"));
+            let songs = songs.filter_map(|song| wire::song(song, client.root_genre()));
+            Some((wire::album(row)?.release_date, songs.collect::<Vec<_>>()))
+        }));
+        if !outline.next.is_present() || outline.data.is_empty() {
+            break;
+        }
+    }
+    releases.sort_by_key(|(date, _)| Reverse(*date));
+    Ok(releases.into_iter().flat_map(|(_, songs)| songs).collect())
 }
 
 /// The page's own album with its other versions and related albums. A library album is first looked

@@ -17,6 +17,8 @@ use tokio::sync::mpsc;
 use crate::playlist_pages::{self, PlaylistPages, Stamp};
 
 const ARTISTS: usize = 32;
+/// How many artists have every song of theirs at hand.
+const ARTIST_SONGS: usize = 8;
 const ARTIST_PROFILES: usize = 64;
 const ALBUMS: usize = 48;
 const ALBUM_CATALOGUES: usize = 48;
@@ -54,6 +56,10 @@ trait CatalogBackend: Send + Sync {
         _preview: mpsc::Sender<ArtistCatalogue>,
     ) -> Result<ArtistCatalogue> {
         self.artist_catalogue(id, known).await
+    }
+
+    async fn artist_songs(&self, id: &str) -> Result<Vec<Track>> {
+        Ok(self.artist(id).await?.top_tracks)
     }
 
     async fn artist_profile(&self, id: &str) -> Result<ArtistProfile>;
@@ -125,6 +131,11 @@ impl CatalogBackend for ApiBackend {
         self.0
             .artist_catalogue_with_preview(id, known, preview)
             .await
+    }
+    async fn artist_songs(&self, id: &str) -> Result<Vec<Track>> {
+        let mut songs = self.0.all_artist_tracks(id).await?;
+        music::share_text(&mut songs);
+        Ok(songs)
     }
     async fn artist_profile(&self, id: &str) -> Result<ArtistProfile> {
         self.0.artist_profile(id).await
@@ -267,6 +278,7 @@ pub struct CatalogSource {
     backend: Arc<dyn CatalogBackend>,
     artists: CatalogCache<Artist>,
     catalogues: CatalogCache<ArtistCatalogue>,
+    artist_songs: CatalogCache<Vec<Track>>,
     artist_profiles: CatalogCache<ArtistProfile>,
     albums: CatalogCache<AlbumDetail>,
     album_catalogues: CatalogCache<AlbumCatalogue>,
@@ -325,6 +337,7 @@ impl CatalogSource {
             backend,
             artists: CatalogCache::new(ARTISTS),
             catalogues: CatalogCache::new(ARTISTS),
+            artist_songs: CatalogCache::new(ARTIST_SONGS),
             artist_profiles: CatalogCache::new(ARTIST_PROFILES),
             albums: CatalogCache::new(ALBUMS),
             album_catalogues: CatalogCache::new(ALBUM_CATALOGUES),
@@ -369,6 +382,30 @@ impl CatalogSource {
     pub async fn invalidate_artist(&self, id: &str) {
         self.artists.invalidate(id).await;
         self.catalogues.invalidate(id).await;
+        self.artist_songs.invalidate(id).await;
+    }
+
+    /// The songs of an artist's own page while nothing else is known, and every song once
+    /// [`Self::artist_songs`] has read them. The flag says whether they are all there.
+    pub fn peek_artist_songs(&self, id: &str) -> Option<(Vec<Track>, bool)> {
+        if let Some(songs) = self.artist_songs.peek(id) {
+            return Some((songs.as_ref().clone(), true));
+        }
+        let artist = self.artists.peek(id)?;
+        let ranked = self.catalogues.peek(id);
+        let popular = match &ranked {
+            Some(ranked) if !ranked.top_tracks.is_empty() => &ranked.top_tracks,
+            _ => &artist.top_tracks,
+        };
+        Some((music::artist_songs(popular.clone(), id), false))
+    }
+
+    /// Every song of the artist, popular ones first. Reading them takes some providers a request
+    /// for every album, so it is asked for only by a page that lists them all.
+    pub async fn artist_songs(&self, id: &str) -> Result<Arc<Vec<Track>>> {
+        self.artist_songs
+            .load(id, self.backend.artist_songs(id))
+            .await
     }
 
     pub fn peek_artist_catalogue(&self, id: &str) -> Option<Arc<ArtistCatalogue>> {

@@ -1404,6 +1404,39 @@ impl MusicApi for TidalClient {
         Ok(music::artist_songs(tracks, artist_id))
     }
 
+    /// Tidal ranks 300 songs of an artist at most and leaves some out of a shorter ranking, so the
+    /// track lists of their releases follow it, newest first. A list that cannot be read is
+    /// skipped.
+    async fn all_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
+        let (ranked, albums, singles) = tokio::join!(
+            self.artist_tracks(artist_id),
+            self.discography(artist_id, None),
+            self.discography(artist_id, Some("EPSANDSINGLES")),
+        );
+        let mut releases = albums.context("cannot load the artist's albums")?;
+        releases.extend(singles.context("cannot load the artist's singles")?);
+        let releases = music::newest_first(wire::distinct(releases));
+        let lists: Vec<_> = stream::iter(releases)
+            .map(|release| async move {
+                let path = format!("/albums/{}/tracks", escape::component(release.id.as_str()));
+                let mut songs = self
+                    .all(&path, &[], PAGE, wire::track_list)
+                    .await
+                    .inspect_err(|error| {
+                        log::warn!("tidal: cannot read the songs of {}: {error:#}", release.id);
+                    })
+                    .unwrap_or_default();
+                release.date_tracks(&mut songs);
+                songs
+            })
+            .buffered(LOOKUPS)
+            .collect()
+            .await;
+        let mut tracks = ranked?;
+        tracks.extend(lists.into_iter().flatten());
+        Ok(music::artist_songs(tracks, artist_id))
+    }
+
     async fn artist_profile(&self, artist_id: &str) -> Result<ArtistProfile> {
         let detail_path = format!("/artists/{}", escape::component(artist_id));
         let (detail, biography) =
