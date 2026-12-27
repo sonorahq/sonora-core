@@ -460,7 +460,7 @@ impl SoundCloudClient {
                 );
                 if blocked {
                     return Err(anyhow!(
-                        "soundcloud's anti-bot check refused {} outright",
+                        "soundcloud refuses requests from this network, {} among them",
                         shown(path)
                     ));
                 }

@@ -209,8 +209,32 @@ pub struct ArtistDetail {
 
     pub biography: Option<String>,
     pub monthly_listeners: Option<u64>,
+    pub followers: Option<u64>,
     pub top_tracks: Vec<Track>,
     pub albums: Vec<Album>,
+}
+
+/// The page a service keeps for the account signed in.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct OwnPage {
+    pub id: String,
+    pub name: String,
+    pub cover: Option<String>,
+    /// Whether it is an artist's page, as `artist` reads it. Otherwise `user` does.
+    pub artist: bool,
+}
+
+/// The profile of an account that is no artist's page.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct UserDetail {
+    pub provider: String,
+    pub id: String,
+    pub name: String,
+    pub cover: Option<String>,
+    pub followers: Option<u64>,
+    pub following: Option<u64>,
+    /// The playlists it shows to everyone.
+    pub playlists: Vec<Playlist>,
 }
 
 /// What follows an album's songs: its artist's other releases and the artists listeners of it
