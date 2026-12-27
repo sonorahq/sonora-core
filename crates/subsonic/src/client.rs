@@ -21,7 +21,7 @@ use music::fitted;
 use music::order;
 use music::smart::SmartPlaylistUpdate;
 use music::{
-    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistProfile, Codec, CoverSize, Genre,
+    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistProfile, ArtistRef, Codec, CoverSize, Genre,
     GenreDetail, GenreItem, GenreSection, HomeFeed, ItemId, MediaKind, MusicApi, Playlist,
     PlaylistDetail, Plays, RadioSeed, RadioStation, Report, SUGGESTIONS, SavedArtist,
     SmartPlaylist, SmartRules, StationDraft, Track, Transcode, UserProfile, distinct_covers,
@@ -1378,19 +1378,27 @@ impl MusicApi for SubsonicClient {
         for track in named {
             match place(&track) {
                 Some(at) => found[at].push(track),
-                None if credits(&track, artist_id) && on_held(&track, held) => guested.push(track),
+                None if names(&track.artist_refs, artist_id) && on_held(&track, held) => {
+                    guested.push(track)
+                }
                 None => {}
             }
         }
         let songs: Vec<Vec<Track>> = stream::iter(releases.into_iter().zip(found))
             .map(|(album, mut songs)| async move {
                 if album.track_count == 0 || songs.len() < album.track_count as usize {
-                    let read = self.read_album(album.id.as_str()).await;
-                    return read.map(|detail| detail.tracks);
+                    songs = self.read_album(album.id.as_str()).await?.tracks;
+                } else {
+                    album.date_tracks(&mut songs);
+                    as_heard(&mut songs);
                 }
-                album.date_tracks(&mut songs);
-                as_heard(&mut songs);
-                Ok(songs)
+                // a server may list the albums an artist only guests on as well
+                if !album.artist_refs.iter().all(|artist| artist.id.is_none())
+                    && !names(&album.artist_refs, artist_id)
+                {
+                    songs.retain(|song| names(&song.artist_refs, artist_id));
+                }
+                anyhow::Ok(songs)
             })
             .buffered(ALBUM_READS)
             .try_collect()
@@ -2674,12 +2682,9 @@ fn on_held(track: &Track, held: Option<&HashSet<String>>) -> bool {
     })
 }
 
-/// Whether the server credits the song to the artist by id, not only by a name.
-fn credits(track: &Track, artist_id: &str) -> bool {
-    let mut ids = track
-        .artist_refs
-        .iter()
-        .filter_map(|artist| artist.id.as_ref());
+/// Whether `artists` hold the artist by id, not only by a name.
+fn names(artists: &[ArtistRef], artist_id: &str) -> bool {
+    let mut ids = artists.iter().filter_map(|artist| artist.id.as_ref());
     ids.any(|id| id.as_str() == artist_id)
 }
 
@@ -3031,7 +3036,7 @@ mod tests {
         }
         let inner = match endpoint {
             "getArtist" if target.contains("id=ar-2") => {
-                r#""artist": {"id": "ar-2", "name": "Muse", "album": [{"id": "al-whole", "name": "Whole", "songCount": 2, "year": 2001}, {"id": "al-part", "name": "Part", "songCount": 2, "year": 2009}]}"#.to_owned()
+                r#""artist": {"id": "ar-2", "name": "Muse", "album": [{"id": "al-whole", "name": "Whole", "songCount": 2, "year": 2001}, {"id": "al-part", "name": "Part", "songCount": 2, "year": 2009}, {"id": "al-comp", "name": "Sampler", "songCount": 2, "year": 1999, "artistId": "ar-9", "artist": "Other"}]}"#.to_owned()
             }
             "getArtist" if target.contains("id=ar-3") => {
                 r#""artist": {"id": "ar-3", "name": "Gone", "album": [{"id": "al-gone", "name": "Gone", "songCount": 2}]}"#.to_owned()
@@ -3041,6 +3046,9 @@ mod tests {
             }
             "getAlbum" if target.contains("id=al-part") => {
                 r#""album": {"id": "al-part", "name": "Part", "songCount": 2, "song": [{"id": "p-2", "isDir": false, "title": "Second", "track": 2, "artistId": "ar-2", "artist": "Muse"}, {"id": "p-1", "isDir": false, "title": "First", "track": 1, "artistId": "ar-2", "artist": "Muse"}]}"#.to_owned()
+            }
+            "getAlbum" if target.contains("id=al-comp") => {
+                r#""album": {"id": "al-comp", "name": "Sampler", "songCount": 2, "artistId": "ar-9", "artist": "Other", "song": [{"id": "c-1", "isDir": false, "title": "Theirs", "track": 1, "artistId": "ar-9", "artist": "Other"}, {"id": "c-2", "isDir": false, "title": "Ours", "track": 2, "artistId": "ar-2", "artist": "Muse"}]}"#.to_owned()
             }
             "getTopSongs" if target.contains("artist=Muse") => {
                 r#""topSongs": {"song": [{"id": "w-2", "isDir": false, "title": "Hit", "albumId": "al-whole", "artistId": "ar-2", "artist": "Muse"}]}"#.to_owned()
@@ -3295,14 +3303,14 @@ mod tests {
         let songs = stub.client(None).all_artist_tracks("ar-2").await.unwrap();
 
         let ids: Vec<_> = songs.iter().filter_map(Track::provider_id).collect();
-        assert_eq!(ids, ["w-2", "p-1", "p-2", "w-1", "g-1"]);
+        assert_eq!(ids, ["w-2", "p-1", "p-2", "w-1", "c-2", "g-1"]);
         let asked = stub.asked();
         let albums: Vec<_> = asked
             .iter()
             .filter(|asked| asked.contains("/getAlbum?"))
             .collect();
         assert!(
-            matches!(albums[..], [one] if one.contains("id=al-part")),
+            albums.len() == 2 && !albums.iter().any(|asked| asked.contains("id=al-whole")),
             "{albums:?}"
         );
     }
