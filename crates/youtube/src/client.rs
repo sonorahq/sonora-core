@@ -49,7 +49,7 @@ pub struct YouTubeClient {
     api: Arc<YtMusic>,
     /// The signed-in account, by its channel. Empty for a guest, and without an id for an
     /// account that never made a channel.
-    account: Contributor,
+    pub(crate) account: Contributor,
     /// The handle of the Cast devices playback can be handed to, for a client a session hands
     /// out.
     remote: Option<Arc<Connect>>,
@@ -900,7 +900,7 @@ pub(crate) fn library_playlist(
 /// Names an owned playlist after the account, as the library listing does. YouTube leaves the
 /// author out of an owned playlist's page, so without this its creator line vanishes once the
 /// page loads. A playlist that is not the listener's keeps whatever author the page names.
-fn name_owned_playlist(playlist: &mut Playlist, account: &Contributor) {
+pub(crate) fn name_owned_playlist(playlist: &mut Playlist, account: &Contributor) {
     if playlist.owned && playlist.owner.is_empty() {
         playlist.owner = account.name.clone();
         playlist.owner_id = account.id.clone();

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use ytmusic::nav::Nav as _;
 use ytmusic::{Client, parse};
 
-use crate::client::YouTubeClient;
+use crate::client::{YouTubeClient, name_owned_playlist};
 use crate::{comments, genres, subscriptions, wire};
 
 /// The shelves of a channel's page by the titles YouTube gives them, which come in English
@@ -67,7 +67,11 @@ impl Profiles for YouTubeClient {
         let top_playlists: Vec<Playlist> =
             cards(shelf(&page, PLAYLISTS_ON_REPEAT), parse::two_row_playlist)
                 .into_iter()
-                .map(|playlist| wire::playlist(playlist, false, true))
+                .map(|playlist| {
+                    let mut playlist = wire::playlist(playlist, false, true);
+                    name_owned_playlist(&mut playlist, &self.account);
+                    playlist
+                })
                 .collect();
         let shelves = [
             UserShelf::of(UserShelfKind::TopTracks, top, GenreItem::Track),
@@ -234,7 +238,9 @@ fn channel(page: &Value, id: &str) -> Option<UserDetail> {
 /// which is left alone when it is percent-encoded.
 fn handle(page: &Value) -> Option<String> {
     let about = parse::find_renderer(page, "microformatDataRenderer")?;
-    let described = about.str_at(&["description"])?.rsplit(" • ").next();
+    let described = about
+        .str_at(&["description"])
+        .and_then(|text| text.rsplit(" • ").next());
     let address = about
         .str_at(&["urlCanonical"])
         .and_then(|url| url.rsplit('/').next())

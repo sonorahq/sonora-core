@@ -65,6 +65,10 @@ impl Profiles for TidalClient {
         let account = &page["item"]["data"];
         let own = self.is_own(account).await;
         let who = self.who(account, user_id, wire::PORTRAIT_LARGE).await;
+        let playlists = playlists
+            .into_iter()
+            .map(|playlist| credit(playlist, &who))
+            .collect();
         let shelves = [
             UserShelf::of(
                 UserShelfKind::Uploads,
@@ -75,7 +79,11 @@ impl Profiles for TidalClient {
         ];
         Ok(UserDetail {
             handle: wire::text(account, "handle")
-                .filter(|handle| handle.to_lowercase() != who.name.to_lowercase())
+                .filter(|handle| {
+                    // an account without a name is called by its handle with the `@` in front
+                    let name = who.name.trim_start_matches('@');
+                    handle.to_lowercase() != name.to_lowercase()
+                })
                 .map(str::to_owned),
             who,
             about: wire::text(&page["header"]["biography"], "text")
@@ -246,6 +254,14 @@ impl TidalClient {
         }
         Ok(playlists)
     }
+}
+
+/// Names `who` on a playlist Tidal left unnamed on the page of the account that made it.
+fn credit(mut playlist: Playlist, who: &Contributor) -> Playlist {
+    if playlist.owner.is_empty() {
+        playlist.owner.clone_from(&who.name);
+    }
+    playlist
 }
 
 #[cfg(test)]

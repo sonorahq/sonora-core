@@ -396,6 +396,8 @@ impl SubsonicClient {
                 let answer: serde_json::Value = match self.http.get(url).send().await {
                     Ok(response) => response.json().await.unwrap_or_default(),
                     Err(error) => {
+                        // the address signs the listener in, so it stays out of the log
+                        let error = error.without_url();
                         log::info!("subsonic: cannot ask what the server is: {error:#}");
                         return None;
                     }
