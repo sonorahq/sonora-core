@@ -2823,6 +2823,7 @@ dependencies = [
  "reqwest 0.13.5",
  "rustls",
  "serde_json",
+ "soundcloud",
  "spotify",
  "storage",
  "subsonic",
