@@ -47,6 +47,8 @@ const RADIO_SIZE: usize = 25;
 const RADIO_COUNT: &str = "25";
 const HOME_SONGS: &str = "25";
 const HOME_ALBUMS: &str = "12";
+/// How many items one request asks for by id.
+const IDS: usize = 400;
 const SIMILAR_ARTISTS: &str = "10";
 /// How long an ordinary request waits for the server. A stream has no such limit.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -562,24 +564,23 @@ impl PlexClient {
 
     /// Puts everything the server knows of `items` in their place. A listing leaves out how many
     /// tracks an album has and whether it is a single, which Plex only says of items asked for by
-    /// their ids. It takes any number of ids at once.
+    /// their ids. Those go in batches, since a proxy in front of the server may refuse a long address.
     async fn complete(&self, items: &mut [Item]) -> Result<()> {
-        if items.is_empty() {
-            return Ok(());
-        }
-        let ids: Vec<_> = items
-            .iter()
-            .map(|item| escape::component(&item.rating_key))
-            .collect();
-        let mut whole: HashMap<String, Item> = self
-            .items(&format!("/library/metadata/{}", ids.join(",")), &[])
-            .await?
-            .into_iter()
-            .map(|item| (item.rating_key.clone(), item))
-            .collect();
-        for item in items {
-            if let Some(found) = whole.remove(&item.rating_key) {
-                *item = found;
+        for batch in items.chunks_mut(IDS) {
+            let ids: Vec<_> = batch
+                .iter()
+                .map(|item| escape::component(&item.rating_key))
+                .collect();
+            let mut whole: HashMap<String, Item> = self
+                .items(&format!("/library/metadata/{}", ids.join(",")), &[])
+                .await?
+                .into_iter()
+                .map(|item| (item.rating_key.clone(), item))
+                .collect();
+            for item in batch {
+                if let Some(found) = whole.remove(&item.rating_key) {
+                    *item = found;
+                }
             }
         }
         Ok(())

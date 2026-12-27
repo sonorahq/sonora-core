@@ -13,8 +13,8 @@ const OTHER_VERSIONS: &str = "Other versions";
 
 /// The other versions of an album and more by the artist it is from. YouTube Music names some
 /// versions on the album's own page, mostly the clean or explicit twin its discographies leave
-/// out, and the names in the discography tell the rest. A failed read of the album's page only
-/// costs the versions it names.
+/// out, and the names in the discography tell the rest. A failed read of either only costs what it
+/// holds, and nothing read at all is an error, so the catalog does not keep an empty page.
 pub async fn catalogue(
     api: &YtMusic,
     album_id: &str,
@@ -24,16 +24,28 @@ pub async fn catalogue(
         api.execute("browse", Client::Music, json!({ "browseId": album_id })),
         async {
             match artist_id {
-                Some(artist_id) => releases(api, artist_id).await,
-                None => Ok(Vec::new()),
+                Some(artist_id) => releases(api, artist_id).await.map(Some),
+                None => Ok(None),
             }
         },
     );
+    let (page, releases) = match (page, releases) {
+        (Err(error), Ok(None)) => {
+            return Err(error).context("cannot read the versions of the album");
+        }
+        (Err(_), Err(error)) => return Err(error),
+        pair => pair,
+    };
     let page = page.unwrap_or_else(|error| {
         log::warn!("youtube: cannot read the versions of album {album_id}: {error:#}");
         Value::Null
     });
-    Ok(arrange(&ItemId::provider(album_id), &page, releases?))
+    let releases = releases.unwrap_or_else(|error| {
+        log::warn!("youtube: cannot read more by the artist of album {album_id}: {error:#}");
+        None
+    });
+    let id = ItemId::provider(album_id);
+    Ok(arrange(&id, &page, releases.unwrap_or_default()))
 }
 
 /// Every release of an artist. The artist page stands in for a discography that fails or is
@@ -65,6 +77,14 @@ fn arrange(id: &ItemId, page: &Value, mut releases: Vec<Album>) -> AlbumCatalogu
             None => releases.push(album),
         }
     }
+    // the cards on the album's page carry no year, which the discography does
+    let named = named
+        .into_iter()
+        .map(|album| {
+            let listed = releases.iter().find(|listed| listed.id == album.id);
+            listed.cloned().unwrap_or(album)
+        })
+        .collect();
     let name = releases
         .iter()
         .find(|album| album.id == *id)
@@ -200,6 +220,7 @@ mod tests {
         let catalogue = arrange(&ItemId::provider("MPREb_clean"), &page, releases);
         assert_eq!(ids(&catalogue.versions), ["MPREb_explicit", "MPREb_3am"]);
         assert!(catalogue.versions[0].explicit);
+        assert_eq!(catalogue.versions[0].year, 2022);
         assert_eq!(ids(&catalogue.also_like), ["MPREb_red", "MPREb_single"]);
     }
 }

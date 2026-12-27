@@ -193,21 +193,30 @@ pub(crate) async fn artist_tracks(client: &AppleClient, artist_id: &str) -> Resu
     Ok(music::artist_songs(tracks, &artist_id))
 }
 
-/// The page's own album with its other versions and related albums. A library album answers with
-/// its catalog copy alone, since Apple leaves views out on the way from the library, and one that
-/// is not in the catalog with nothing.
+/// The page's own album with its other versions and related albums. A library album is first looked
+/// up in the catalog, since Apple leaves views out on the way from the library, and one that is
+/// not in the catalog has nothing.
 async fn neighbours(client: &AppleClient, album_id: &str) -> Result<Neighbours> {
-    let id = escape::component(album_id);
-    let mine = AppleClient::is_mine(album_id);
-    let path = match mine {
-        true => format!("/me/library/albums/{id}/catalog"),
-        false => client.catalog(&format!("/albums/{id}")),
-    };
-    let query = [("views", "other-versions,related-albums"), ALBUM_ARTISTS];
-    let body = match client.get(&path, &query).await {
-        Err(error) if mine && error.is::<Missing>() => return Ok(Neighbours::default()),
-        answered => answered.context("cannot read the related albums")?,
-    };
+    let mut id = album_id.to_owned();
+    if AppleClient::is_mine(album_id) {
+        let path = format!("/me/library/albums/{}/catalog", escape::component(album_id));
+        let body = match client.get(&path, &[]).await {
+            Err(error) if error.is::<Missing>() => return Ok(Neighbours::default()),
+            answered => answered.context("cannot find the album in the catalog")?,
+        };
+        let answered: wire::Answer = wire::answer(&body);
+        let Some(copy) = answered.data.first().and_then(|found| found.id.as_str()) else {
+            return Ok(Neighbours::default());
+        };
+        id = copy.to_owned();
+    }
+    let body = client
+        .get(
+            &client.catalog(&format!("/albums/{}", escape::component(&id))),
+            &[("views", "other-versions,related-albums"), ALBUM_ARTISTS],
+        )
+        .await
+        .context("cannot read the related albums")?;
     let answered: wire::Answer = wire::answer(&body);
     let found = answered
         .data
@@ -369,7 +378,8 @@ pub(crate) async fn album_catalogue(
     album_id: &str,
     artist_id: Option<&str>,
 ) -> Result<AlbumCatalogue> {
-    // A library album spends the request for the listing on finding its catalog copy instead.
+    // A library album spends the request for the listing on finding its catalog copy instead, and
+    // goes by Apple's own list of versions.
     let every_edition = !AppleClient::is_mine(album_id);
     let more = async {
         match artist_id {

@@ -250,20 +250,6 @@ impl LocalClient {
         groups.all(|group| group == first).then_some(first)
     }
 
-    /// The other albums of the library in the release group of `page`.
-    fn grouped_with(&self, page: &Album) -> Vec<Album> {
-        let Some(group) = self.release_group(page.id.as_str()) else {
-            return Vec::new();
-        };
-        self.scanned
-            .albums
-            .iter()
-            .filter(|album| album.id != page.id)
-            .filter(|album| self.release_group(album.id.as_str()) == Some(group))
-            .cloned()
-            .collect()
-    }
-
     /// Resolves a known move only while the old path has no current indexed track.
     fn current_id(&self, id: &str) -> String {
         self.local_track(id)
@@ -799,8 +785,29 @@ impl MusicApi for LocalClient {
             .filter(|album| artists.iter().any(|artist| credits(album, artist)))
             .cloned()
             .collect();
-        let named = editions::versions(&listing, &page.id);
-        let versions = editions::merged(&page.name, self.grouped_with(page), named);
+        // Names tie albums of these artists alone, while a release group reaches past them.
+        let groups: HashSet<&str> = listing
+            .iter()
+            .chain([page])
+            .filter_map(|album| self.release_group(album.id.as_str()))
+            .collect();
+        let listed: HashSet<&ItemId> = listing
+            .iter()
+            .chain([page])
+            .map(|album| &album.id)
+            .collect();
+        let grouped: Vec<_> = self
+            .scanned
+            .albums
+            .iter()
+            .filter_map(|album| {
+                let group = self.release_group(album.id.as_str());
+                let near = group.is_some_and(|group| groups.contains(group));
+                (near || listed.contains(&album.id))
+                    .then(|| (group.map(str::to_owned), album.clone()))
+            })
+            .collect();
+        let versions = editions::grouped_versions(&grouped, &page.id);
 
         let mut others = editions::distinct(listing);
         others.retain(|album| {
@@ -1763,8 +1770,14 @@ mod tests {
 
         let page = client.album_catalogue(&named("Sweet"), None).await.unwrap();
         let versions = names(&page.versions);
-        assert_eq!(versions, ["sweet fwd:", "Sweet (Deluxe)"]);
+        assert_eq!(versions, ["Sweet (Deluxe)", "sweet fwd:"]);
         assert_eq!(names(&page.also_like), ["Sweet - Single", "Other", "Mix"]);
+        // every version leads to all the others, whatever ties it to them
+        let deluxe = client
+            .album_catalogue(&named("Sweet (Deluxe)"), None)
+            .await
+            .unwrap();
+        assert_eq!(names(&deluxe.versions), ["Sweet", "sweet fwd:"]);
         for version in &page.versions {
             let opened = client.album(version.id.as_str()).await.unwrap();
             assert_eq!(opened.album, *version);

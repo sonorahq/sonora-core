@@ -110,6 +110,9 @@ const HISTORY_PAGE: u32 = 200;
 /// How many releases an artist page asks for. Deezer answers this many in one page, and even
 /// Bach comes to fewer than five hundred.
 const DISCOGRAPHY: u32 = 1000;
+/// How many releases of a similar artist are read to find a couple of albums for a rail, which
+/// leaves room for several versions of one.
+const SIMILAR_LISTING: u32 = 25;
 /// How many top tracks playing an artist starts with, which is all the public api ranks.
 const TOP_SONGS: u32 = 100;
 /// The page sizes for releases and their embedded songs while building an artist's queue.
@@ -949,11 +952,11 @@ impl DeezerClient {
         }
     }
 
-    /// Everything the artist put out, as Deezer lists it, which credits no artist.
-    async fn releases(&self, artist_id: &str) -> Result<Vec<Album>> {
+    /// Up to `limit` of what the artist put out, as Deezer lists it, which credits no artist.
+    async fn releases(&self, artist_id: &str, limit: u32) -> Result<Vec<Album>> {
         let page = self
             .public(&format!(
-                "/artist/{}/albums?limit={DISCOGRAPHY}",
+                "/artist/{}/albums?limit={limit}",
                 escape::component(artist_id)
             ))
             .await
@@ -1776,7 +1779,7 @@ impl MusicApi for DeezerClient {
         };
         let (named, releases, similar) = tokio::join!(
             tokio::time::timeout(VERSIONS_WAIT, self.named_versions(album_id, artist_id)),
-            self.releases(artist_id),
+            self.releases(artist_id, DISCOGRAPHY),
             self.similar_artists(artist_id),
         );
         let named = named
@@ -1832,7 +1835,7 @@ impl MusicApi for DeezerClient {
                 if liked.len() >= SUGGESTIONS {
                     break;
                 }
-                match self.releases(artist.id.as_str()).await {
+                match self.releases(artist.id.as_str(), SIMILAR_LISTING).await {
                     Ok(releases) => {
                         let theirs = ArtistRef {
                             name: artist.name.clone(),

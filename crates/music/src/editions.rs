@@ -9,41 +9,27 @@ use crate::{Album, ItemId, ReleaseType};
 
 /// What Apple Music adds to the name of a release to say its kind.
 const KINDS: [&str; 2] = [" - Single", " - EP"];
-/// The words that make an addition to a name a version of the release, and how far each takes it
-/// from the plain album.
+/// The words that make an addition to a name a version of the release wherever they stand in it,
+/// and how far each takes it from the plain album.
 const WORDS: &[(&str, Grade)] = &[
     ("explicit", Grade::Explicit),
     ("uncensored", Grade::Explicit),
     ("remaster", Grade::Remaster),
     ("remastered", Grade::Remaster),
     ("reissue", Grade::Remaster),
-    ("mono", Grade::Remaster),
-    ("stereo", Grade::Remaster),
     ("リマスター", Grade::Remaster),
-    ("clean", Grade::Clean),
     ("censored", Grade::Clean),
-    ("edited", Grade::Clean),
     ("anniversary", Grade::Extended),
     ("bonus", Grade::Extended),
-    ("box", Grade::Extended),
-    ("collector", Grade::Extended),
-    ("collectors", Grade::Extended),
     ("deluxe", Grade::Extended),
-    ("exclusive", Grade::Extended),
     ("expanded", Grade::Extended),
-    ("extended", Grade::Extended),
     ("デラックス", Grade::Extended),
     ("acapella", Grade::Recording),
     ("acoustic", Grade::Recording),
     ("commentary", Grade::Recording),
-    ("demo", Grade::Recording),
-    ("demos", Grade::Recording),
     ("instrumental", Grade::Recording),
     ("instrumentals", Grade::Recording),
     ("karaoke", Grade::Recording),
-    ("live", Grade::Recording),
-    ("mix", Grade::Recording),
-    ("mixes", Grade::Recording),
     ("orchestral", Grade::Recording),
     ("remix", Grade::Recording),
     ("remixed", Grade::Recording),
@@ -52,14 +38,51 @@ const WORDS: &[(&str, Grade)] = &[
     ("sped", Grade::Recording),
     ("unplugged", Grade::Recording),
 ];
-/// Words that only say a version follows. They count where none of [`WORDS`] tells more.
+/// Words that titles use too, as in `Song (Live Forever)`. They make a version only where nothing
+/// but version words and [`FILL`] stands beside them.
+const WEAK: &[(&str, Grade)] = &[
+    ("mono", Grade::Remaster),
+    ("stereo", Grade::Remaster),
+    ("clean", Grade::Clean),
+    ("edited", Grade::Clean),
+    ("collector", Grade::Extended),
+    ("collectors", Grade::Extended),
+    ("exclusive", Grade::Extended),
+    ("extended", Grade::Extended),
+    ("demo", Grade::Recording),
+    ("demos", Grade::Recording),
+    ("live", Grade::Recording),
+    ("mix", Grade::Recording),
+    ("mixes", Grade::Recording),
+];
+/// Words that only say a version follows. They count where none of the others tells more.
 const LOOSE: &[(&str, Grade)] = &[
     ("edition", Grade::Extended),
     ("edición", Grade::Extended),
     ("édition", Grade::Extended),
-    ("version", Grade::Recording),
-    ("versión", Grade::Recording),
+    ("version", Grade::Extended),
+    ("versión", Grade::Extended),
 ];
+/// What may stand beside version words without naming anything, next to years and numbers.
+const FILL: &[&str] = &[
+    "and",
+    "digital",
+    "international",
+    "limited",
+    "original",
+    "s",
+    "special",
+    "super",
+    "the",
+    "track",
+    "tracks",
+    "with",
+];
+/// The words after `live` that say where a concert was.
+const PLACES: &[&str] = &["at", "from", "in", "on"];
+/// Words that name the release itself, so only the version words around them go, as in
+/// `Weezer (Red Album Deluxe Edition)`.
+const NAMING: &[&str] = &["album", "ost", "score", "soundtrack"];
 /// Additions some services put after a name without brackets or a dash.
 const TAILS: &[&str] = &[
     "deluxe edition",
@@ -84,12 +107,21 @@ enum Grade {
     Recording,
 }
 
-/// A release name read apart: what names the album, folded for comparison, and what the rest of
-/// it makes of the release.
+/// A release name read apart: what names the album, folded for comparison, and what the rest of it
+/// makes of the release.
 #[derive(Debug, PartialEq, Eq)]
 struct Named {
     base: String,
     grade: Grade,
+}
+
+/// What kinds of release can be versions of each other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Bucket {
+    Single,
+    Record,
+    /// Spoken word, which has episodes rather than versions.
+    Alone(usize),
 }
 
 /// The releases that are another version of one that stands for them in a listing.
@@ -123,25 +155,56 @@ pub fn versions(releases: &[Album], id: &ItemId) -> Vec<Album> {
 }
 
 /// The versions a service names itself of the album called `name`, together with the ones the names
-/// tell, each once and plainest first. One the service knows under another name, such as
+/// tell, each once and plainest first. One the service knows under a longer name, such as
 /// `emails i can't send fwd:`, counts as an extended edition.
 pub fn merged(name: &str, own: Vec<Album>, named: Vec<Album>) -> Vec<Album> {
-    let base = read(name).base;
     let mut seen = HashSet::new();
     let mut albums: Vec<_> = own
         .into_iter()
         .chain(named)
         .filter(|album| seen.insert(album.id.clone()))
         .collect();
+    let root = std::iter::once(name)
+        .chain(albums.iter().map(|album| album.name.as_str()))
+        .map(|name| read(name).base)
+        .filter(|base| !base.is_empty())
+        .min_by_key(String::len)
+        .unwrap_or_default();
     albums.sort_by_key(|album| {
         let named = read(&album.name);
-        let grade = match named.base == base {
+        let grade = match named.base == root {
             true => named.grade,
             false => named.grade.max(Grade::Extended),
         };
         closeness(album, grade)
     });
     albums
+}
+
+/// The other versions of the release `id`, plainest first, where some of `releases` come with the
+/// MusicBrainz release group they belong to. Releases of one group are one album whatever they are
+/// called, and names tell the rest. Both are followed from every version found, so each version
+/// lists the same others.
+pub fn grouped_versions(releases: &[(Option<String>, Album)], id: &ItemId) -> Vec<Album> {
+    let Some(shown) = releases.iter().find(|(_, album)| album.id == *id) else {
+        return Vec::new();
+    };
+    let albums: Vec<_> = releases.iter().map(|(_, album)| album.clone()).collect();
+    let mut found = vec![shown.clone()];
+    let mut next = 0;
+    while let Some((group, album)) = found.get(next).cloned() {
+        next += 1;
+        let named = versions(&albums, &album.id);
+        for release in releases {
+            let grouped = group.is_some() && release.0 == group;
+            let known = found.iter().any(|(_, held)| held.id == release.1.id);
+            if !known && (grouped || named.iter().any(|held| held.id == release.1.id)) {
+                found.push(release.clone());
+            }
+        }
+    }
+    let others = found.into_iter().skip(1).map(|(_, album)| album).collect();
+    merged(&shown.1.name, others, Vec::new())
 }
 
 /// A release name without what Apple Music adds to say the kind of the release.
@@ -156,37 +219,29 @@ pub fn without_kind(name: &str) -> &str {
 /// and the rest from the plainest on.
 fn groups(releases: &[Album]) -> Vec<Vec<usize>> {
     let mut names: Vec<_> = releases.iter().map(|album| read(&album.name)).collect();
-    join_editions(&mut names);
+    let buckets: Vec<_> = releases
+        .iter()
+        .enumerate()
+        .map(|(seat, album)| bucket(album, seat))
+        .collect();
+    join_editions(releases, &buckets, &mut names);
+    // The plainest come first and the oldest among them, so what a version belongs to is there
+    // before it whatever order the listing has.
+    let mut seats: Vec<_> = (0..releases.len()).collect();
+    seats.sort_by_key(|&seat| (names[seat].grade, year(&releases[seat]), seat));
+
     let mut groups: Vec<Vec<usize>> = Vec::new();
-    let mut named: HashMap<(bool, &str), Vec<usize>> = HashMap::new();
-    // The plain releases come first, since two of them may be different albums of one name, and
-    // each version then goes to the one it is closest to.
-    let plain = |seat: &usize| names[*seat].grade == Grade::Plain;
-    let seats = 0..releases.len();
-    let ordered = seats
-        .clone()
-        .filter(plain)
-        .chain(seats.filter(|seat| !plain(seat)));
-    for seat in ordered {
-        let album = &releases[seat];
+    let mut named: HashMap<(Bucket, &str), Vec<usize>> = HashMap::new();
+    for seat in seats {
         let held = named
-            .entry((
-                album.release_type == ReleaseType::Single,
-                names[seat].base.as_str(),
-            ))
+            .entry((buckets[seat], names[seat].base.as_str()))
             .or_default();
-        let home = held
-            .iter()
-            .copied()
-            .filter(|&group| {
-                let first = &releases[groups[group][0]];
-                same_artist(album, first)
-                    && match plain(&seat) {
-                        true => same_album(album, first),
-                        false => may_follow(album, first),
-                    }
-            })
-            .min_by_key(|&group| year(album).abs_diff(year(&releases[groups[group][0]])));
+        let home = home(
+            releases,
+            &names,
+            seat,
+            held.iter().map(|&at| (at, groups[at][0])),
+        );
         match home {
             Some(group) => groups[group].push(seat),
             None => {
@@ -201,6 +256,47 @@ fn groups(releases: &[Album]) -> Vec<Vec<usize>> {
     groups
 }
 
+/// The group the release at `seat` belongs to, out of the ones that share its name, each given
+/// with the seat of the release that opened it. An artist can use a name for several albums, and a
+/// version then goes to one of them only when it came out about when that one did.
+fn home(
+    releases: &[Album],
+    names: &[Named],
+    seat: usize,
+    held: impl Iterator<Item = (usize, usize)>,
+) -> Option<usize> {
+    let album = &releases[seat];
+    let grade = names[seat].grade;
+    let mut open: Vec<_> = held
+        .map(|(group, first)| (group, &releases[first], names[first].grade))
+        .filter(|(_, first, opened)| {
+            same_artist(album, first)
+                && match (grade, opened) {
+                    (Grade::Plain, _) => same_album(album, first),
+                    (_, Grade::Plain) => may_follow(album, first),
+                    // two concerts are two albums while neither has a studio one to belong to
+                    (Grade::Recording, Grade::Recording) => fold(&album.name) == fold(&first.name),
+                    _ => true,
+                }
+        })
+        .map(|(group, first, _)| (year(album).abs_diff(year(first)), group))
+        .collect();
+    open.sort();
+    match open[..] {
+        [(apart, _), _, ..] if apart > 1 && grade != Grade::Plain => None,
+        [(_, group), ..] => Some(group),
+        [] => None,
+    }
+}
+
+fn bucket(album: &Album, seat: usize) -> Bucket {
+    match album.release_type {
+        ReleaseType::Single => Bucket::Single,
+        ReleaseType::Album | ReleaseType::Ep | ReleaseType::Compilation => Bucket::Record,
+        ReleaseType::Audiobook | ReleaseType::Podcast => Bucket::Alone(seat),
+    }
+}
+
 /// How close a release is to the plain studio album, least for the closest. Of two alike the
 /// explicit one wins, then the one with fewer tracks.
 fn closeness(album: &Album, grade: Grade) -> (Grade, Reverse<bool>, u32) {
@@ -211,38 +307,53 @@ fn closeness(album: &Album, grade: Grade) -> (Grade, Reverse<bool>, u32) {
     (grade, Reverse(album.explicit), tracks)
 }
 
-/// Puts a name such as `For All The Dogs Scary Hours Edition` with the album of `names` it
-/// starts with, since nothing but that album tells where the name ends and the addition begins.
-fn join_editions(names: &mut [Named]) {
-    let plain: HashSet<String> = names.iter().map(|named| named.base.clone()).collect();
-    for named in names {
-        if named.grade != Grade::Plain || !named.base.ends_with("edition") {
-            continue;
-        }
-        let album = plain
-            .iter()
-            .filter(|base| base.len() < named.base.len() && named.base.starts_with(base.as_str()))
-            .filter(|base| base.chars().count() >= SHORTEST)
-            .max_by_key(|base| base.len());
+/// Puts a name such as `For All The Dogs Scary Hours Edition` with the album its name starts
+/// with, since nothing but that album tells where the name ends and the addition begins.
+fn join_editions(releases: &[Album], buckets: &[Bucket], names: &mut [Named]) {
+    let joined: Vec<_> = (0..names.len())
+        .map(|seat| {
+            let base = &names[seat].base;
+            if !base.ends_with(" edition") {
+                return None;
+            }
+            (0..names.len())
+                .filter(|&other| {
+                    let album = &names[other];
+                    album.grade == Grade::Plain
+                        && album.base.chars().count() >= SHORTEST
+                        && buckets[other] == buckets[seat]
+                        && same_artist(&releases[other], &releases[seat])
+                        && base
+                            .strip_prefix(album.base.as_str())
+                            .is_some_and(|rest| rest.starts_with(' '))
+                })
+                .map(|other| names[other].base.clone())
+                .max_by_key(String::len)
+        })
+        .collect();
+    for (named, album) in names.iter_mut().zip(joined) {
         if let Some(album) = album {
-            named.base = album.clone();
-            named.grade = Grade::Extended;
+            named.base = album;
+            named.grade = named.grade.max(Grade::Extended);
         }
     }
 }
 
-/// Whether two releases of one plain name are one album. An artist can use a name twice, as
-/// Weezer did, so they have to agree on the kind and on the year or the number of tracks. Where
-/// a service gives no numbers, a clean and an explicit release of any year are still a pair.
+/// Whether two releases of one plain name are one album. An artist can use a name for years, as
+/// Weezer does, so they have to come out within a year of each other. A clean and an explicit
+/// release are a pair whatever their years, as services date them apart, unless their tracks tell
+/// them apart.
 fn same_album(left: &Album, right: &Album) -> bool {
     let (first, second) = (year(left), year(right));
-    let same_tracks = match (left.track_count, right.track_count) {
-        (0, _) | (_, 0) => left.explicit != right.explicit,
-        (left, right) => left == right,
-    };
+    let tracks_agree =
+        left.track_count == right.track_count || left.track_count == 0 || right.track_count == 0;
     left.release_type == right.release_type
-        && left.release_type != ReleaseType::Podcast
-        && (first == second || first == 0 || second == 0 || same_tracks)
+        && match first == 0 || second == 0 {
+            true => tracks_agree,
+            false => {
+                first.abs_diff(second) <= 1 || (left.explicit != right.explicit && tracks_agree)
+            }
+        }
 }
 
 /// Whether `version` may be a version of `album` by its year. A remaster cannot come out before
@@ -278,18 +389,21 @@ fn read(name: &str) -> Named {
         };
         let end = open + close;
         kept.push_str(&rest[..open]);
-        match graded(&rest[open + 1..end]) {
-            Some(found) => grade = grade.max(found),
-            None => kept.push_str(&rest[open..=end]),
+        for clause in clauses(&rest[open + 1..end]) {
+            let (naming, found) = graded(clause);
+            grade = grade.max(found);
+            kept.push(' ');
+            kept.push_str(naming);
         }
+        kept.push(' ');
         rest = &rest[end + 1..];
     }
     kept.push_str(rest);
 
     let mut base = kept.trim();
-    if let Some((front, found)) = base
-        .rsplit_once(" - ")
-        .and_then(|(front, back)| Some((front, graded(back)?)))
+    // Past a dash a concert or a yearly mix has a name of its own, so only plain version words go.
+    if let Some((front, back)) = base.rsplit_once(" - ")
+        && let Some(found) = version_only(&words(back))
     {
         base = front;
         grade = grade.max(found);
@@ -308,6 +422,13 @@ fn read(name: &str) -> Named {
     }
 }
 
+/// The parts of an addition, as in `Deluxe Edition / Blue Album`.
+fn clauses(addition: &str) -> impl Iterator<Item = &str> {
+    addition
+        .split(" - ")
+        .flat_map(|part| part.split(['/', ',', ':', ';']))
+}
+
 /// Where the bracket `text` opens with is closed, counting the ones inside it.
 fn closing(text: &str) -> Option<usize> {
     let mut depth = 0;
@@ -321,25 +442,90 @@ fn closing(text: &str) -> Option<usize> {
     })
 }
 
-/// What `addition` makes of a release, or `None` when it is no version of one.
-fn graded(addition: &str) -> Option<Grade> {
-    let addition = addition.to_lowercase().replace('’', "'");
-    if addition.contains("'s version") {
-        return None;
+/// What of `clause` belongs to the name of the album, and what the rest makes of the release. A
+/// clause that is no version is all name.
+fn graded(clause: &str) -> (&str, Grade) {
+    let words = words(clause);
+    if clause
+        .to_lowercase()
+        .replace('’', "'")
+        .contains("'s version")
+    {
+        return (clause, Grade::Plain);
     }
-    let words: Vec<_> = addition
-        .split(|letter: char| !letter.is_alphanumeric())
-        .collect();
-    let most = |known: &[(&str, Grade)]| {
-        known
-            .iter()
-            .filter(|(word, _)| words.contains(word))
-            .map(|(_, grade)| *grade)
-            .max()
+    if words
+        .iter()
+        .any(|(_, word)| NAMING.contains(&word.as_str()))
+    {
+        let tail =
+            (1..words.len()).find_map(|from| Some((words[from].0, version_only(&words[from..])?)));
+        return match tail {
+            Some((at, grade)) => (&clause[..at], grade),
+            None => (clause, Grade::Plain),
+        };
+    }
+    let concert = words
+        .windows(2)
+        .any(|pair| pair[0].1 == "live" && PLACES.contains(&pair[1].1.as_str()))
+        .then_some(Grade::Recording);
+    let found = version_only(&words)
+        .into_iter()
+        .chain(concert)
+        .chain(words.iter().filter_map(|(_, word)| look(WORDS, word)))
+        .max()
+        .or_else(|| words.iter().filter_map(|(_, word)| look(LOOSE, word)).max());
+    match found {
+        Some(grade) => ("", grade),
+        None => (clause, Grade::Plain),
+    }
+}
+
+/// What `words` make of a release when they say nothing but which version it is.
+fn version_only(words: &[(usize, String)]) -> Option<Grade> {
+    let tells = |word: &str| look(WORDS, word).or_else(|| look(WEAK, word));
+    let known = |word: &str| {
+        tells(word).is_some()
+            || look(LOOSE, word).is_some()
+            || FILL.contains(&word)
+            || word.starts_with(|letter: char| letter.is_ascii_digit())
     };
-    // `Weezer (Red Album International Version)` is still an album of its own name
-    let names_album = words.contains(&"album");
-    most(WORDS).or_else(|| most(LOOSE).filter(|_| !names_album))
+    let words = || words.iter().map(|(_, word)| word.as_str());
+    words().all(known).then_some(())?;
+    words()
+        .filter_map(tells)
+        .max()
+        .or_else(|| words().filter_map(|word| look(LOOSE, word)).max())
+}
+
+/// What `word` stands for in `known`. Japanese runs words together, so there it only has to be
+/// part of one.
+fn look(known: &[(&str, Grade)], word: &str) -> Option<Grade> {
+    known
+        .iter()
+        .find(
+            |(entry, _)| match entry.contains(|letter: char| letter >= '\u{3000}') {
+                true => word.contains(entry),
+                false => word == *entry,
+            },
+        )
+        .map(|(_, grade)| *grade)
+}
+
+/// The words of `text` in lowercase, each with where it starts.
+fn words(text: &str) -> Vec<(usize, String)> {
+    let mut words = Vec::new();
+    let mut open = None;
+    for (at, letter) in text.char_indices().chain([(text.len(), ' ')]) {
+        match (letter.is_alphanumeric(), open) {
+            (true, None) => open = Some(at),
+            (false, Some(from)) => {
+                words.push((from, text[from..at].to_lowercase()));
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    words
 }
 
 /// `name` without `tail` at its end, whatever its case, when a name is left in front of it.
@@ -351,16 +537,27 @@ fn without_tail<'a>(name: &'a str, tail: &str) -> Option<&'a str> {
         .then_some(bare)
 }
 
-/// `text` in lowercase letters and digits. A name made of neither, such as `÷`, stays as it is.
+/// `text` in lowercase letters and digits with one space between its words. An apostrophe parts
+/// no word and a point between digits stays, so `2.0` is not `20`. A name made of neither letters
+/// nor digits, such as `÷`, stays as it is.
 fn fold(text: &str) -> String {
-    let folded: String = text
-        .chars()
-        .filter(|letter| letter.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect();
-    match folded.is_empty() {
-        true => text.trim().to_owned(),
-        false => folded,
+    let mut folded = String::new();
+    let mut letters = text.chars().peekable();
+    let mut last = ' ';
+    while let Some(letter) = letters.next() {
+        let next = letters.peek().copied().unwrap_or(' ');
+        match letter {
+            _ if letter.is_alphanumeric() => folded.extend(letter.to_lowercase()),
+            '.' if last.is_ascii_digit() && next.is_ascii_digit() => folded.push('.'),
+            '\'' | '’' | '‘' | '.' => {}
+            _ if !folded.is_empty() && !folded.ends_with(' ') => folded.push(' '),
+            _ => {}
+        }
+        last = letter;
+    }
+    match folded.trim() {
+        "" => text.trim().to_owned(),
+        folded => folded.to_owned(),
     }
 }
 
@@ -388,42 +585,72 @@ mod tests {
     #[test]
     fn names_part_from_what_makes_them_a_version() {
         let cases = [
-            ("Short n' Sweet", "shortnsweet", Grade::Plain),
-            ("Short n’ Sweet (Deluxe)", "shortnsweet", Grade::Extended),
+            ("Short n' Sweet", "short n sweet", Grade::Plain),
+            ("Short n’ Sweet (Deluxe)", "short n sweet", Grade::Extended),
             ("Nevermind [2011 Remaster]", "nevermind", Grade::Remaster),
             (
                 "Nevermind (Super Deluxe) [Explicit]",
                 "nevermind",
                 Grade::Extended,
             ),
-            ("Abbey Road (2019 Mix)", "abbeyroad", Grade::Recording),
+            ("Abbey Road (2019 Mix)", "abbey road", Grade::Recording),
             ("Revolver [Mono]", "revolver", Grade::Remaster),
             ("Scorpion - Clean Version", "scorpion", Grade::Clean),
             ("Fearless: Deluxe Edition", "fearless", Grade::Extended),
             ("Issues (Live at Home)", "issues", Grade::Recording),
-            ("Eclipse (Tour Edition)", "eclipse", Grade::Extended),
+            ("Midnights (3am Edition)", "midnights", Grade::Extended),
             (
                 "1989 (Taylor’s Version) [Deluxe]",
-                "1989taylorsversion",
+                "1989 taylors version",
                 Grade::Extended,
             ),
-            ("Weezer (Blue Album)", "weezerbluealbum", Grade::Plain),
+            ("Weezer (Blue Album)", "weezer blue album", Grade::Plain),
             (
-                "Barbie (Soundtrack) [Bonus Track Version]",
-                "barbiesoundtrack",
+                "Weezer (Deluxe Edition / Blue Album)",
+                "weezer blue album",
+                Grade::Extended,
+            ),
+            (
+                "Weezer (Red Album Deluxe Edition)",
+                "weezer red album",
                 Grade::Extended,
             ),
             (
                 "Weezer (Red Album International Version)",
-                "weezerredalbuminternationalversion",
+                "weezer red album",
+                Grade::Extended,
+            ),
+            (
+                "X (Original Soundtrack - Expanded Edition)",
+                "x original soundtrack",
+                Grade::Extended,
+            ),
+            (
+                "Barbie (Soundtrack) [Bonus Track Version]",
+                "barbie soundtrack",
+                Grade::Extended,
+            ),
+            ("Song (Live Forever)", "song live forever", Grade::Plain),
+            ("Title (Music Box)", "title music box", Grade::Plain),
+            (
+                "The Doors - Live at the Bowl '68",
+                "the doors live at the bowl 68",
                 Grade::Plain,
             ),
+            (
+                "A State of Trance - Year Mix 2024",
+                "a state of trance year mix 2024",
+                Grade::Plain,
+            ),
+            ("アルバム (2024リマスター)", "アルバム", Grade::Remaster),
+            ("アルバム（デラックス盤）", "アルバム", Grade::Extended),
+            ("2.0 (Deluxe)", "2.0", Grade::Extended),
             ("Rotoscope - Single", "rotoscope", Grade::Plain),
             ("÷ (Deluxe)", "÷", Grade::Extended),
             ("Deluxe", "deluxe", Grade::Plain),
             ("(Live)", "live", Grade::Plain),
-            ("Live Through This", "livethroughthis", Grade::Plain),
-            ("Unclosed (Deluxe", "uncloseddeluxe", Grade::Plain),
+            ("Live Through This", "live through this", Grade::Plain),
+            ("Unclosed (Deluxe", "unclosed deluxe", Grade::Plain),
         ];
         for (name, base, grade) in cases {
             assert_eq!(
@@ -470,6 +697,14 @@ mod tests {
         ];
         assert_eq!(shown(releases.clone()), ["Hits (Remastered)"]);
         assert_eq!(shown(releases[..2].to_vec()), ["Hits (Deluxe Edition)"]);
+        let newest: Vec<_> = [2, 0, 1].map(|seat| releases[seat].clone()).into();
+        assert_eq!(shown(newest), ["Hits (Remastered)"]);
+
+        let concerts = vec![
+            album("Home (Live at Red Rocks)", 2023, 12),
+            album("Home (Live in Chicago)", 2023, 14),
+        ];
+        assert_eq!(distinct(concerts.clone()), concerts);
     }
 
     #[test]
@@ -480,7 +715,7 @@ mod tests {
         };
         let releases = vec![
             album("Weezer", 2001, 10),
-            album("Weezer", 1994, 11),
+            album("Weezer", 1994, 10),
             album("Weezer (Deluxe Edition)", 1995, 24),
             single,
         ];
@@ -497,12 +732,29 @@ mod tests {
 
     #[test]
     fn an_edition_without_brackets_goes_to_the_album_its_name_starts_with() {
+        let single = Album {
+            release_type: ReleaseType::Single,
+            ..album("Special", 2020, 1)
+        };
         let releases = vec![
             album("For All The Dogs Scary Hours Edition", 2023, 29),
+            album("For All The Dogs Scary Hours Edition (Explicit)", 2023, 29),
             album("For All The Dogs", 2023, 23),
             album("First Edition", 1967, 10),
+            album("Wonder", 2020, 14),
+            album("Wonderland Edition", 2020, 9),
+            single,
+            album("Special Edition", 2021, 8),
         ];
-        assert_eq!(shown(releases), ["For All The Dogs", "First Edition"]);
+        let kept = [
+            "For All The Dogs",
+            "First Edition",
+            "Wonder",
+            "Wonderland Edition",
+            "Special",
+            "Special Edition",
+        ];
+        assert_eq!(shown(releases), kept);
     }
 
     #[test]
@@ -512,6 +764,18 @@ mod tests {
         let forward = album("sweet fwd:", 2025, 11);
         let own = vec![forward.clone(), live.clone()];
         let merged = merged("Sweet (Deluxe)", own, vec![plain.clone(), live.clone()]);
-        assert_eq!(merged, [plain, forward, live]);
+        assert_eq!(merged, [plain.clone(), forward, live.clone()]);
+
+        // the page of the longer name still lists the plain album before an explicit deluxe one
+        let deluxe = Album {
+            explicit: true,
+            ..album("Sweet (Deluxe)", 2025, 15)
+        };
+        let merged = super::merged(
+            "sweet fwd:",
+            vec![deluxe.clone(), plain.clone()],
+            vec![live],
+        );
+        assert_eq!(merged[..2], [plain, deluxe]);
     }
 }

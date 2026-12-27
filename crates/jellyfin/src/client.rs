@@ -1230,7 +1230,7 @@ impl MusicApi for JellyfinClient {
         }
         let shown = ItemId::provider(album_id);
         let releases = releases.unwrap_or_default();
-        let versions = versions_of(&releases, &shown);
+        let versions = editions::grouped_versions(&releases, &shown);
         let mut seen: HashSet<ItemId> = versions.iter().map(|album| album.id.clone()).collect();
         seen.insert(shown);
         let others = releases
@@ -1697,31 +1697,6 @@ fn checked(response: reqwest::Response, what: &str) -> Result<reqwest::Response>
 /// reads as a lost connection, which the app offers to try again.
 pub(crate) fn lost(error: reqwest::Error) -> anyhow::Error {
     anyhow::Error::new(error.without_url()).context("could not reach the jellyfin server")
-}
-
-/// The other versions of the album `id` among an artist's releases, plainest first. Releases of one
-/// MusicBrainz release group are one album whatever they are called, and names tell the rest. Both
-/// are followed from every version found, so each version lists the same others.
-fn versions_of(releases: &[(Option<String>, Album)], id: &ItemId) -> Vec<Album> {
-    let Some(shown) = releases.iter().find(|(_, album)| album.id == *id) else {
-        return Vec::new();
-    };
-    let albums: Vec<_> = releases.iter().map(|(_, album)| album.clone()).collect();
-    let mut found = vec![shown.clone()];
-    let mut next = 0;
-    while let Some((group, album)) = found.get(next).cloned() {
-        next += 1;
-        let named = editions::versions(&albums, &album.id);
-        for release in releases {
-            let grouped = group.is_some() && release.0 == group;
-            let known = found.iter().any(|(_, held)| held.id == release.1.id);
-            if !known && (grouped || named.iter().any(|held| held.id == release.1.id)) {
-                found.push(release.clone());
-            }
-        }
-    }
-    let others = found.into_iter().skip(1).map(|(_, album)| album).collect();
-    editions::merged(&shown.1.name, others, Vec::new())
 }
 
 /// `albums` with one album for each release group known from `releases`. The one with the shortest

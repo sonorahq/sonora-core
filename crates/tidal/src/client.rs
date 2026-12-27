@@ -1676,7 +1676,11 @@ impl MusicApi for TidalClient {
         artist_id: Option<&str>,
     ) -> Result<AlbumCatalogue> {
         let Some(artist_id) = artist_id else {
-            return Ok(AlbumCatalogue::default());
+            let named = self.named_versions(album_id).await;
+            return Ok(AlbumCatalogue {
+                versions: wire::versions(Vec::new(), named, album_id).shown,
+                ..AlbumCatalogue::default()
+            });
         };
         let (releases, similar, named) = tokio::join!(
             self.releases(artist_id, Some("ALL"), DISCOGRAPHY),
@@ -1687,7 +1691,12 @@ impl MusicApi for TidalClient {
         // keep the empty answer for the rest of the session.
         let (releases, similar) = match (releases, similar) {
             (Err(error), Err(_)) => return Err(error.context("cannot read any recommendations")),
-            (releases, similar) => (releases.unwrap_or_default(), similar.unwrap_or_default()),
+            (releases, similar) => {
+                if let Err(error) = &releases {
+                    log::warn!("tidal: cannot read more from artist {artist_id}: {error:#}");
+                }
+                (releases.unwrap_or_default(), similar.unwrap_or_default())
+            }
         };
         let more_by = wire::full_length(releases.clone());
         let versions = wire::versions(releases, named, album_id);
