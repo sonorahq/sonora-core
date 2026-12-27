@@ -79,8 +79,14 @@ struct EverySong {
 struct ReadReleases {
     artist: String,
     since: Instant,
-    songs: HashMap<ItemId, Vec<Track>>,
-    /// The music videos whose recordings stand on the releases in their place.
+    releases: HashMap<ItemId, ReadRelease>,
+}
+
+/// The songs of one release.
+#[derive(Clone, Default)]
+struct ReadRelease {
+    songs: Vec<Track>,
+    /// The music videos YouTube lists on the release in the place of recordings among `songs`.
     replaced: HashSet<TrackId>,
 }
 
@@ -89,8 +95,7 @@ impl ReadReleases {
         Self {
             artist: artist.to_owned(),
             since: Instant::now(),
-            songs: HashMap::new(),
-            replaced: HashSet::new(),
+            releases: HashMap::new(),
         }
     }
 }
@@ -209,16 +214,16 @@ impl YouTubeClient {
         release: &ItemId,
         artist_id: &str,
         known: &[Track],
-    ) -> Result<Vec<Track>> {
-        if let Some(songs) = self.read_releases(artist_id).songs.get(release) {
-            return Ok(songs.clone());
+    ) -> Result<ReadRelease> {
+        if let Some(read) = self.read_releases(artist_id).releases.get(release) {
+            return Ok(read.clone());
         }
         let mut detail = match self.api.album(release.as_str()).await {
             // now and then YouTube answers with an empty page and the next try has the album
             Err(error) if !is_block(&error) => self.api.album(release.as_str()).await?,
             answered => answered?,
         };
-        let mut videos: HashSet<TrackId> = HashSet::new();
+        let mut replaced: HashSet<TrackId> = HashSet::new();
         let mut recordings: Vec<(usize, &Track)> = Vec::new();
         let mut unknown = false;
         for (place, track) in detail.tracks.iter().enumerate() {
@@ -226,7 +231,7 @@ impl YouTubeClient {
                 continue;
             }
             let video = wire::track(track.clone());
-            videos.extend(video.id.clone());
+            replaced.extend(video.id.clone());
             match known.iter().find(|song| music::same_song(song, &video)) {
                 Some(song) => recordings.push((place, song)),
                 None => unknown |= !music::artist_songs(vec![video], artist_id).is_empty(),
@@ -237,7 +242,10 @@ impl YouTubeClient {
                 Err(error) if is_block(&error) => return Err(error),
                 Err(error) => {
                     log::warn!("youtube: album {release} keeps its music videos: {error:#}");
-                    return Ok(wire::album_detail(detail).tracks);
+                    return Ok(ReadRelease {
+                        songs: wire::album_detail(detail).tracks,
+                        ..ReadRelease::default()
+                    });
                 }
                 Ok(()) => {}
             }
@@ -250,12 +258,13 @@ impl YouTubeClient {
             song.playable = recording.playable;
         }
         for id in songs.iter().filter_map(|song| song.id.as_ref()) {
-            videos.remove(id);
+            replaced.remove(id);
         }
-        let mut read = self.read_releases(artist_id);
-        read.replaced.extend(videos);
-        read.songs.insert(release.clone(), songs.clone());
-        Ok(songs)
+        let read = ReadRelease { songs, replaced };
+        self.read_releases(artist_id)
+            .releases
+            .insert(release.clone(), read.clone());
+        Ok(read)
     }
 
     /// What is read of the releases of `artist_id`, which forgets another artist and anything old.
@@ -312,6 +321,7 @@ impl YouTubeClient {
         };
         let may_miss = 1 + releases.len() / RELEASES_PER_MISS;
         let mut missed = 0;
+        let mut replaced: HashSet<TrackId> = HashSet::new();
         let mut reads = stream::iter(releases.clone())
             .map(async |album| {
                 let songs = self.release_songs(&album.id, artist_id, &known).await;
@@ -320,7 +330,10 @@ impl YouTubeClient {
             .buffered(ALBUM_READS);
         while let Some((songs, album)) = reads.next().await {
             match songs {
-                Ok(songs) => tracks.extend(songs),
+                Ok(read) => {
+                    tracks.extend(read.songs);
+                    replaced.extend(read.replaced);
+                }
                 Err(error) => {
                     log::warn!("youtube: cannot read the album {album}: {error:#}");
                     missed += 1;
@@ -336,12 +349,7 @@ impl YouTubeClient {
         }
         drop(reads);
         // a video runs longer than its recording, so nothing else tells that they are one song
-        let read = self.read_releases(artist_id);
-        tracks.retain(|track| {
-            let id = track.id.as_ref();
-            !id.is_some_and(|id| read.replaced.contains(id))
-        });
-        drop(read);
+        tracks.retain(|track| !track.id.as_ref().is_some_and(|id| replaced.contains(id)));
         Ok(EverySong {
             tracks: music::credited(tracks, artist_id),
             releases,
