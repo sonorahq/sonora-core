@@ -112,7 +112,7 @@ pub fn playlist(source: ytmusic::Playlist, owned: bool, public: bool) -> Playlis
         id: ItemId::provider(source.id),
         name: source.title,
         owner: source.author.unwrap_or_default(),
-        owner_id: String::new(),
+        owner_id: source.author_id.unwrap_or_default(),
         owned: owned || source.owned,
         collaborative: false,
         blend: false,
@@ -172,13 +172,15 @@ pub fn artist_profile(source: &ytmusic::Artist) -> ArtistProfile {
     }
 }
 
+/// The account under its channel, which its page and its playlists go by. An account that never
+/// made a channel has no id, so nothing leads to a page it does not have.
 pub fn profile(source: ytmusic::Profile) -> UserProfile {
     UserProfile {
         avatar: source
             .thumbnails
             .last()
             .map(|thumbnail| thumbnail.url.clone()),
-        id: source.email.unwrap_or_else(|| source.name.clone()),
+        id: source.channel.unwrap_or_default(),
         display_name: source.name,
     }
 }

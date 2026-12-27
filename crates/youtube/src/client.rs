@@ -12,9 +12,9 @@ use music::features::{
     Radio, SkipSegments, SongPages,
 };
 use music::{
-    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Comment, Feed,
-    Genre, GenreDetail, HomeFeed, MediaKind, MusicApi, Pages, Playlist, PlaylistDetail, RadioSeed,
-    SUGGESTIONS, SavedArtist, SkipSegment, Track, UserProfile, escape,
+    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Comment,
+    Contributor, Feed, Genre, GenreDetail, HomeFeed, MediaKind, MusicApi, Pages, Playlist,
+    PlaylistDetail, RadioSeed, SUGGESTIONS, SavedArtist, SkipSegment, Track, UserProfile, escape,
 };
 use tokio::task::JoinSet;
 use ytmusic::YtMusic;
@@ -47,7 +47,9 @@ const PANEL_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct YouTubeClient {
     api: Arc<YtMusic>,
-    account: String,
+    /// The signed-in account, by its channel. Empty for a guest, and without an id for an
+    /// account that never made a channel.
+    account: Contributor,
     /// The handle of the Cast devices playback can be handed to, for a client a session hands
     /// out.
     remote: Option<Arc<Connect>>,
@@ -58,7 +60,7 @@ impl YouTubeClient {
     pub fn new(api: Arc<YtMusic>) -> Self {
         Self {
             api,
-            account: String::new(),
+            account: Contributor::default(),
             remote: None,
             sponsorblock: SponsorBlock::default(),
         }
@@ -71,27 +73,66 @@ impl YouTubeClient {
         self
     }
 
-    pub fn owned_by(mut self, account: impl Into<String>) -> Self {
-        self.account = account.into();
+    /// Names the account whose session this client serves.
+    pub fn owned_by(mut self, account: &UserProfile) -> Self {
+        self.account = Contributor {
+            id: account.id.clone(),
+            name: account.display_name.clone(),
+            avatar: account.avatar.clone(),
+        };
         self
     }
 
-    async fn hydrate_durations(&self, tracks: &mut [ytmusic::Track]) {
-        let mut tasks = JoinSet::new();
-        for (index, track) in tracks.iter().enumerate() {
-            if track.duration.is_some() {
-                continue;
-            }
-            let Some(video_id) = track.video_id.clone() else {
-                continue;
-            };
-            let api = self.api.clone();
-            tasks.spawn(async move { (index, api.track_duration(&video_id).await) });
+    pub(crate) fn api(&self) -> &YtMusic {
+        &self.api
+    }
+
+    pub(crate) fn is_authenticated(&self) -> bool {
+        self.api.is_authenticated()
+    }
+
+    /// Whether `channel` is the channel of the signed-in account.
+    pub(crate) fn is_own(&self, channel: &str) -> bool {
+        !channel.is_empty() && self.account.id == channel
+    }
+
+    /// Fills in the length of every track that came without one, as the cards of a shelf do. The
+    /// queue endpoint answers for all of them at once, and a track it leaves out stays without.
+    pub(crate) async fn hydrate_durations(&self, tracks: &mut [ytmusic::Track]) {
+        let bare: Vec<&str> = tracks
+            .iter()
+            .filter(|track| track.duration.is_none())
+            .filter_map(|track| track.video_id.as_deref())
+            .collect();
+        if bare.is_empty() {
+            return;
         }
-        while let Some(result) = tasks.join_next().await {
-            if let Ok((index, Some(duration))) = result {
-                tracks[index].duration = Some(duration);
+        let queue = self
+            .api
+            .execute(
+                "music/get_queue",
+                ytmusic::Client::Music,
+                serde_json::json!({ "videoIds": bare }),
+            )
+            .await;
+        let queue = match queue {
+            Ok(queue) => queue,
+            Err(error) => {
+                log::warn!("youtube: cannot read the lengths of listed songs: {error:#}");
+                return;
             }
+        };
+        let lengths: HashMap<String, Duration> =
+            ytmusic::parse::find_renderers(&queue, "playlistPanelVideoRenderer")
+                .into_iter()
+                .filter_map(ytmusic::parse::panel_track)
+                .filter_map(|track| Some((track.video_id?, track.duration?)))
+                .collect();
+        for track in tracks.iter_mut().filter(|track| track.duration.is_none()) {
+            track.duration = track
+                .video_id
+                .as_ref()
+                .and_then(|id| lengths.get(id).copied());
         }
     }
 
@@ -840,14 +881,17 @@ fn collect_thumbnails(node: &serde_json::Value) -> Vec<ytmusic::Thumbnail> {
 /// saved-episodes list YouTube keeps for podcasts is left out. A playlist made before the
 /// account had a channel comes back with no author and no delete action, while a playlist
 /// saved from someone else always names its author, so a missing author marks it as owned.
-pub(crate) fn library_playlist(source: ytmusic::Playlist, account: &str) -> Option<Playlist> {
+pub(crate) fn library_playlist(
+    source: ytmusic::Playlist,
+    account: &Contributor,
+) -> Option<Playlist> {
     if source.id == EPISODES {
         return None;
     }
     let mut playlist = wire::playlist(source, false, false);
     if playlist.owner.is_empty() {
         playlist.owned = true;
-        playlist.owner = account.to_owned();
+        name_owned_playlist(&mut playlist, account);
     }
 
     Some(playlist)
@@ -856,9 +900,10 @@ pub(crate) fn library_playlist(source: ytmusic::Playlist, account: &str) -> Opti
 /// Names an owned playlist after the account, as the library listing does. YouTube leaves the
 /// author out of an owned playlist's page, so without this its creator line vanishes once the
 /// page loads. A playlist that is not the listener's keeps whatever author the page names.
-fn name_owned_playlist(playlist: &mut Playlist, account: &str) {
+fn name_owned_playlist(playlist: &mut Playlist, account: &Contributor) {
     if playlist.owned && playlist.owner.is_empty() {
-        playlist.owner = account.to_owned();
+        playlist.owner = account.name.clone();
+        playlist.owner_id = account.id.clone();
     }
 }
 
@@ -890,9 +935,17 @@ mod tests {
         })
     }
 
+    fn listener() -> Contributor {
+        Contributor {
+            id: "UCzefanya".into(),
+            name: "Zefanya".into(),
+            avatar: None,
+        }
+    }
+
     fn read(tile: &Value) -> Playlist {
         let source = parse::two_row_playlist(tile).expect("the tile is a playlist");
-        library_playlist(source, "Zefanya").expect("the playlist is listed")
+        library_playlist(source, &listener()).expect("the playlist is listed")
     }
 
     #[test]
@@ -933,7 +986,7 @@ mod tests {
         let source = parse::two_row_playlist(&tile(EPISODES, &["Auto playlist"], &[]))
             .expect("the tile is a playlist");
 
-        assert!(library_playlist(source, "Zefanya").is_none());
+        assert!(library_playlist(source, &listener()).is_none());
     }
 
     /// The page of a playlist as the provider reports it, with the author it names.
@@ -943,6 +996,7 @@ mod tests {
                 id: "PLpage".into(),
                 title: "Page".into(),
                 author: author.map(str::to_string),
+                author_id: author.map(|_| "UCauthor".into()),
                 owned,
                 public: None,
                 track_count: Some(3),
@@ -956,24 +1010,26 @@ mod tests {
     #[test]
     fn an_owned_playlist_page_names_the_listener() {
         let mut playlist = page(None, true);
-        name_owned_playlist(&mut playlist, "Zefanya");
+        name_owned_playlist(&mut playlist, &listener());
 
         assert_eq!(playlist.owner, "Zefanya");
+        assert_eq!(playlist.owner_id, "UCzefanya");
     }
 
     #[test]
     fn a_saved_playlist_page_keeps_its_author() {
         let mut playlist = page(Some("Someone Else"), false);
-        name_owned_playlist(&mut playlist, "Zefanya");
+        name_owned_playlist(&mut playlist, &listener());
 
         assert!(!playlist.owned);
         assert_eq!(playlist.owner, "Someone Else");
+        assert_eq!(playlist.owner_id, "UCauthor");
     }
 
     #[test]
     fn a_playlist_page_without_a_creator_names_nobody() {
         let mut playlist = page(None, false);
-        name_owned_playlist(&mut playlist, "Zefanya");
+        name_owned_playlist(&mut playlist, &listener());
 
         assert!(playlist.owner.is_empty());
     }
