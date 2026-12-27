@@ -7,9 +7,7 @@ use std::sync::Mutex;
 use std::time::{Duration, UNIX_EPOCH};
 
 use music::progress;
-use music::{
-    Album, ItemId, ReleaseDate, ReleaseType, SavedArtist, ScanDepth, ScanReport, Track, TrackId,
-};
+use music::{Album, ItemId, ReleaseDate, SavedArtist, ScanDepth, ScanReport, Track, TrackId};
 
 use super::index::{Changes, Index, Remembered};
 use super::remote;
@@ -589,8 +587,9 @@ fn name_artist_art(
 
 /// Groups tracks into albums by the id each one carries, in scan order. An album is credited to
 /// the first album artist its tags name, or to the artists all of its tracks share, and takes the
-/// first release type and label any of its tracks names. Its art is the album folder's own cover
-/// when there is one, so a single with different art in the first track does not replace it.
+/// first release type and label any of its tracks names. Without a tagged type its name tells. Its
+/// art is the album folder's own cover when there is one, so a single with different art in the
+/// first track does not replace it.
 fn group_albums(parsed: &[Tagged], looks: &[Look]) -> Vec<Album> {
     let art = folder_art(looks);
     let mut order: Vec<&str> = Vec::new();
@@ -624,7 +623,7 @@ fn group_albums(parsed: &[Tagged], looks: &[Look]) -> Vec<Album> {
             let release = indices
                 .iter()
                 .find_map(|&i| parsed[i].release)
-                .unwrap_or(ReleaseType::Album);
+                .unwrap_or_else(|| wire::named_type(&name));
             let label = indices
                 .iter()
                 .map(|&i| &parsed[i].label)
@@ -1197,7 +1196,7 @@ fn moved_files(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::fs;
     use std::io::Write as _;
     use std::sync::{Mutex, MutexGuard};
@@ -1208,6 +1207,8 @@ mod tests {
     use lofty::picture::{MimeType, Picture, PictureType};
     use lofty::probe::Probe;
 
+    use music::ReleaseType;
+
     use super::super::tags::tests::flac;
     use super::*;
 
@@ -1216,7 +1217,7 @@ mod tests {
     static SCANNING: Mutex<()> = Mutex::new(());
 
     /// The lock without the poisoning, so one failing test does not take the rest with it.
-    fn alone() -> MutexGuard<'static, ()> {
+    pub(crate) fn alone() -> MutexGuard<'static, ()> {
         SCANNING.lock().unwrap_or_else(|held| held.into_inner())
     }
 

@@ -1133,6 +1133,17 @@ fn release_type<'a>(
         .then(|| ReleaseType::from_musicbrainz(types, compilation))
 }
 
+/// The release type of an album whose tags name none. Files bought from Apple carry it only at the
+/// end of the album name, as in `Rotoscope - Single`.
+pub fn named_type(name: &str) -> ReleaseType {
+    let name = name.trim();
+    match name.strip_prefix(music::editions::without_kind(name)) {
+        Some(" - Single") => ReleaseType::Single,
+        Some(" - EP") => ReleaseType::Ep,
+        _ => ReleaseType::Album,
+    }
+}
+
 /// Whether a flag tag such as `COMPILATION` or `TCMP` is set, which taggers write as `1`.
 fn flagged(value: &str) -> bool {
     matches!(value.trim(), "1" | "true" | "True" | "TRUE")

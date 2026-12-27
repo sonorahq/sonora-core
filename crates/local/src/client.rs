@@ -9,13 +9,13 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use music::cover::{self, CoverLimits};
 use music::features::{FileDeletion, PlaylistCovers, PlaylistFiles, PlaylistOrder, TagEditing};
-use music::order;
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, CoverOrigin, Genre,
     GenreDetail, GenreItem, GenreSection, HomeFeed, ImportedPlaylist, ItemId, LOCAL_GENRE_PREFIX,
     MediaKind, MusicApi, Playlist, PlaylistDetail, SavedArtist, ScanReport, Track, TrackId,
     TrackTags, UserProfile, distinct_covers,
 };
+use music::{editions, order};
 use storage::Database;
 use tokio::sync::watch;
 
@@ -238,6 +238,30 @@ impl LocalClient {
             .into_iter()
             .flatten()
             .map(|&at| &self.scanned.tracks[at])
+    }
+
+    /// The MusicBrainz release group of an album, which all editions of it share. `None` unless
+    /// every track names the same one.
+    fn release_group(&self, album_id: &str) -> Option<&str> {
+        let mut groups = self
+            .tracks_of(album_id)
+            .map(|track| track.meta.musicbrainz.group.as_str());
+        let first = groups.next().filter(|group| !group.is_empty())?;
+        groups.all(|group| group == first).then_some(first)
+    }
+
+    /// The other albums of the library in the release group of `page`.
+    fn grouped_with(&self, page: &Album) -> Vec<Album> {
+        let Some(group) = self.release_group(page.id.as_str()) else {
+            return Vec::new();
+        };
+        self.scanned
+            .albums
+            .iter()
+            .filter(|album| album.id != page.id)
+            .filter(|album| self.release_group(album.id.as_str()) == Some(group))
+            .cloned()
+            .collect()
     }
 
     /// Resolves a known move only while the old path has no current indexed track.
@@ -744,40 +768,52 @@ impl MusicApi for LocalClient {
         Ok(self.album_songs(&self.current_album_id(album_id)))
     }
 
-    /// Every other album by any of the page's artists, one artist after another in the
-    /// order the album credits them, and each artist's albums newest first. Nothing here knows
-    /// one artist from another beyond the tags, so similarity stays out.
+    /// The versions the MusicBrainz tags or the names tell, then every other album by any of the
+    /// page's artists, one artist after another in the order the album credits them, and each
+    /// artist's albums newest first. Nothing here knows one artist from another beyond the tags,
+    /// so similarity stays out.
     async fn album_catalogue(
         &self,
         album_id: &str,
         _artist_id: Option<&str>,
     ) -> Result<AlbumCatalogue> {
         let album_id = self.current_album_id(album_id);
-        let scanned = &self.scanned;
         let Some(page) = self.album_by_id(&album_id) else {
             return Ok(AlbumCatalogue::default());
         };
-        let mut seen = HashSet::from([album_id.as_str()]);
-        let mut also_like = Vec::new();
-        for artist in page
+        let credits = |album: &Album, artist: &str| {
+            album
+                .artist_refs
+                .iter()
+                .any(|credit| credit.id.as_ref().map(ItemId::as_str) == Some(artist))
+        };
+        let artists: Vec<&str> = page
             .artist_refs
             .iter()
             .filter_map(|artist| artist.id.as_ref().map(ItemId::as_str))
-        {
-            let from = also_like.len();
-            for album in &scanned.albums {
-                let theirs = album
-                    .artist_refs
-                    .iter()
-                    .any(|credit| credit.id.as_ref().map(ItemId::as_str) == Some(artist));
-                if theirs && seen.insert(album.id.as_str()) {
-                    also_like.push(album.clone());
-                }
-            }
-            also_like[from..].sort_by_key(|album| std::cmp::Reverse(album.release_date));
+            .collect();
+        let listing: Vec<Album> = self
+            .scanned
+            .albums
+            .iter()
+            .filter(|album| artists.iter().any(|artist| credits(album, artist)))
+            .cloned()
+            .collect();
+        let named = editions::versions(&listing, &page.id);
+        let versions = editions::merged(&page.name, self.grouped_with(page), named);
+
+        let mut others = editions::distinct(listing);
+        others.retain(|album| {
+            album.id != page.id && versions.iter().all(|version| version.id != album.id)
+        });
+        let mut also_like = Vec::new();
+        for artist in artists {
+            let (theirs, rest) = others.into_iter().partition(|album| credits(album, artist));
+            also_like.extend(music::newest_first(theirs));
+            others = rest;
         }
         Ok(AlbumCatalogue {
-            versions: Vec::new(),
+            versions,
             also_like,
             similar: Vec::new(),
         })
@@ -1679,5 +1715,60 @@ mod tests {
             names(&more_by.also_like),
             ["Epsilon", "Beta", "Zeta", "Alpha", "Gamma"]
         );
+    }
+
+    /// Editions the names tell apart and one only its MusicBrainz tags tie to the album all show as
+    /// versions, under ids that open their own pages, and stay out of the artist's other albums.
+    #[tokio::test]
+    async fn an_albums_versions_open_and_stay_out_of_the_other_albums() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("music");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, album: &str, year: &str, group: &str| {
+            let comments = [
+                "ARTIST=Artist".to_owned(),
+                "ALBUMARTIST=Artist".to_owned(),
+                format!("TITLE={name}"),
+                format!("ALBUM={album}"),
+                format!("DATE={year}"),
+                format!("MUSICBRAINZ_RELEASEGROUPID={group}"),
+            ];
+            let comments: Vec<&str> = comments.iter().map(String::as_str).collect();
+            tags::tests::flac(&dir.join(format!("{name}.flac")), &comments);
+        };
+        file("1", "Sweet", "2024", "sweet");
+        file("2", "Sweet (Deluxe)", "2025", "");
+        file("3", "sweet fwd:", "2025", "sweet");
+        file("4", "Other", "2020", "other");
+        file("5", "Other (Live)", "2021", "");
+        file("6", "Sweet - Single", "2024", "");
+        // songs of several releases under one name are no version of any of them
+        file("7", "Mix", "2019", "sweet");
+        file("8", "Mix", "2019", "other");
+
+        let index = Index::new(storage::Cache::at(root.path().join("cache.sqlite")));
+        let scanned = {
+            let _scanning = scan::tests::alone();
+            scan::scan(std::slice::from_ref(&dir), root.path(), &index)
+        };
+        let db = Database::at(root.path().join("state.sqlite"));
+        let client = LocalClient::new(scanned, db, index);
+        let named = |name: &str| {
+            let album = client.scanned.albums.iter().find(|it| it.name == name);
+            album.unwrap().id.to_string()
+        };
+        let names = |albums: &[Album]| -> Vec<String> {
+            albums.iter().map(|album| album.name.clone()).collect()
+        };
+
+        let page = client.album_catalogue(&named("Sweet"), None).await.unwrap();
+        let versions = names(&page.versions);
+        assert_eq!(versions, ["sweet fwd:", "Sweet (Deluxe)"]);
+        assert_eq!(names(&page.also_like), ["Sweet - Single", "Other", "Mix"]);
+        for version in &page.versions {
+            let opened = client.album(version.id.as_str()).await.unwrap();
+            assert_eq!(opened.album, *version);
+            assert_eq!(opened.tracks.len(), 1);
+        }
     }
 }
