@@ -12,6 +12,7 @@ use music::connect::Connect;
 use music::cover::{self, CoverLimits};
 use music::escape;
 use music::features::{CollectionRadio, PlaylistCovers, PlaylistOrder, PlaylistVisibility, Radio};
+use music::fitted;
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Codec, CoverSize,
     Encoding, Genre, GenreDetail, GenreItem, GenreSection, HomeFeed, ItemId, MediaKind, MusicApi,
@@ -835,7 +836,11 @@ impl MusicApi for JellyfinClient {
         Ok(Artist {
             upcoming_release: None,
             cover_large: self.covers.artist_large(&artist),
-            biography: artist.overview.clone().filter(|bio| !bio.trim().is_empty()),
+            biography: artist
+                .overview
+                .clone()
+                .filter(|bio| !bio.trim().is_empty())
+                .map(fitted::prose),
             name: artist.name.unwrap_or_default(),
             banner: None,
             monthly_listeners: None,
@@ -888,7 +893,10 @@ impl MusicApi for JellyfinClient {
         let artist = self.item_with(artist_id, ARTIST_FIELDS, "artist").await?;
         Ok(ArtistProfile {
             cover_large: self.covers.artist_large(&artist),
-            biography: artist.overview.filter(|bio| !bio.trim().is_empty()),
+            biography: artist
+                .overview
+                .filter(|bio| !bio.trim().is_empty())
+                .map(fitted::prose),
             name: artist.name.unwrap_or_default(),
         })
     }

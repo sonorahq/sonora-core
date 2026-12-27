@@ -219,7 +219,9 @@ fn sheet(entry: StructuredLyrics) -> Option<Lyrics> {
 
 /// A line's start in the player's time. A positive offset shows the lyrics sooner.
 fn shifted(start: f64, offset: f64) -> Duration {
-    Duration::try_from_secs_f64((start - offset).max(0.) / 1_000.).unwrap_or_default()
+    Duration::try_from_secs_f64((start - offset).max(0.) / 1_000.)
+        .unwrap_or_default()
+        .min(lyrics::LAST_STAMP)
 }
 
 fn legacy_sheet(text: &str) -> Option<Lyrics> {

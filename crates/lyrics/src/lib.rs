@@ -18,7 +18,7 @@ use music::{Isrc, Lyrics, LyricsHit, LyricsLine, LyricsQuery, LyricsWord};
 
 /// The latest a line or word may start. Anyone can publish a sheet, and a stamp near the end of
 /// what a `Duration` holds overflows wherever it is drawn.
-pub(crate) const LAST_STAMP: Duration = Duration::from_secs(24 * 60 * 60);
+pub const LAST_STAMP: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A stamp given in milliseconds, or `None` for one no song reaches.
 pub fn stamp(millis: u64) -> Option<Duration> {

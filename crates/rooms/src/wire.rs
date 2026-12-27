@@ -137,6 +137,13 @@ impl Reply {
     /// The reply without what this app must not open. Another member or the server picks the
     /// pictures and the tracks, which could point at a file here or at this listener's own network.
     pub fn vetted(mut self) -> Self {
+        if let Self::Error {
+            provider: Some(provider),
+            ..
+        } = &mut self
+        {
+            fitted::name(provider);
+        }
         let (members, state) = match &mut self {
             Self::Joined { members, state, .. } => (Some(members), state.as_mut()),
             Self::Members { members, .. } => (Some(members), None),

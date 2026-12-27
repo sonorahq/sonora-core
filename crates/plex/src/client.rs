@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use engine::Loudness;
 use music::answer::{self, Bounded as _, MOST_ENTRIES};
 use music::features::{CollectionRadio, PlaylistOrder, Radio, SmartPlaylists};
+use music::fitted;
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, ArtistRef, Genre,
     GenreDetail, GenreItem, GenreSection, HomeFeed, ItemId, MediaKind, MusicApi, Page, Pages,
@@ -855,7 +856,10 @@ impl MusicApi for PlexClient {
             cover_large: self.image(item.thumb.as_deref(), 600),
             banner: None,
             followers: None,
-            biography: item.summary.filter(|text| !text.trim().is_empty()),
+            biography: item
+                .summary
+                .filter(|text| !text.trim().is_empty())
+                .map(fitted::prose),
             name: item.title,
             monthly_listeners: None,
             top_tracks: top_tracks.unwrap_or_default(),
@@ -878,7 +882,10 @@ impl MusicApi for PlexClient {
             .context("cannot load the artist")?;
         Ok(ArtistProfile {
             cover_large: self.image(item.thumb.as_deref(), 600),
-            biography: item.summary.filter(|text| !text.trim().is_empty()),
+            biography: item
+                .summary
+                .filter(|text| !text.trim().is_empty())
+                .map(fitted::prose),
             name: item.title,
         })
     }
@@ -1401,10 +1408,14 @@ impl MusicApi for PlexClient {
         Ok(genres
             .directory
             .into_iter()
-            .map(|genre| Genre {
-                id: ItemId::provider(genre.key),
-                name: genre.title,
-                cover: None,
+            .map(|genre| {
+                let mut name = genre.title;
+                fitted::name(&mut name);
+                Genre {
+                    id: ItemId::provider(genre.key),
+                    name,
+                    cover: None,
+                }
             })
             .collect())
     }

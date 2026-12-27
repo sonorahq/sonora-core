@@ -8,6 +8,8 @@ use crate::{Album, ArtistRef, Playlist, SavedArtist, Track};
 
 /// The most bytes a name keeps, as the official session server allows.
 const LONGEST: usize = 1024;
+/// The most bytes a biography keeps, more than any service writes.
+const LONGEST_PROSE: usize = 20_000;
 /// The most artists, genres or other marks one item keeps.
 const MOST: usize = 100;
 
@@ -16,6 +18,12 @@ pub fn name(name: &mut String) {
     if name.len() > LONGEST {
         name.truncate(name.floor_char_boundary(LONGEST));
     }
+}
+
+/// Cuts a text of several paragraphs, such as a biography, down to [`LONGEST_PROSE`] bytes.
+pub fn prose(mut text: String) -> String {
+    text.truncate(text.floor_char_boundary(LONGEST_PROSE));
+    text
 }
 
 fn shared(text: &mut Arc<str>) {

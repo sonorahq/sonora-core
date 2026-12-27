@@ -23,6 +23,8 @@ pub(crate) const LONGEST: usize = 2048;
 const LOOKUP: Duration = Duration::from_secs(3);
 /// The most bytes a picture may take. The body can come from a stranger's server and never end.
 const LARGEST: usize = 32 * 1024 * 1024;
+/// The same for a picture another listener picked. A whole queue of them arrives unasked.
+const LARGEST_SENT: usize = 8 * 1024 * 1024;
 /// How long the bytes of one picture may take to arrive.
 const PATIENCE: Duration = Duration::from_secs(5 * 60);
 /// The variables reqwest reads a proxy from.
@@ -149,16 +151,21 @@ pub fn may_redirect(from: &str, to: &str) -> bool {
     stays || is_foreign(&to)
 }
 
-/// Fetches the picture at `address`, giving up after `timeout`. An answer that is not a success is
-/// an error, and no error names the address, which can carry credentials.
+/// Fetches the picture at `address`, giving up after `timeout`, or past [`LARGEST_SENT`] for one another
+/// listener picked. An answer that is not a success is an error, and no error names the address, which can
+/// carry credentials.
 pub async fn get(address: &str, timeout: Duration) -> Result<Vec<u8>> {
     let url = Url::parse(address).context("cannot read the picture address")?;
+    let most = match is_distrusted(address) {
+        true => LARGEST_SENT,
+        false => LARGEST,
+    };
     let fetch = async {
         let answer = send(Request::new(Method::GET, url))
             .await?
             .error_for_status()
             .map_err(reqwest::Error::without_url)?;
-        read(answer).await
+        crate::answer::within(answer, most).await
     };
     tokio::time::timeout(timeout, fetch)
         .await

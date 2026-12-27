@@ -546,6 +546,7 @@ impl RadioStation {
             playable: true,
             ..Track::default()
         }
+        .fitted()
     }
 
     /// The picture to draw for the station: the listener's own, else the server's.

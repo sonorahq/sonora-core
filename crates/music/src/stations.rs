@@ -10,6 +10,7 @@ use reqwest::redirect::Policy;
 use reqwest::{Client, Url};
 use sound::radio::{self, Fence, Tuned};
 
+use crate::fitted;
 use crate::picture::{self, PublicOnly};
 use crate::{RadioStation, StationDraft, Track, tls};
 
@@ -211,10 +212,11 @@ pub fn on_web(address: &str) -> bool {
 }
 
 fn draft(name: String, address: &str, cover: Option<String>) -> StationDraft {
-    let name = match name.is_empty() {
+    let mut name = match name.is_empty() {
         true => address.to_owned(),
         false => name,
     };
+    fitted::name(&mut name);
     StationDraft {
         name,
         address: address.to_owned(),

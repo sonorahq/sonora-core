@@ -1278,11 +1278,11 @@ fn gather(folder: &Path, links: &mut scan::Links, found: &mut Vec<PathBuf>) {
 }
 
 /// The server and the name of a Windows network share, in lowercase.
-type Share = (String, String);
+pub(super) type Share = (String, String);
 
 /// The network share `path` lies on. Only Windows reads one out of a path, so it is `None`
 /// anywhere else.
-fn share_of(path: &Path) -> Option<Share> {
+pub(super) fn share_of(path: &Path) -> Option<Share> {
     let Some(Component::Prefix(prefix)) = path.components().next() else {
         return None;
     };

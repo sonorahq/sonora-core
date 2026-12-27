@@ -159,5 +159,5 @@ fn segments(text: &str, data: &[SyncData]) -> Option<Vec<LyricsWord>> {
 }
 
 fn stamp(millis: i64) -> Option<Duration> {
-    Some(Duration::from_millis(millis.try_into().ok()?))
+    lyrics::stamp(millis.try_into().ok()?)
 }

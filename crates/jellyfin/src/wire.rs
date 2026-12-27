@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use music::escape;
+use music::fitted;
 use music::{
     Album, ArtistRef, CoverSize, Credit, Encoding, Genre, ItemId, LyricsLine, LyricsWord, Playlist,
     ReleaseType, SavedArtist, Track, TrackId, TrackMeta, UserProfile, Voice, iso_8601_to_epoch,
@@ -427,10 +428,12 @@ impl Covers {
     }
 
     pub fn genre(&self, item: Item) -> Genre {
+        let mut name = item.name.clone().unwrap_or_default();
+        fitted::name(&mut name);
         Genre {
             cover: self.of(&item, COVER),
             id: ItemId::provider(item.id),
-            name: item.name.unwrap_or_default(),
+            name,
         }
     }
 }

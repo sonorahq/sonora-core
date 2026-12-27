@@ -338,6 +338,7 @@ fn hydrate(stub: Stub) -> Track {
         .into(),
         ..Default::default()
     }
+    .fitted()
 }
 
 /// Snapshots provenance and collection metadata for the next launch, omitting suggestions.

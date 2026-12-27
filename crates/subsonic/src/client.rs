@@ -15,6 +15,7 @@ use music::features::{
     CollectionRadio, PlaylistCovers, PlaylistOrder, PlaylistVisibility, Radio, RadioStations,
     ServerShares, SmartPlaylists,
 };
+use music::fitted;
 use music::order;
 use music::smart::SmartPlaylistUpdate;
 use music::{
@@ -1183,7 +1184,8 @@ impl MusicApi for SubsonicClient {
             .map_err(bare)
             .ok()
             .and_then(|info| info.biography)
-            .filter(|bio| !bio.trim().is_empty());
+            .filter(|bio| !bio.trim().is_empty())
+            .map(fitted::prose);
 
         // Under a chosen library, the top songs and the artist's albums keep only what sits on
         // the library's own albums. This also drops the copy of an album that another library
@@ -2187,7 +2189,11 @@ impl RadioStations for SubsonicClient {
                     .filter(|art| !art.is_empty())
                     .and_then(|art| self.cover_url(&art, COVER)),
                 id: station.id,
-                name: station.name,
+                name: {
+                    let mut name = station.name;
+                    fitted::name(&mut name);
+                    name
+                },
                 address: station.stream_url,
                 homepage: station.home_page_url.filter(|url| !url.trim().is_empty()),
                 cover: None,
@@ -2541,9 +2547,11 @@ pub fn thumbnail_at(url: &str, edge: u32) -> Option<String> {
 }
 
 fn source_genre(source: SourceGenre) -> Genre {
-    let name = source.name;
+    let mut name = source.name;
+    let id = ItemId::provider(name.clone());
+    fitted::name(&mut name);
     Genre {
-        id: ItemId::provider(name.clone()),
+        id,
         name,
         cover: None,
     }
