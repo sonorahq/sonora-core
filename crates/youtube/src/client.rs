@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, ensure};
 use async_trait::async_trait;
@@ -13,7 +13,7 @@ use music::features::{
 };
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Comment,
-    Contributor, Feed, Genre, GenreDetail, HomeFeed, MediaKind, MusicApi, Pages, Playlist,
+    Contributor, Feed, Genre, GenreDetail, HomeFeed, ItemId, MediaKind, MusicApi, Pages, Playlist,
     PlaylistDetail, RadioSeed, SavedArtist, SkipSegment, Track, UserProfile, escape,
 };
 use tokio::task::JoinSet;
@@ -22,11 +22,17 @@ use ytmusic::dedup;
 use ytmusic::library::LIKED_SONGS;
 
 use crate::sponsorblock::SponsorBlock;
-use crate::{genres, radio, releases, search, subscriptions, versions, wire};
+use crate::{genres, radio, releases, search, songs, subscriptions, versions, wire};
 
 const PORTRAIT_LIMIT: usize = 24;
 /// Limits concurrent album reads while building an artist's queue.
 const ALBUM_READS: usize = 4;
+/// One release in this many may fail to load, and one more, before the songs of an artist count as
+/// cut short.
+const RELEASES_PER_MISS: usize = 20;
+/// How long the releases read for one artist are remembered. Google lifts a block after about ten
+/// minutes, and the next try then goes on where it stopped.
+const RELEASES_KEPT: Duration = Duration::from_secs(60 * 60);
 /// How many followed artists the releases feed reads at once. Each reads a discography and
 /// a song page per recent release, and Google answers a burst by blocking the network.
 const RELEASES_AT_ONCE: usize = 2;
@@ -54,6 +60,26 @@ pub struct YouTubeClient {
     /// out.
     remote: Option<Arc<Connect>>,
     sponsorblock: SponsorBlock,
+    /// The releases read last while listing the songs of an artist.
+    releases: Mutex<ReadReleases>,
+}
+
+/// The songs of the releases of one artist that are read already. They spare a request for every
+/// release when the artist is played and then listed, or listed again after a failure halfway.
+struct ReadReleases {
+    artist: String,
+    since: Instant,
+    songs: HashMap<ItemId, Vec<Track>>,
+}
+
+impl ReadReleases {
+    fn of(artist: &str) -> Self {
+        Self {
+            artist: artist.to_owned(),
+            since: Instant::now(),
+            songs: HashMap::new(),
+        }
+    }
 }
 
 impl YouTubeClient {
@@ -63,6 +89,7 @@ impl YouTubeClient {
             account: Contributor::default(),
             remote: None,
             sponsorblock: SponsorBlock::default(),
+            releases: Mutex::new(ReadReleases::of("")),
         }
     }
 
@@ -134,6 +161,151 @@ impl YouTubeClient {
                 .as_ref()
                 .and_then(|id| lengths.get(id).copied());
         }
+    }
+
+    /// Puts the songs in the place of the music videos on an album. One request for the audio of the
+    /// album answers for all of them, and a song that cannot play in this country stays a video.
+    async fn take_audio(&self, detail: &mut ytmusic::AlbumDetail) -> Result<()> {
+        if let Some(playlist) = &detail.album.playlist_id
+            && detail.tracks.iter().any(songs::plays_as_video)
+        {
+            let recordings = songs::listed(&self.api, playlist).await?;
+            songs::take_recordings(&mut detail.tracks, recordings);
+        }
+        Ok(())
+    }
+
+    /// Searches for the songs of the music videos an album still has, a request for each.
+    async fn search_audio(&self, detail: &mut ytmusic::AlbumDetail) {
+        let (places, videos): (Vec<usize>, Vec<ytmusic::Track>) = detail
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, track)| songs::plays_as_video(track))
+            .map(|(place, track)| (place, track.clone()))
+            .unzip();
+        for (place, song) in places.into_iter().zip(self.api.swap_playable(videos).await) {
+            detail.tracks[place] = song;
+        }
+    }
+
+    /// The songs of a release by an artist whose `known` songs are read already. Its music videos
+    /// are swapped for songs only when one of them is not among those, which saves a request.
+    async fn release_songs(
+        &self,
+        release: &ItemId,
+        artist_id: &str,
+        known: &[Track],
+    ) -> Result<Vec<Track>> {
+        if let Some(songs) = self.read_releases(artist_id).songs.get(release) {
+            return Ok(songs.clone());
+        }
+        let mut detail = match self.api.album(release.as_str()).await {
+            // now and then YouTube answers with an empty page and the next try has the album
+            Err(error) if !is_block(&error) => self.api.album(release.as_str()).await?,
+            answered => answered?,
+        };
+        let videos = detail
+            .tracks
+            .iter()
+            .filter(|track| songs::plays_as_video(track));
+        let mut with = known.to_vec();
+        with.extend(videos.cloned().map(wire::track));
+        if music::artist_songs(with, artist_id).len() > known.len() {
+            match self.take_audio(&mut detail).await {
+                Err(error) if is_block(&error) => return Err(error),
+                Err(error) => {
+                    log::warn!("youtube: album {release} keeps its music videos: {error:#}");
+                    return Ok(wire::album_detail(detail).tracks);
+                }
+                Ok(()) => {}
+            }
+        }
+        let songs = wire::album_detail(detail).tracks;
+        self.read_releases(artist_id)
+            .songs
+            .insert(release.clone(), songs.clone());
+        Ok(songs)
+    }
+
+    /// What is read of the releases of `artist_id`, which forgets another artist and anything old.
+    fn read_releases(&self, artist_id: &str) -> MutexGuard<'_, ReadReleases> {
+        let mut read = self.releases.lock().unwrap_or_else(PoisonError::into_inner);
+        if read.artist != artist_id || read.since.elapsed() > RELEASES_KEPT {
+            *read = ReadReleases::of(artist_id);
+        }
+        read
+    }
+
+    /// The page of an artist and the ranked songs it leads to, 150 of them at most.
+    async fn ranked_songs(
+        &self,
+        artist_id: &str,
+    ) -> Result<(ytmusic::Artist, Result<Vec<ytmusic::Track>>)> {
+        let mut artist = self.api.artist(artist_id).await?;
+        let playlist = artist.songs.clone();
+        let ranked = async {
+            match playlist {
+                Some(playlist) => songs::listed(&self.api, &playlist).await,
+                None => Ok(Vec::new()),
+            }
+        };
+        let (ranked, ()) = tokio::join!(ranked, self.hydrate_durations(&mut artist.top_tracks));
+        Ok((artist, ranked))
+    }
+
+    /// The songs of an artist, popular ones first and then by release, newest first. The second
+    /// half of the answer is an error when a large part of them could not be read.
+    async fn every_song(&self, artist_id: &str) -> Result<(Vec<Track>, Result<()>)> {
+        let (page, discography) = tokio::join!(
+            self.ranked_songs(artist_id),
+            self.api.discography(artist_id)
+        );
+        let (artist, ranked) = page?;
+        let mut whole = Ok(());
+        let ranked = ranked.unwrap_or_else(|error| {
+            whole = Err(error);
+            Vec::new()
+        });
+        let discography = discography.unwrap_or_else(|error| {
+            whole = Err(error.context("cannot read the discography of the artist"));
+            Vec::new()
+        });
+        let popular: Vec<_> = artist.top_tracks.into_iter().chain(ranked).collect();
+        let known = popular.iter().filter(|track| !track.is_video()).cloned();
+        let known = music::artist_songs(known.map(wire::track).collect(), artist_id);
+        let mut tracks: Vec<Track> = popular.into_iter().map(wire::track).collect();
+
+        let releases = match &whole {
+            Err(error) if is_block(error) => Vec::new(),
+            _ => releases::all(discography, artist.albums, artist.singles),
+        };
+        let may_miss = 1 + releases.len() / RELEASES_PER_MISS;
+        let mut missed = 0;
+        let mut reads = stream::iter(releases)
+            .map(async |album| {
+                let songs = self.release_songs(&album.id, artist_id, &known).await;
+                (songs, album.id)
+            })
+            .buffered(ALBUM_READS);
+        while let Some((songs, album)) = reads.next().await {
+            match songs {
+                Ok(songs) => tracks.extend(songs),
+                Err(error) => {
+                    log::warn!("youtube: cannot read the album {album}: {error:#}");
+                    missed += 1;
+                    let block = is_block(&error);
+                    if block || missed > may_miss {
+                        whole = whole.and(Err(error));
+                    }
+                    if block {
+                        break;
+                    }
+                }
+            }
+        }
+        drop(reads);
+        Ok((music::artist_songs(tracks, artist_id), whole))
     }
 
     /// The liked entries that the favorites list shows as `track_id`. A liked video is listed
@@ -213,8 +385,9 @@ impl MusicApi for YouTubeClient {
         Some(url)
     }
 
-    /// An album is one browse. A playlist searches for every video row on it, and Google answers a
-    /// burst by blocking the network, which already takes a few artists read in a row.
+    /// An album is one browse, and another one when it lists music videos. A playlist searches for
+    /// every video row on it, and Google answers a burst by blocking the network, which already
+    /// takes a few artists read in a row.
     fn reads_ahead(&self, kind: MediaKind) -> bool {
         kind == MediaKind::Album
     }
@@ -249,48 +422,25 @@ impl MusicApi for YouTubeClient {
         })
     }
 
-    /// Starts with YouTube's ranked songs, then adds album tracks newest first.
-    /// The ranked playlist is capped by YouTube, so album reads supply the remaining songs.
+    /// Every song, like `all_artist_tracks`, but what could be read plays when a part is missing.
     async fn artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
-        let (artist, albums) =
-            tokio::join!(self.api.artist(artist_id), self.api.discography(artist_id));
-        let mut artist = artist?;
-        self.hydrate_durations(&mut artist.top_tracks).await;
-        let mut tracks: Vec<Track> = artist.top_tracks.into_iter().map(wire::track).collect();
-        let ranked = async {
-            match artist.songs {
-                Some(songs) => self.playlist_tracks(&songs).await,
-                None => Ok(Vec::new()),
-            }
-        };
-        let albums = match albums {
-            Ok(albums) => albums,
+        let (tracks, whole) = self.every_song(artist_id).await?;
+        match whole {
+            Err(error) if tracks.is_empty() => return Err(error),
             Err(error) => {
-                log::warn!("youtube: cannot read the discography of {artist_id}: {error:#}");
-                artist.albums.into_iter().chain(artist.singles).collect()
+                log::warn!("youtube: not every song of artist {artist_id} is read: {error:#}")
             }
-        };
-        let albums = music::newest_first(albums.into_iter().map(wire::album).collect());
-        let releases = stream::iter(albums)
-            .map(|album| async move { (self.album_tracks(album.id.as_str()).await, album.id) })
-            .buffered(ALBUM_READS)
-            .collect::<Vec<_>>();
-        let (ranked, releases) = tokio::join!(ranked, releases);
-        match ranked {
-            Ok(ranked) => tracks.extend(ranked),
-            Err(error) => {
-                log::warn!("youtube: cannot read the songs of artist {artist_id}: {error:#}")
-            }
+            Ok(()) => {}
         }
-        for (read, album) in releases {
-            match read {
-                Ok(songs) => tracks.extend(songs),
-                Err(error) => {
-                    log::warn!("youtube: cannot read the album {album}: {error:#}");
-                }
-            }
-        }
-        Ok(music::artist_songs(tracks, artist_id))
+        Ok(tracks)
+    }
+
+    /// The popular songs of the artist's page, YouTube's ranked songs and then the track list of
+    /// every release, newest first. It fails when a large part is missing, so a list cut short is
+    /// never kept as the whole one.
+    async fn all_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
+        let (tracks, whole) = self.every_song(artist_id).await?;
+        whole.map(|()| tracks)
     }
 
     async fn artist_profile(&self, artist_id: &str) -> Result<ArtistProfile> {
@@ -508,7 +658,17 @@ impl MusicApi for YouTubeClient {
 
     async fn album(&self, album_id: &str) -> Result<AlbumDetail> {
         let mut detail = self.api.album(album_id).await?;
-        detail.tracks = self.api.swap_playable(detail.tracks).await;
+        match self.take_audio(&mut detail).await {
+            Err(error) if is_block(&error) => {
+                log::warn!("youtube: album {album_id} keeps its music videos: {error:#}");
+            }
+            read => {
+                if let Err(error) = read {
+                    log::warn!("youtube: cannot read the audio of album {album_id}: {error:#}");
+                }
+                self.search_audio(&mut detail).await;
+            }
+        }
         Ok(wire::album_detail(detail))
     }
 
@@ -814,6 +974,11 @@ impl PlaylistVisibility for YouTubeClient {
     async fn set_playlist_public(&self, playlist_id: &str, public: bool) -> Result<()> {
         self.api.set_playlist_privacy(playlist_id, public).await
     }
+}
+
+/// Whether Google refuses every request from this network for a while.
+fn is_block(error: &anyhow::Error) -> bool {
+    error.is::<ytmusic::NetworkBlocked>()
 }
 
 /// Turns `seen` into `wanted` as YouTube `ACTION_MOVE_VIDEO_BEFORE` actions after confirming

@@ -19,6 +19,7 @@ mod radio;
 mod releases;
 mod search;
 mod segments;
+mod songs;
 mod sponsorblock;
 mod subscriptions;
 mod versions;
