@@ -929,6 +929,27 @@ impl MusicApi for JellyfinClient {
         Ok(music::artist_songs(tracks, artist_id))
     }
 
+    /// The popular songs, every song on the artist's own albums whoever it credits, then those that
+    /// credit the artist anywhere else.
+    async fn all_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
+        let listed = |field: &'static str| {
+            self.all(
+                Query::kind("Audio")
+                    .with(field, artist_id)
+                    .ordered(&ARTIST_ORDER),
+                |covers, item| Some(covers.track(item)),
+            )
+        };
+        let (top, own, credited) = tokio::try_join!(
+            self.top_songs(artist_id),
+            listed("AlbumArtistIds"),
+            listed("ArtistIds"),
+        )
+        .with_context(|| format!("cannot load the songs of {artist_id}"))?;
+        let songs = top.into_iter().chain(own).chain(credited).collect();
+        Ok(music::distinct_songs(songs))
+    }
+
     async fn artist_profile(&self, artist_id: &str) -> Result<ArtistProfile> {
         let artist = self.item_with(artist_id, ARTIST_FIELDS, "artist").await?;
         Ok(ArtistProfile {

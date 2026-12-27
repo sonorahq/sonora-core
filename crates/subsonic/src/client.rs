@@ -1397,7 +1397,7 @@ impl MusicApi for SubsonicClient {
             .await?;
         tracks.extend(songs.into_iter().flatten());
         tracks.extend(guested);
-        let mut tracks = music::artist_songs(tracks, artist_id);
+        let mut tracks = music::distinct_songs(tracks);
         self.mark_subtitles(&mut tracks).await;
         Ok(tracks)
     }
