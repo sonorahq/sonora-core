@@ -280,6 +280,7 @@ pub fn album(wrapper: &Value) -> Option<Album> {
         .unwrap_or_default();
     let cover = text(value, "cover");
     Some(Album {
+        explicit: false,
         id: ItemId::provider(id),
         name: text(value, "title")?.to_owned(),
         artists,

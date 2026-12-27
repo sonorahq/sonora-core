@@ -1823,6 +1823,7 @@ impl MusicApi for DeezerClient {
             }
         }
         Ok(AlbumCatalogue {
+            versions: Vec::new(),
             also_like: liked,
             similar,
         })

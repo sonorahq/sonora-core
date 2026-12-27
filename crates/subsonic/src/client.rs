@@ -973,6 +973,7 @@ impl SubsonicClient {
         );
         let year = detail.year.unwrap_or(0);
         Album {
+            explicit: false,
             id: ItemId::provider(id),
             name: detail.name.clone(),
             artists,
@@ -1695,6 +1696,7 @@ impl MusicApi for SubsonicClient {
             }
         }
         Ok(AlbumCatalogue {
+            versions: Vec::new(),
             also_like: liked,
             similar,
         })

@@ -12,6 +12,7 @@ pub mod connect;
 pub mod cover;
 pub mod credentials;
 pub mod drm;
+pub mod editions;
 pub mod escape;
 pub mod features;
 pub mod fitted;

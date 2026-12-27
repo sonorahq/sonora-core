@@ -8,8 +8,6 @@ use crate::matching::{fold, markers};
 
 /// How many months before an album a song of it may come out and still count as its advance single.
 const LEAD: i64 = 18;
-/// What Apple Music adds to the name of a release to say its kind.
-const KINDS: [&str; 2] = [" - Single", " - EP"];
 
 /// How far down an artist's releases the pages read so far have come.
 #[derive(Clone, Copy, Debug, Default)]
@@ -148,11 +146,7 @@ fn leads(single: &Album, host: &Album) -> bool {
 /// The name of a song or a release, folded for comparison. Whatever stands in brackets stays, so
 /// a remix or a version with a guest is not taken for the song itself.
 fn title(name: &str) -> String {
-    let name = KINDS
-        .iter()
-        .find_map(|kind| name.strip_suffix(kind))
-        .unwrap_or(name);
-    fold(name)
+    fold(music::editions::without_kind(name))
 }
 
 #[cfg(test)]

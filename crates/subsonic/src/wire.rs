@@ -135,6 +135,7 @@ pub fn album(source: AlbumId3, cover: Option<String>, cover_large: Option<String
     let year = source.year.unwrap_or(0);
     let label = labels(source.record_labels.as_deref());
     Album {
+        explicit: false,
         id: ItemId::provider(source.id),
         name: source.name,
         artists,

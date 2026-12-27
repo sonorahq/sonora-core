@@ -64,6 +64,7 @@ pub fn album(source: ytmusic::Album) -> Album {
         .collect::<Vec<_>>()
         .join(", ");
     Album {
+        explicit: false,
         id: ItemId::provider(source.browse_id),
         name: source.title,
         artists,

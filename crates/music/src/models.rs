@@ -752,6 +752,8 @@ pub struct Album {
     pub release_type: ReleaseType,
     pub year: i32,
     pub track_count: u32,
+    /// Whether the provider marks the release as explicit. False where it does not say.
+    pub explicit: bool,
     #[serde(deserialize_with = "crate::calendar::lenient")]
     pub release_date: Option<ReleaseDate>,
     pub label: String,
@@ -851,13 +853,16 @@ impl AlbumDetail {
 /// part alone.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AlbumCatalogue {
+    /// The other versions of the album, such as a deluxe edition or a remaster, plainest first, as
+    /// [`crate::editions::versions`] orders them. The lists below hold none of them.
+    pub versions: Vec<Album>,
     pub also_like: Vec<Album>,
     pub similar: Vec<SavedArtist>,
 }
 
 impl AlbumCatalogue {
     pub fn is_empty(&self) -> bool {
-        self.also_like.is_empty() && self.similar.is_empty()
+        self.versions.is_empty() && self.also_like.is_empty() && self.similar.is_empty()
     }
 }
 

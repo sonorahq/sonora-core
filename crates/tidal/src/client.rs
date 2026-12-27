@@ -1707,6 +1707,7 @@ impl MusicApi for TidalClient {
             }
         }
         Ok(AlbumCatalogue {
+            versions: Vec::new(),
             also_like: liked,
             similar,
         })

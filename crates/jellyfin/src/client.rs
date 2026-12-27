@@ -1219,6 +1219,7 @@ impl MusicApi for JellyfinClient {
             .take(SUGGESTIONS)
             .collect();
         Ok(AlbumCatalogue {
+            versions: Vec::new(),
             also_like,
             similar: similar.unwrap_or_default(),
         })

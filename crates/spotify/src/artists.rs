@@ -489,7 +489,11 @@ pub(super) async fn album_catalogue(
             artist_card(uri, &artist)
         })
         .collect();
-    Ok(AlbumCatalogue { also_like, similar })
+    Ok(AlbumCatalogue {
+        versions: Vec::new(),
+        also_like,
+        similar,
+    })
 }
 
 /// Keeps one edition per title and release type, in newest-first order.

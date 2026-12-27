@@ -450,6 +450,7 @@ impl PlexClient {
             .any(|format| format.eq_ignore_ascii_case("compilation"));
         let year = item.year.unwrap_or(0);
         Album {
+            explicit: false,
             cover: self.image(item.thumb.as_deref(), 300),
             cover_large: self.image(item.thumb.as_deref(), 600),
             release_type: match formats.is_empty() {
@@ -1234,6 +1235,7 @@ impl MusicApi for PlexClient {
             .filter(|album| seen.insert(album.id.clone()))
             .collect();
         Ok(AlbumCatalogue {
+            versions: Vec::new(),
             also_like,
             similar: similar.unwrap_or_default(),
         })

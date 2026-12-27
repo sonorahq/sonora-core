@@ -1053,6 +1053,7 @@ pub fn album(value: &Resource) -> Option<Album> {
         .as_deref()
         .and_then(music::ReleaseDate::parse);
     Some(Album {
+        explicit: false,
         id: ItemId::provider(id),
         name: text(&attributes.name)?,
         artists: text(&attributes.artist_name).unwrap_or_default(),

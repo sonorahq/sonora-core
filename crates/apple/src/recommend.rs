@@ -362,6 +362,7 @@ pub(crate) async fn album_catalogue(
         }
     }
     Ok(AlbumCatalogue {
+        versions: Vec::new(),
         also_like: liked,
         similar: similar.into_iter().take(SUGGESTIONS).collect(),
     })

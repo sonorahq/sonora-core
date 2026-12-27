@@ -518,6 +518,7 @@ pub fn album(value: &Value) -> Option<Album> {
         .and_then(|year| year.parse().ok())
         .unwrap_or(0);
     Some(Album {
+        explicit: false,
         id: ItemId::provider(album_id),
         name: plain(value, &["ALB_TITLE", "title"]).unwrap_or_default(),
         artists,

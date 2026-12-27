@@ -364,6 +364,7 @@ impl Covers {
             false => ReleaseType::Album,
         };
         Album {
+            explicit: false,
             id: ItemId::provider(item.id),
             name: item.name.unwrap_or_default(),
             artists,

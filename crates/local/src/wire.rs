@@ -835,6 +835,7 @@ pub fn album_from_tracks(
         .iter()
         .find_map(|track| track.cover.as_deref().map(str::to_owned));
     Album {
+        explicit: false,
         id: ItemId::local(id),
         name: name.to_owned(),
         artists,

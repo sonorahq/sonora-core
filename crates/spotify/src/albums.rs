@@ -109,6 +109,7 @@ pub(super) fn album_from(uri: &str, album: &AlbumMessage) -> Album {
     let (artists, artist_refs) = collection::artists_from(&album.artist);
 
     Album {
+        explicit: false,
         id: ItemId::provider(uri.strip_prefix(ALBUM_PREFIX).unwrap_or(uri)),
         name: non_empty(album.name.as_deref())
             .unwrap_or(UNKNOWN)

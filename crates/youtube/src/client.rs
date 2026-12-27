@@ -534,6 +534,7 @@ impl MusicApi for YouTubeClient {
             .take(SUGGESTIONS)
             .collect();
         Ok(AlbumCatalogue {
+            versions: Vec::new(),
             also_like,
             similar: Vec::new(),
         })
