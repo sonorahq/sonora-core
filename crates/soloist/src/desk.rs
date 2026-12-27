@@ -48,6 +48,8 @@ const EDIT_SETTLE: Duration = Duration::from_secs(1);
 const START_PATIENCE: Duration = Duration::from_secs(8);
 
 const TRACK_PREFIX: &str = "spotify:track:";
+/// What Soloist names in place of a song while it has none to name, as when a Jam lets go of it.
+const NO_SONG: &str = "spotify:media:0000000000000000000000";
 
 /// What Soloist needs from the Spotify provider, which owns the account's Connect session.
 pub trait Bridge: Send + Sync {
@@ -613,6 +615,20 @@ impl Desk {
                 self.context_of(&message["context"]);
                 if let Some(status) = Status::of(&message["status"]) {
                     self.status = status;
+                }
+                // a new connection names the song a Jam plays in this snapshot alone, while an
+                // inactive Soloist names the one it played last
+                if self.jam
+                    && self.active
+                    && kind == "playback_state"
+                    && let Some(heard) = Heard::read(
+                        &message["item"],
+                        message["uid"].as_str(),
+                        self.context.clone(),
+                    )
+                {
+                    self.heard = Some(heard);
+                    self.anchor_at(&message["position"]);
                 }
             }
             _ => {}
@@ -2066,11 +2082,11 @@ fn entries(list: &[Value]) -> impl Iterator<Item = Queued> + '_ {
 }
 
 impl Heard {
-    /// Reads the track and duration from a Soloist playback report.
+    /// Reads the track and duration from a Soloist playback report, `None` when it names no song.
     fn read(item: &Value, uid: Option<&str>, context: Option<String>) -> Option<Self> {
         let uri = item["uri"]
             .as_str()
-            .filter(|uri| !uri.is_empty())?
+            .filter(|uri| !uri.is_empty() && *uri != NO_SONG)?
             .to_owned();
         let duration = item["decorations"]["playback"]["duration_ms"]
             .as_u64()
@@ -2282,6 +2298,67 @@ mod tests {
         assert!(desk.outbox.is_empty() && desk.write.is_none());
         let events: Vec<_> = std::iter::from_fn(|| received.try_recv().ok()).collect();
         assert!(matches!(events.last(), Some(PlaybackEvent::Playing { .. })));
+    }
+
+    /// After its connection drops in a Jam, Soloist names the song only in a snapshot, and that
+    /// song still plays on once the Jam ends.
+    #[test]
+    fn a_jam_song_plays_on_after_a_reconnect() {
+        for active in [true, false] {
+            let (mut desk, _received) = playing("current", &["next"], 30_000);
+            desk.set_jam(true);
+            report(&mut desk, "guest-pick", "jam");
+            desk.lost();
+            desk.message(r#"{"type":"auth_state","logged_in":true}"#);
+            desk.message(
+                &json!({
+                    "type": "playback_state",
+                    "is_active": active,
+                    "status": "playing",
+                    "item": {"uri": "spotify:track:guest-pick"},
+                    "position": {"position_ms": 40_000}
+                })
+                .to_string(),
+            );
+            desk.set_jam(false);
+            load(&mut desk, "guest-pick", &["next"]);
+            assert_eq!(desk.write.is_none(), active);
+        }
+    }
+
+    /// Soloist names no song for a moment as a Jam lets go of it. That neither ends the song nor
+    /// restarts it, whether it comes ahead of the Jam's end, after it or once the queue has the
+    /// song.
+    #[test]
+    fn a_moment_without_a_song_ends_nothing() {
+        for moment in 0..3 {
+            let (mut desk, mut received) = playing("current", &["next"], 30_000);
+            desk.set_jam(true);
+            report(&mut desk, "guest-pick", "jam");
+            desk.message(r#"{"type":"position_sync","position":{"position_ms":40000}}"#);
+            while received.try_recv().is_ok() {}
+            for step in 0..3 {
+                if step == moment {
+                    desk.message(
+                        &json!({"type": "track_changed", "item": {"uri": NO_SONG}}).to_string(),
+                    );
+                    report(&mut desk, "guest-pick", "jam");
+                }
+                match step {
+                    0 => desk.set_jam(false),
+                    1 => load(&mut desk, "guest-pick", &["next"]),
+                    _ => {}
+                }
+            }
+            assert!(desk.write.is_none());
+            assert!(desk.want.as_ref().is_some_and(Want::started));
+            assert!(
+                !std::iter::from_fn(|| received.try_recv().ok()).any(|event| matches!(
+                    event,
+                    PlaybackEvent::Ended { .. } | PlaybackEvent::Commanded(_)
+                ))
+            );
+        }
     }
 
     /// Soloist restores the song it played last as it starts, and Spotify refuses to start that
