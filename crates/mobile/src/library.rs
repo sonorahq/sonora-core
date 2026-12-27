@@ -1121,7 +1121,8 @@ impl Libraries {
                     }
                     false => artist,
                 };
-                self.artist_followed(slug, signed, artist, saved);
+                // The shelf from before the read, which is not the account's any more after a sign-out.
+                self.shelve_artist(&shelf, artist, saved);
             }
             SavedKind::Playlist => {
                 let row = match saved {
@@ -1149,9 +1150,13 @@ impl Libraries {
         artist: SavedArtist,
         followed: bool,
     ) {
+        self.shelve_artist(&self.shelf(slug, Some(signed)), artist, followed);
+    }
+
+    fn shelve_artist(self: &Arc<Self>, shelf: &Arc<Shelf>, artist: SavedArtist, followed: bool) {
         let id = artist.id.clone();
         self.save(
-            &self.shelf(slug, Some(signed)),
+            shelf,
             LibraryPart::Artists,
             |lists| &mut lists.artists,
             |known| known.id == id,
@@ -1617,15 +1622,22 @@ impl Sonora {
         id: String,
         saved: bool,
     ) -> Result<(), CoreError> {
-        let (_, library, signed) = self.reader(&provider).await?;
+        let (accounts, library, signed) = self.reader(&provider).await?;
         let (releases, profiles) = (self.pages.releases.clone(), self.pages.profiles.clone());
         self.run(async move {
             let api = &signed.api;
+            let _turn = match kind {
+                SavedKind::Artist => Some(profiles.turn().await),
+                SavedKind::Album | SavedKind::Playlist => None,
+            };
             match (kind, saved) {
                 (SavedKind::Album, _) => api.set_album_saved(&id, saved).await?,
                 (SavedKind::Artist, _) => api.set_artist_saved(&id, saved).await?,
                 (SavedKind::Playlist, true) => api.add_playlist_to_library(&id).await?,
                 (SavedKind::Playlist, false) => api.remove_playlist_from_library(&id).await?,
+            }
+            if !accounts.holds(&provider, &signed) {
+                return Ok(());
             }
             if kind == SavedKind::Artist {
                 profiles.artist_followed(&provider, &id, saved);

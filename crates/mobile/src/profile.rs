@@ -105,12 +105,20 @@ pub(crate) struct Profiles {
     /// Every follow made since the launch, in order. A page that was asked for before one of them may
     /// not know of it yet.
     follows: Mutex<Vec<Follow>>,
+    /// Held by the follow under way.
+    turn: tokio::sync::Mutex<()>,
 }
 
 impl Profiles {
     pub fn forget(&self, slug: &str) {
         self.users.forget(slug);
         self.people.forget(slug);
+    }
+
+    /// Waits for the follow under way. One is made at a time, so that a later one to the same artist
+    /// is also the later one in the library.
+    pub async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.turn.lock().await
     }
 
     fn follows(&self) -> MutexGuard<'_, Vec<Follow>> {
@@ -156,6 +164,8 @@ impl Profiles {
                 logic::profile::follow(&mut read.value, followed);
             }
         });
+        // The lists of people do not have the change yet.
+        self.people.forget(slug);
         follows.push(Follow {
             slug: slug.to_owned(),
             subject,
@@ -308,6 +318,15 @@ fn dress(user: &mut UserDetail, library: &Libraries, slug: &str) -> bool {
     bare
 }
 
+/// The artist the account `id` stands for, read from its page.
+async fn artist_of(signed: &Signed, id: &str) -> Option<SavedArtist> {
+    let user = signed.features.get::<dyn Reader>()?.user(id).await;
+    let user = user
+        .inspect_err(|error| log::warn!("profile: cannot read who is followed: {error:#}"))
+        .ok()?;
+    logic::profile::as_artist(&user)
+}
+
 #[uniffi::export]
 impl Sonora {
     /// The page of an account that was read a short while ago, or nothing. It asks nobody, so a page can
@@ -363,9 +382,15 @@ impl Sonora {
                 .features
                 .get::<dyn AccountFollows>()
                 .context("the provider follows no accounts")?;
-            let user = pages.profiles.user(&provider, &signed, &id);
-            let artist: Option<SavedArtist> = user.as_ref().and_then(logic::profile::as_artist);
+            let _turn = pages.profiles.turn().await;
+            let artist = match pages.profiles.user(&provider, &signed, &id) {
+                Some(user) => logic::profile::as_artist(&user),
+                None => artist_of(&signed, &id).await,
+            };
             follows.set_user_followed(&id, followed).await?;
+            if !accounts.holds(&provider, &signed) {
+                return Ok(());
+            }
             pages
                 .profiles
                 .followed(&provider, Subject::Account(id), followed);

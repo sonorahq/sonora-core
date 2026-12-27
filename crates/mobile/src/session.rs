@@ -547,6 +547,14 @@ impl Accounts {
         }
     }
 
+    /// Whether `signed` still is the session of the account `slug`. What an earlier one changed is no
+    /// business of whoever signed in since.
+    pub fn holds(&self, slug: &str, signed: &Arc<Signed>) -> bool {
+        held(&self.signed)
+            .get(slug)
+            .is_some_and(|held| Arc::ptr_eq(held, signed))
+    }
+
     /// The session of the account `slug`, or nothing when nobody is signed in to it. One that is
     /// out of reach is an error.
     pub fn member(&self, slug: &str) -> Result<Option<Arc<Signed>>> {
