@@ -726,6 +726,17 @@ impl Sonora {
         .await
     }
 
+    /// The songs the listener reposted last, for their own page.
+    pub async fn reposts(&self, provider: String) -> Result<Vec<Track>, CoreError> {
+        let (accounts, pages) = (self.accounts.clone(), self.pages.clone());
+        self.run(async move {
+            let signed = accounts.arrived(&provider).await?;
+            let songs = pages.songs.reposts.songs(&signed).await?;
+            Ok(accounts.copier(&provider).tracks(&songs))
+        })
+        .await
+    }
+
     /// Reposts a song to the listener's followers, or takes the repost back.
     pub async fn set_reposted(
         &self,

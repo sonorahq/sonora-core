@@ -9,6 +9,9 @@ use music::features;
 use crate::opened::Read;
 use crate::session::Signed;
 
+/// How many reposts a profile lists.
+const SHOWN: usize = 50;
+
 /// The reposts of one account.
 #[derive(Default)]
 struct Held {
@@ -68,6 +71,18 @@ impl Reposts {
         let ids = service.reposted_tracks().await?.into_iter().collect();
         self.amend(slug, signed, |held| held.ids = Some(ids));
         Ok(self.known(slug, signed, id).unwrap_or_default())
+    }
+
+    /// The songs the account reposted last, in the order its service lists them. Never any on a
+    /// service without reposts.
+    pub async fn songs(&self, signed: &Signed) -> Result<Vec<music::Track>> {
+        let Some(service) = signed.features.get::<dyn features::Reposts>() else {
+            return Ok(Vec::new());
+        };
+        let mut ids = service.reposted_tracks().await?;
+        ids.truncate(SHOWN);
+        let mut songs = signed.api.tracks_by_id(&ids).await?;
+        Ok(ids.iter().filter_map(|id| songs.remove(id)).collect())
     }
 
     /// Reposts the song `id` or takes the repost back.

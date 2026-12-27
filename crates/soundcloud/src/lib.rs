@@ -204,9 +204,9 @@ impl MusicProvider for SoundCloudProvider {
             landing: LANDING,
             domain: COOKIE_DOMAIN,
             proof: auth::PROOF,
-            // DataDome scores api calls against the agent the window presented, so both say
-            // the same WebKit engine the Linux backend actually runs.
-            agent: Some(auth::AGENT),
+            // DataDome scores api calls against the agent the window presented, so both name one
+            // platform and a WebKit engine.
+            agent: Some(auth::WINDOW),
             style: Some(SIGN_IN_STYLE),
         })
     }
