@@ -29,11 +29,11 @@ const IDENTIFIER: &str = "com.plexapp.plugins.library";
 const TRANSCODE: &str = "/photo/:/transcode?width=";
 const FILLED: &str = "&minSize=1&upscale=1&url=";
 /// The numbers Plex gives the kinds of item a music library lists.
-const ARTISTS: &str = "8";
-const ALBUMS: &str = "9";
-const TRACKS: &str = "10";
+pub(crate) const ARTISTS: &str = "8";
+pub(crate) const ALBUMS: &str = "9";
+pub(crate) const TRACKS: &str = "10";
 /// A rating of five stars, which is what a favorite is.
-const FAVORITE: &str = "10";
+pub(crate) const FAVORITE: &str = "10";
 const JSON: &str = "application/json";
 /// What a request for a file or a lyrics sidecar accepts. Plex turns a lyrics stream into JSON
 /// when asked for JSON.
@@ -70,18 +70,18 @@ pub struct Details {
 
 #[derive(Clone)]
 pub struct PlexClient {
-    inner: Arc<Inner>,
+    pub(crate) inner: Arc<Inner>,
 }
 
-struct Inner {
+pub(crate) struct Inner {
     http: reqwest::Client,
     /// Talks to plex.tv, which can take longer to connect to than a server on the same network.
-    tv: reqwest::Client,
-    client_id: String,
+    pub(crate) tv: reqwest::Client,
+    pub(crate) client_id: String,
     /// The slug of the account this client signs in as, which names the file a new address
     /// is kept in.
     slug: &'static str,
-    stored: Credentials,
+    pub(crate) stored: Credentials,
     /// The address of the server that last answered. It moves when the server does.
     uri: RwLock<String>,
     /// Set once the server refuses the token, so the session knows to sign in again.
@@ -244,7 +244,7 @@ impl PlexClient {
         Ok(envelope.container)
     }
 
-    async fn items(&self, path: &str, query: &[(&str, &str)]) -> Result<Vec<Item>> {
+    pub(crate) async fn items(&self, path: &str, query: &[(&str, &str)]) -> Result<Vec<Item>> {
         Ok(self.container(path, query).await?.metadata)
     }
 
@@ -330,7 +330,7 @@ impl PlexClient {
         receiver
     }
 
-    fn section(&self, tail: &str) -> String {
+    pub(crate) fn section(&self, tail: &str) -> String {
         format!("/library/sections/{}{tail}", self.inner.stored.section.key)
     }
 
@@ -364,7 +364,7 @@ impl PlexClient {
         ))
     }
 
-    fn track(&self, item: Item) -> Track {
+    pub(crate) fn track(&self, item: Item) -> Track {
         let album_artist = item.grandparent_title.clone().unwrap_or_default();
         let artist_refs = match album_artist.is_empty() {
             true => Vec::new(),
@@ -418,7 +418,7 @@ impl PlexClient {
         }
     }
 
-    fn album(&self, item: Item) -> Album {
+    pub(crate) fn album(&self, item: Item) -> Album {
         let artist = item.parent_title.clone().unwrap_or_default();
         let artist_refs = match artist.is_empty() {
             true => Vec::new(),
@@ -461,7 +461,7 @@ impl PlexClient {
         }
     }
 
-    fn artist_card(&self, item: Item) -> SavedArtist {
+    pub(crate) fn artist_card(&self, item: Item) -> SavedArtist {
         SavedArtist {
             cover: self.image(item.thumb.as_deref(), 300),
             id: ItemId::provider(item.rating_key),
@@ -614,7 +614,7 @@ impl PlexClient {
 
     /// A listing of the section's albums, tracks or artists, ordered by `sort`, that the
     /// listener has played, newest first when the order is by play.
-    async fn ordered(&self, kind: &str, sort: &str, count: &str) -> Result<Vec<Item>> {
+    pub(crate) async fn ordered(&self, kind: &str, sort: &str, count: &str) -> Result<Vec<Item>> {
         self.items(
             &self.section("/all"),
             &[

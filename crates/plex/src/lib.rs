@@ -4,6 +4,7 @@ pub(crate) mod auth;
 mod client;
 mod lyrics;
 mod playback;
+mod profiles;
 mod smart;
 mod tv;
 mod wire;
@@ -15,7 +16,7 @@ use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use music::features::{
     ArtistBios, CollectionRadio, Downloads, Keeps, PlainDownloads, Playcounts, PlaylistOrder,
-    Radio, SmartPlaylists,
+    Profiles, Radio, SmartPlaylists,
 };
 use music::{
     AccountChoice, AccountChoices, AccountKind, Catalog, Features, InputSource, MusicApi as _,
@@ -323,6 +324,7 @@ fn session(client: PlexClient, profile: music::UserProfile) -> ProviderSession {
             .with::<dyn CollectionRadio>(api.clone())
             .with::<dyn SmartPlaylists>(api.clone())
             .with::<dyn PlaylistOrder>(api.clone())
+            .with::<dyn Profiles>(api.clone())
             .fact(Playcounts)
             .fact(Keeps)
             .fact(Downloads)
