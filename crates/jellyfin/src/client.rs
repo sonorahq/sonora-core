@@ -10,6 +10,7 @@ use futures::{StreamExt as _, stream};
 use music::answer::{self, Bounded as _, MOST_ENTRIES};
 use music::connect::Connect;
 use music::cover::{self, CoverLimits};
+use music::editions;
 use music::escape;
 use music::features::{CollectionRadio, PlaylistCovers, PlaylistOrder, PlaylistVisibility, Radio};
 use music::fitted;
@@ -41,6 +42,9 @@ const FIELDS: &str = "ChildCount,DateCreated,Genres";
 const TRACK_FIELDS: &str = "ChildCount,DateCreated,Genres,MediaStreams";
 /// The fields of an album page, which add the label.
 const ALBUM_FIELDS: &str = "ChildCount,DateCreated,Genres,Studios";
+/// The fields of an artist's albums beside an album page, which add the MusicBrainz ids that tell
+/// the versions of one album.
+const RELEASE_FIELDS: &str = "ChildCount,DateCreated,Genres,Studios,ProviderIds";
 /// The fields an artist page asks for, which add the biography.
 const ARTIST_FIELDS: &str = "ChildCount,DateCreated,Overview";
 /// The disc and track order an album is heard in.
@@ -109,6 +113,13 @@ impl Query {
             ("Recursive", "true".to_owned()),
             ("Fields", FIELDS.to_owned()),
         ])
+    }
+
+    /// An artist's albums, newest first. `key` says how the artist is credited on them.
+    fn albums_by(key: &'static str, artist_id: &str) -> Self {
+        Self::kind("MusicAlbum")
+            .with(key, artist_id)
+            .newest("ProductionYear,PremiereDate,SortName")
     }
 
     /// Whatever sits directly under `parent`, such as an album's tracks.
@@ -671,11 +682,18 @@ impl JellyfinClient {
     /// Albums an artist is credited with, by album artist or as a contributor.
     async fn albums_by(&self, key: &'static str, artist_id: &str) -> Result<Vec<Album>> {
         self.all(
-            Query::kind("MusicAlbum")
-                .with(key, artist_id)
-                .with("Fields", ALBUM_FIELDS)
-                .newest("ProductionYear,PremiereDate,SortName"),
+            Query::albums_by(key, artist_id).with("Fields", ALBUM_FIELDS),
             |covers, item| Some(covers.album(item)),
+        )
+        .await
+    }
+
+    /// The albums of an album artist, each with its MusicBrainz release group when its files are
+    /// tagged with one.
+    async fn releases_of(&self, artist_id: &str) -> Result<Vec<(Option<String>, Album)>> {
+        self.all(
+            Query::albums_by("AlbumArtistIds", artist_id).with("Fields", RELEASE_FIELDS),
+            |covers, item| Some((item.release_group(), covers.album(item))),
         )
         .await
     }
@@ -1186,16 +1204,16 @@ impl MusicApi for JellyfinClient {
     }
 
     /// More from the album's artist first, then what the server finds similar, and the
-    /// similar artists beside them.
+    /// similar artists beside them. The other versions of the album come out of the artist's albums.
     async fn album_catalogue(
         &self,
         album_id: &str,
         artist_id: Option<&str>,
     ) -> Result<AlbumCatalogue> {
-        let (more_by, similar_albums, similar) = tokio::join!(
+        let (releases, similar_albums, similar) = tokio::join!(
             async {
                 match artist_id {
-                    Some(artist) => self.albums_by("AlbumArtistIds", artist).await,
+                    Some(artist) => self.releases_of(artist).await,
                     None => Ok(Vec::new()),
                 }
             },
@@ -1207,19 +1225,24 @@ impl MusicApi for JellyfinClient {
                 }
             },
         );
-        if let (Err(error), Err(_)) = (&more_by, &similar_albums) {
+        if let (Err(error), Err(_)) = (&releases, &similar_albums) {
             return Err(anyhow::anyhow!("{error:#}").context("cannot read any recommendations"));
         }
-        let mut seen = HashSet::from([ItemId::provider(album_id)]);
-        let also_like = more_by
-            .unwrap_or_default()
-            .into_iter()
+        let shown = ItemId::provider(album_id);
+        let releases = releases.unwrap_or_default();
+        let versions = versions_of(&releases, &shown);
+        let mut seen: HashSet<ItemId> = versions.iter().map(|album| album.id.clone()).collect();
+        seen.insert(shown);
+        let others = releases
+            .iter()
+            .map(|(_, album)| album.clone())
             .chain(similar_albums.unwrap_or_default())
             .filter(|album| seen.insert(album.id.clone()))
-            .take(SUGGESTIONS)
             .collect();
+        let mut also_like = one_per_group(editions::distinct(others), &releases);
+        also_like.truncate(SUGGESTIONS);
         Ok(AlbumCatalogue {
-            versions: Vec::new(),
+            versions,
             also_like,
             similar: similar.unwrap_or_default(),
         })
@@ -1676,6 +1699,57 @@ pub(crate) fn lost(error: reqwest::Error) -> anyhow::Error {
     anyhow::Error::new(error.without_url()).context("could not reach the jellyfin server")
 }
 
+/// The other versions of the album `id` among an artist's releases, plainest first. Releases of one
+/// MusicBrainz release group are one album whatever they are called, and names tell the rest. Both
+/// are followed from every version found, so each version lists the same others.
+fn versions_of(releases: &[(Option<String>, Album)], id: &ItemId) -> Vec<Album> {
+    let Some(shown) = releases.iter().find(|(_, album)| album.id == *id) else {
+        return Vec::new();
+    };
+    let albums: Vec<_> = releases.iter().map(|(_, album)| album.clone()).collect();
+    let mut found = vec![shown.clone()];
+    let mut next = 0;
+    while let Some((group, album)) = found.get(next).cloned() {
+        next += 1;
+        let named = editions::versions(&albums, &album.id);
+        for release in releases {
+            let grouped = group.is_some() && release.0 == group;
+            let known = found.iter().any(|(_, held)| held.id == release.1.id);
+            if !known && (grouped || named.iter().any(|held| held.id == release.1.id)) {
+                found.push(release.clone());
+            }
+        }
+    }
+    let others = found.into_iter().skip(1).map(|(_, album)| album).collect();
+    editions::merged(&shown.1.name, others, Vec::new())
+}
+
+/// `albums` with one album for each release group known from `releases`. The one with the shortest
+/// name stands for its group, since an edition adds to the name of the album.
+fn one_per_group(mut albums: Vec<Album>, releases: &[(Option<String>, Album)]) -> Vec<Album> {
+    let groups: HashMap<&ItemId, &str> = releases
+        .iter()
+        .filter_map(|(group, album)| Some((&album.id, group.as_deref()?)))
+        .collect();
+    let mut plainest: HashMap<&str, (usize, ItemId)> = HashMap::new();
+    for album in &albums {
+        let Some(&group) = groups.get(&album.id) else {
+            continue;
+        };
+        let length = album.name.chars().count();
+        if plainest.get(group).is_none_or(|(held, _)| length < *held) {
+            plainest.insert(group, (length, album.id.clone()));
+        }
+    }
+    albums.retain(|album| {
+        groups
+            .get(&album.id)
+            .and_then(|group| plainest.get(group))
+            .is_none_or(|(_, id)| *id == album.id)
+    });
+    albums
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -2077,6 +2151,53 @@ mod tests {
             children.query["SortBy"],
             "ParentIndexNumber,IndexNumber,SortName"
         );
+    }
+
+    #[tokio::test]
+    async fn an_album_page_keeps_versions_apart_from_other_albums() {
+        crypto();
+        let mock = Mock::start(|seen| {
+            let found = match seen.query.contains_key("AlbumArtistIds") {
+                true => serde_json::json!([
+                    { "Id": "fwd", "Name": "emails i can't send fwd:", "ProductionYear": 2023,
+                      "ProviderIds": { "MusicBrainzReleaseGroup": "g1" } },
+                    { "Id": "live", "Name": "emails i can't send (Live)", "ProductionYear": 2023,
+                      "ProviderIds": { "MusicBrainzReleaseGroup": "g2" } },
+                    { "Id": "plain", "Name": "emails i can't send", "ProductionYear": 2022,
+                      "ProviderIds": { "MusicBrainzReleaseGroup": "g1" } },
+                    { "Id": "other-deluxe", "Name": "Singular (Deluxe)", "ProductionYear": 2018,
+                      "ProviderIds": {} },
+                    { "Id": "other", "Name": "Singular", "ProductionYear": 2018 },
+                ]),
+                false if seen.path == "/Items/plain/Similar" => serde_json::json!([
+                    { "Id": "live", "Name": "emails i can't send (Live)" },
+                    { "Id": "else", "Name": "Homogenic" },
+                ]),
+                false => serde_json::json!([]),
+            };
+            (200, items(found, 5))
+        })
+        .await;
+
+        let client = mock.client();
+        let plain = client.album_catalogue("plain", Some("a1")).await.unwrap();
+        let requests = mock.seen().len();
+        let fwd = client.album_catalogue("fwd", Some("a1")).await.unwrap();
+
+        let ids = |albums: &[Album]| -> Vec<String> {
+            albums
+                .iter()
+                .map(|album| album.id.as_str().to_owned())
+                .collect()
+        };
+        assert_eq!(ids(&plain.versions), ["fwd", "live"]);
+        assert_eq!(ids(&plain.also_like), ["other", "else"]);
+        assert_eq!(requests, 3);
+        assert_eq!(ids(&fwd.versions), ["plain", "live"]);
+        assert_eq!(ids(&fwd.also_like), ["other"]);
+        let other = client.album_catalogue("other", Some("a1")).await.unwrap();
+        assert_eq!(ids(&other.versions), ["other-deluxe"]);
+        assert_eq!(ids(&other.also_like), ["plain"]);
     }
 
     #[tokio::test]
