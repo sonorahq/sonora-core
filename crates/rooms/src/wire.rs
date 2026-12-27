@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::ops::Deref;
 
-use music::{LONGEST_TRACK, Track, picture, stations};
+use music::{LONGEST_TRACK, Track, fitted, picture, stations};
 use serde::{Deserialize, Serialize};
 
 use crate::room::{UPCOMING, marked, shareable};
@@ -144,6 +144,7 @@ impl Reply {
             _ => (None, None),
         };
         for member in members.into_iter().flatten() {
+            fitted::name(&mut member.name);
             member.image.take_if(|image| !picture::accepts(image));
             member
                 .image
@@ -167,6 +168,7 @@ impl Reply {
             track.duration = music::length(track.duration);
             // no app shares who added a track, and it would carry one more picture
             track.meta.edit(|meta| meta.added_by = None);
+            *track = std::mem::take(track).fitted();
         }
         self
     }

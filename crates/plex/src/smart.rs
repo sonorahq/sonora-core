@@ -236,6 +236,9 @@ fn field_named(name: &str) -> Option<&'static Field> {
     FIELDS.iter().find(|field| field.name == name)
 }
 
+/// How many groups a filter may open inside each other. The rules are read and dropped by recursion.
+const DEEPEST: usize = 32;
+
 /// Reads the filter query into rules. Every `push` opens a group that a `pop` closes, and an
 /// `and` or `or` between two rules says how that group joins them.
 fn rules_of(query: &str) -> Result<SmartRules> {
@@ -249,7 +252,10 @@ fn rules_of(query: &str) -> Result<SmartRules> {
             .last_mut()
             .context("the filter closes a group it never opened")?;
         match key.as_str() {
-            "push" => stack.push(Open::default()),
+            "push" => {
+                anyhow::ensure!(depth <= DEEPEST, "the filter nests its groups too deep");
+                stack.push(Open::default());
+            }
             "pop" => {
                 anyhow::ensure!(depth > 1, "the filter closes a group it never opened");
                 let closed = stack.pop().unwrap_or_default();

@@ -318,6 +318,9 @@ impl Worker {
     }
 }
 
+/// The most devices asked at a time. Anything on the network can announce as many as it likes.
+const MOST_DEVICES: usize = 64;
+
 /// Asks every Cast device that turns up whether it runs YouTube, lists the ones that do, and
 /// takes off the ones that leave.
 async fn discover(shared: Arc<Shared>, mut found: UnboundedReceiver<Seen>) {
@@ -330,10 +333,15 @@ async fn discover(shared: Arc<Shared>, mut found: UnboundedReceiver<Seen>) {
                     continue;
                 }
                 let probe = shared.probes.fetch_add(1, Ordering::Relaxed);
-                match lock(&shared.asked).entry(device.id.clone()) {
+                let mut asked = lock(&shared.asked);
+                if asked.len() >= MOST_DEVICES {
+                    continue;
+                }
+                match asked.entry(device.id.clone()) {
                     Entry::Occupied(_) => continue,
                     Entry::Vacant(entry) => entry.insert(probe),
                 };
+                drop(asked);
                 tokio::spawn(ask(shared.clone(), device, probe));
             }
             Seen::Lost(id) => {

@@ -1519,7 +1519,9 @@ fn song_as(value: &Resource, id: String, root: &str) -> Option<Track> {
             .and_then(|album| album.id.as_str())
             .map(ItemId::provider),
         cover: artwork(attributes, ART).map(Into::into),
-        duration: Duration::from_millis(attributes.duration_in_millis.as_u64().unwrap_or(0)),
+        duration: music::length(Duration::from_millis(
+            attributes.duration_in_millis.as_u64().unwrap_or(0),
+        )),
         added_at: moment(attributes.date_added.as_str()),
         release_date: attributes
             .release_date

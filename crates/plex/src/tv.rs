@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use music::answer::Bounded as _;
 use music::escape;
 use reqwest::header::{ACCEPT, HeaderMap, HeaderName, HeaderValue};
 
@@ -54,7 +55,7 @@ pub async fn create_pin(http: &reqwest::Client, client_id: &str) -> Result<Pin> 
         .context("cannot reach plex.tv")?
         .error_for_status()
         .context("plex.tv refused to start a sign-in")?
-        .json()
+        .json_within()
         .await
         .context("cannot read the plex.tv pin")
 }
@@ -80,7 +81,7 @@ pub async fn claimed(http: &reqwest::Client, client_id: &str, pin: &Pin) -> Resu
         .context("cannot reach plex.tv")?
         .error_for_status()
         .context("plex.tv no longer knows the sign-in")?
-        .json()
+        .json_within()
         .await
         .context("cannot read the plex.tv pin")?;
     Ok(answer.auth_token.filter(|token| !token.is_empty()))
@@ -97,7 +98,7 @@ pub async fn account(http: &reqwest::Client, client_id: &str, token: &str) -> Re
         .context("cannot reach plex.tv")?
         .error_for_status()
         .context("plex.tv refused the account")?
-        .json()
+        .json_within()
         .await
         .context("cannot read the plex.tv account")
 }
@@ -154,7 +155,7 @@ pub async fn servers(
         .context("cannot reach plex.tv")?
         .error_for_status()
         .context("plex.tv refused to list the servers")?
-        .json()
+        .json_within()
         .await
         .context("cannot read the plex.tv servers")?;
     Ok(resources

@@ -344,6 +344,7 @@ impl Covers {
             .into(),
             ..Track::default()
         }
+        .fitted()
     }
 
     /// An album as Sonora shows it. A tag that holds only a year reaches Jellyfin as the first
@@ -386,6 +387,7 @@ impl Covers {
             copyrights: Vec::new(),
             added_at: iso_8601_to_epoch(item.date_created.as_deref()),
         }
+        .fitted()
     }
 
     pub fn artist(&self, item: Item) -> SavedArtist {
@@ -395,6 +397,7 @@ impl Covers {
             name: item.name.unwrap_or_default(),
             added_at: None,
         }
+        .fitted()
     }
 
     pub fn artist_large(&self, item: &Item) -> Option<String> {
@@ -420,6 +423,7 @@ impl Covers {
             modified_at: None,
             read_only: false,
         }
+        .fitted()
     }
 
     pub fn genre(&self, item: Item) -> Genre {

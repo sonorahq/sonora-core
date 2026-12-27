@@ -4,6 +4,7 @@
 //! one, so `state` and `views` depend on the contract and never on a provider.
 
 pub mod ai_lists;
+pub mod answer;
 pub mod calendar;
 pub mod cenc;
 pub mod challenge;
@@ -13,6 +14,7 @@ pub mod credentials;
 pub mod drm;
 pub mod escape;
 pub mod features;
+pub mod fitted;
 pub mod hls;
 mod item_id;
 pub mod link;

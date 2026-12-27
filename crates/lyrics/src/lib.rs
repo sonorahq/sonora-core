@@ -34,6 +34,74 @@ fn fitting(text: &str) -> &str {
     &text[..text.floor_char_boundary(LARGEST_SHEET)]
 }
 
+/// The most lines a sheet keeps, several times what the longest songs have.
+const MOST_LINES: usize = 3_000;
+/// The most bytes of one line, enough for a verse written without a break.
+const LONGEST_LINE: usize = 4_096;
+/// The most bytes of a line timed word by word. A phone draws every letter of such a line as a piece of
+/// its own.
+const LONGEST_TIMED: usize = 1_500;
+/// The most voices beside the lead of one line.
+const MOST_LANES: usize = 8;
+
+/// Cuts a sheet to what a song can have, since every line of it is measured before the first one is
+/// drawn. A line too long to time loses the times of its words.
+fn fit(lyrics: &mut Lyrics) {
+    match lyrics {
+        Lyrics::Plain { text, .. } => {
+            let fits = |text: &str| {
+                text.lines().count() <= MOST_LINES
+                    && text.lines().all(|line| line.len() <= LONGEST_LINE)
+            };
+            if !fits(text) {
+                *text = text
+                    .lines()
+                    .take(MOST_LINES)
+                    .map(|line| &line[..line.floor_char_boundary(LONGEST_LINE)])
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+        }
+        Lyrics::Synced { lines } => {
+            let short = |text: &str, words: &Option<Vec<LyricsWord>>| match words {
+                Some(_) => text.len() <= LONGEST_TIMED,
+                None => text.len() <= LONGEST_LINE,
+            };
+            let fits = |line: &LyricsLine| {
+                short(&line.text, &line.words)
+                    && line.secondary.len() <= MOST_LANES
+                    && line
+                        .secondary
+                        .iter()
+                        .all(|lane| short(&lane.text, &lane.words))
+            };
+            if lines.len() <= MOST_LINES && lines.iter().all(fits) {
+                return;
+            }
+            let cut = |text: &mut String, words: &mut Option<Vec<LyricsWord>>| {
+                if !short(text, words) {
+                    text.truncate(text.floor_char_boundary(LONGEST_LINE));
+                    *words = None;
+                }
+            };
+            *lines = lines
+                .iter()
+                .take(MOST_LINES)
+                .cloned()
+                .map(|mut line| {
+                    cut(&mut line.text, &mut line.words);
+                    line.secondary.truncate(MOST_LANES);
+                    for lane in &mut line.secondary {
+                        cut(&mut lane.text, &mut lane.words);
+                    }
+                    line
+                })
+                .collect::<Vec<_>>()
+                .into();
+        }
+    }
+}
+
 /// The provider that reads a local file's own tags.
 pub const LOCAL: &str = "Local";
 
@@ -131,7 +199,8 @@ pub fn rank_with_priority(
     let mut scored: Vec<(u8, usize, i64, LyricsHit)> = hits
         .into_iter()
         .filter(|hit| eligible(query, hit))
-        .map(|hit| {
+        .map(|mut hit| {
+            fit(&mut hit.lyrics);
             (
                 grade(query, &hit.lyrics, worded_first),
                 position(hit.source),
@@ -857,5 +926,29 @@ mod tests {
         assert_eq!(active_word(&words, Duration::from_millis(100)), Some(0));
         assert_eq!(active_word(&words, Duration::from_millis(500)), Some(1));
         assert_eq!(active_word(&words, Duration::from_millis(2000)), None);
+    }
+
+    /// Every line is measured before the first is drawn, and some take minutes.
+    #[test]
+    fn a_sheet_keeps_what_a_song_can_have() {
+        let long = "e\u{301}".repeat(100_000);
+        let mut plain = Lyrics::Plain {
+            text: format!("{long}\n{}", "la\n".repeat(100_000)),
+            romanized: None,
+        };
+        fit(&mut plain);
+        let text = plain.text();
+        assert_eq!(text.lines().count(), MOST_LINES);
+        assert!(text.lines().all(|line| line.len() <= LONGEST_LINE));
+
+        let mut synced = Lyrics::Synced {
+            lines: vec![line(0, 1, &long); 10_000].into(),
+        };
+        fit(&mut synced);
+        let Lyrics::Synced { lines } = synced else {
+            panic!("still synced");
+        };
+        assert_eq!(lines.len(), MOST_LINES);
+        assert!(lines.iter().all(|line| line.text.len() <= LONGEST_LINE));
     }
 }

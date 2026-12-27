@@ -66,6 +66,7 @@ pub fn track(song: Child, cover: Option<String>) -> Track {
         .into(),
         ..Track::default()
     }
+    .fitted()
 }
 
 /// Everyone an OpenSubsonic server credits on a song beyond its artists, such as composers,
@@ -148,6 +149,7 @@ pub fn album(source: AlbumId3, cover: Option<String>, cover_large: Option<String
         copyrights: Vec::new(),
         added_at: iso_8601_to_epoch(source.created.as_deref()),
     }
+    .fitted()
 }
 
 /// The record labels an OpenSubsonic server lists for an album, joined into one credit. A
@@ -205,6 +207,7 @@ pub fn playlist(
         modified_at: None,
         read_only: false,
     }
+    .fitted()
 }
 
 pub fn saved_artist(source: &ArtistId3, cover: Option<String>) -> SavedArtist {
@@ -214,6 +217,7 @@ pub fn saved_artist(source: &ArtistId3, cover: Option<String>) -> SavedArtist {
         cover,
         added_at: None,
     }
+    .fitted()
 }
 
 pub fn profile(username: String) -> UserProfile {

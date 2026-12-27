@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
+use music::answer::Bounded as _;
 use music::features::{
     ArtistBios, CollectionRadio, Downloads, Keeps, PlainDownloads, Playcounts, PlaylistCovers,
     PlaylistOrder, PlaylistVisibility, Profiles, Radio, Transcodes,
@@ -366,7 +367,7 @@ async fn quick_connect(
         .send()
         .await
         .map_err(client::lost)?
-        .json()
+        .json_within()
         .await
         .unwrap_or(false);
     if !enabled {
@@ -380,7 +381,7 @@ async fn quick_connect(
         .map_err(client::lost)?
         .error_for_status()
         .context("the jellyfin server refused to start quick connect")?
-        .json()
+        .json_within()
         .await
         .context("cannot read the quick connect code")?;
     let shown = server.split_once("://").map_or(server, |(_, rest)| rest);
@@ -401,7 +402,7 @@ async fn quick_connect(
                 .map_err(client::lost)?
                 .error_for_status()
                 .context("the jellyfin server forgot the quick connect code")?
-                .json()
+                .json_within()
                 .await
                 .context("cannot read the quick connect state")?;
             if state.authenticated {
@@ -423,7 +424,7 @@ async fn quick_connect(
         .map_err(client::lost)?
         .error_for_status()
         .context("the jellyfin server refused the approved quick connect code")?
-        .json()
+        .json_within()
         .await
         .context("the quick connect sign-in answered something other than an account")?;
     client::account(server, answer, "", device_id)

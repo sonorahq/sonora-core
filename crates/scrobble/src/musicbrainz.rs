@@ -1,6 +1,7 @@
 //! Finding a listen in MusicBrainz, for the services whose records link a play to its recording,
 //! release and artist there.
 
+use music::answer::Bounded as _;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -310,7 +311,7 @@ async fn ask<T: DeserializeOwned>(url: &str, query: &[(&str, &str)]) -> Result<T
         return answer
             .error_for_status()
             .context("musicbrainz refused the request")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the musicbrainz answer");
     }

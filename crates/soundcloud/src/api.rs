@@ -1577,27 +1577,47 @@ fn albums(page: &Value) -> Vec<Album> {
 /// An artist's sets as releases, less a set that shares its title with another and whose songs
 /// the others hold all of, as a bonus disc filed under the album's own name is.
 fn releases(sets: &[Value]) -> Vec<Album> {
-    let songs = |set: &Value| -> Vec<String> {
+    let songs = |set: &Value| -> HashSet<String> {
         wire::rows(&set["tracks"])
             .iter()
             .filter_map(|track| wire::id(&track["id"]))
             .collect()
     };
-    let title = |set: &Value| wire::text(set, "title").map(wire::plain);
+    let held: Vec<(Option<String>, HashSet<String>)> = sets
+        .iter()
+        .map(|set| {
+            let title = wire::text(set, "title").map(wire::plain);
+            (title, songs(set))
+        })
+        .collect();
+    // how many of the sets still kept go by each title, and how many hold each song
+    let mut titles: HashMap<&str, usize> = HashMap::new();
+    let mut holders: HashMap<&str, usize> = HashMap::new();
+    for (title, songs) in &held {
+        if let Some(title) = title {
+            *titles.entry(title).or_default() += 1;
+        }
+        for song in songs {
+            *holders.entry(song).or_default() += 1;
+        }
+    }
     let mut kept = vec![true; sets.len()];
-    for (at, set) in sets.iter().enumerate() {
-        let others = || {
-            sets.iter()
-                .enumerate()
-                .filter(|(other, _)| *other != at && kept[*other])
-                .map(|(_, other)| other)
-        };
-        let named = title(set);
-        let twin = named.is_some() && others().any(|other| title(other) == named);
-        let held: HashSet<String> = others().flat_map(songs).collect();
-        let mine = songs(set);
-        if twin && !mine.is_empty() && mine.iter().all(|song| held.contains(song)) {
-            kept[at] = false;
+    for (at, (title, songs)) in held.iter().enumerate() {
+        let twin = title
+            .as_deref()
+            .is_some_and(|title| titles.get(title).is_some_and(|sets| *sets > 1));
+        let elsewhere = |song: &String| holders.get(song.as_str()).is_some_and(|sets| *sets > 1);
+        if !twin || songs.is_empty() || !songs.iter().all(elsewhere) {
+            continue;
+        }
+        kept[at] = false;
+        if let Some(sets) = title.as_deref().and_then(|title| titles.get_mut(title)) {
+            *sets -= 1;
+        }
+        for song in songs {
+            if let Some(sets) = holders.get_mut(song.as_str()) {
+                *sets -= 1;
+            }
         }
     }
     sets.iter()

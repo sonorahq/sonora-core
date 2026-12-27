@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use lyrics::{lrc, ttml};
+use music::answer::Bounded as _;
 use music::{
     Isrc, Lyrics, LyricsAttribution, LyricsHit, LyricsProvider, LyricsQuery, LyricsSubmitter,
 };
@@ -59,7 +60,7 @@ impl Unison {
             anyhow::bail!("unison answered with status {status}");
         }
         let found: Found = response
-            .json()
+            .json_within()
             .await
             .context("cannot read the unison response")?;
         Ok(found

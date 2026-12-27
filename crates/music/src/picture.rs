@@ -169,21 +169,9 @@ pub async fn get(address: &str, timeout: Duration) -> Result<Vec<u8>> {
 /// [`PATIENCE`]. A connection lost on the way is a `reqwest::Error` at the root of the error, without
 /// the address.
 pub async fn read(answer: Response) -> Result<Vec<u8>> {
-    tokio::time::timeout(PATIENCE, within(answer, LARGEST))
+    tokio::time::timeout(PATIENCE, crate::answer::within(answer, LARGEST))
         .await
         .context("the picture did not arrive in time")?
-}
-
-/// The body of `answer` when it takes at most `most` bytes, whatever length it announces.
-async fn within(mut answer: Response, most: usize) -> Result<Vec<u8>> {
-    let mut body = Vec::new();
-    while let Some(chunk) = answer.chunk().await.map_err(reqwest::Error::without_url)? {
-        if body.len() + chunk.len() > most {
-            bail!("the picture is too large");
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
 }
 
 /// Sends `request`, checking every address on the way. Only a GET or HEAD follows redirects. A failed
@@ -490,8 +478,11 @@ mod tests {
             let url = format!("http://127.0.0.1:{port}/");
             OPEN.as_ref().unwrap().get(url).send().await.unwrap()
         };
-        assert_eq!(within(ask().await, 5).await.unwrap(), b"image");
-        assert!(within(ask().await, 4).await.is_err());
+        assert_eq!(
+            crate::answer::within(ask().await, 5).await.unwrap(),
+            b"image"
+        );
+        assert!(crate::answer::within(ask().await, 4).await.is_err());
     }
 
     #[test]

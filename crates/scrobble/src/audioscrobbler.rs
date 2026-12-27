@@ -5,6 +5,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
 use md5::{Digest, Md5};
+use music::answer::Bounded as _;
 use music::escape;
 use percent_encoding::percent_decode_str;
 use serde::Deserialize;
@@ -322,7 +323,7 @@ async fn post(endpoint: &str, secret: &str, mut form: Vec<(String, String)>) -> 
         .send()
         .await
         .context("cannot reach the scrobbling service")?
-        .json()
+        .json_within()
         .await
         .context("cannot read the scrobbling answer")?;
 

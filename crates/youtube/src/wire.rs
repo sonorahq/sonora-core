@@ -48,7 +48,7 @@ pub fn track(source: ytmusic::Track) -> Track {
             .and_then(|album| album.id)
             .map(ItemId::provider),
         cover: cover(&source.thumbnails).map(Into::into),
-        duration: source.duration.unwrap_or(Duration::ZERO),
+        duration: music::length(source.duration.unwrap_or(Duration::ZERO)),
         added_at: None,
         popularity: 0,
         explicit: source.explicit,

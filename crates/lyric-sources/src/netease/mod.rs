@@ -3,6 +3,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use lyrics::lrc;
+use music::answer::Bounded as _;
 use music::{Lyrics, LyricsHit, LyricsLine, LyricsProvider, LyricsQuery, LyricsWord, Voice};
 use serde::Deserialize;
 use tokio::task::JoinSet;
@@ -46,7 +47,7 @@ impl NetEase {
             anyhow::bail!("netease answered with status {status}");
         }
         response
-            .json()
+            .json_within()
             .await
             .context("cannot read the netease lyric response")
     }
@@ -133,7 +134,7 @@ impl LyricsProvider for NetEase {
             anyhow::bail!("netease answered with status {status}");
         }
         let answer: SearchAnswer = response
-            .json()
+            .json_within()
             .await
             .context("cannot read the netease search response")?;
         let songs = answer.result.map(|result| result.songs).unwrap_or_default();

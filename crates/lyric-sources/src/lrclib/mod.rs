@@ -3,6 +3,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use lyrics::lrc;
+use music::answer::Bounded as _;
 use music::{Lyrics, LyricsHit, LyricsLine, LyricsProvider, LyricsQuery, LyricsWord, Voice};
 use serde::Deserialize;
 
@@ -103,7 +104,7 @@ impl LyricsProvider for LrcLib {
             anyhow::bail!("lrclib answered with status {status}");
         }
         let found: Vec<Found> = response
-            .json()
+            .json_within()
             .await
             .context("cannot read the lrclib response")?;
         // a search lists other songs by the artist too, whose sheets the lookup would drop, so

@@ -381,7 +381,9 @@ pub(super) fn track_from(uri: &str, track: &TrackMessage) -> Track {
             .and_then(|album| base62(album.gid()))
             .map(ItemId::provider),
         cover: track.album.as_ref().and_then(cover_url).map(Into::into),
-        duration: Duration::from_millis(track.duration_ms.unwrap_or_default().max(0) as u64),
+        duration: music::length(Duration::from_millis(
+            track.duration_ms.unwrap_or_default().max(0) as u64,
+        )),
         added_at: None,
         release_date: track
             .album

@@ -437,7 +437,9 @@ pub fn track(value: &Value) -> Option<Track> {
         cover: cover(&album, 300)
             .or_else(|| cover(value, 300))
             .map(Into::into),
-        duration: Duration::from_secs(number(value, &["DURATION", "duration"]).unwrap_or(0)),
+        duration: music::length(Duration::from_secs(
+            number(value, &["DURATION", "duration"]).unwrap_or(0),
+        )),
         added_at: when(value, &["ADDED_AT", "time_add", "DATE_ADD"]),
         release_date: text(value, &["PHYSICAL_RELEASE_DATE", "release_date"])
             .or_else(|| text(&album, &["release_date"]))

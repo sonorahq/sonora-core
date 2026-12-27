@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
+use music::answer::Bounded as _;
 use music::features::{
     ArtistBios, CollectionRadio, Downloads, Keeps, PlainDownloads, Playcounts, PlaylistOrder,
     Profiles, Radio, SmartPlaylists,
@@ -74,6 +75,7 @@ impl PlexProvider {
     ) -> Result<ProviderSession> {
         let http = reqwest::Client::builder()
             .https_only(true)
+            .redirect(music::link::same_host())
             .build()
             .context("cannot build the plex http client")?;
         let client_id = auth::client_id()?;
@@ -161,7 +163,7 @@ impl PlexProvider {
             .context("cannot reach the plex server")?
             .error_for_status()
             .context("the plex server refused to list its libraries")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the plex libraries")?;
         let mut music: Vec<Section> = listed

@@ -242,7 +242,7 @@ pub fn track(wrapper: &Value) -> Option<Track> {
         album_artist: Default::default(),
         album_id: album.get("id").and_then(self::id).map(ItemId::provider),
         cover: image(text(album, "cover"), COVER).map(Into::into),
-        duration: Duration::from_secs(number(value, "duration").unwrap_or(0)),
+        duration: music::length(Duration::from_secs(number(value, "duration").unwrap_or(0))),
         added_at: added(wrapper),
         release_date: text(album, "releaseDate").and_then(music::ReleaseDate::parse),
         popularity: count(value, "popularity").unwrap_or(0),

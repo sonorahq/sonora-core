@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use engine::Loudness;
 use futures::{StreamExt as _, stream};
 use music::Library;
+use music::answer::{Bounded as _, MOST_ENTRIES};
 use music::cover::{self, CoverLimits};
 use music::escape;
 use music::features::{
@@ -394,7 +395,7 @@ impl SubsonicClient {
             .get_or_init(|| async {
                 let url = format!("{}/rest/ping?{}", self.server, self.signed);
                 let answer: serde_json::Value = match self.http.get(url).send().await {
-                    Ok(response) => response.json().await.unwrap_or_default(),
+                    Ok(response) => response.json_within().await.unwrap_or_default(),
                     Err(error) => {
                         // the address signs the listener in, so it stays out of the log
                         let error = error.without_url();
@@ -471,7 +472,7 @@ impl SubsonicClient {
             .ok()?
             .error_for_status()
             .ok()?;
-        let listed: Vec<serde_json::Value> = response.json().await.ok()?;
+        let listed: Vec<serde_json::Value> = response.json_within().await.ok()?;
         let now = jiff::Timestamp::now();
         let kept = listed
             .iter()
@@ -520,7 +521,7 @@ impl SubsonicClient {
             .context("cannot reach navidrome's sign-in")?
             .error_for_status()
             .context("navidrome refused the sign-in")?
-            .json()
+            .json_within()
             .await
             .context("navidrome's sign-in answered no json")?;
         let token = answer["token"]
@@ -700,7 +701,7 @@ impl SubsonicClient {
             .await?
             .error_for_status()
             .context("navidrome refused the song lookup")?
-            .json()
+            .json_within()
             .await
             .context("navidrome answered the song lookup with no json")?;
         Ok(songs
@@ -762,7 +763,7 @@ impl SubsonicClient {
     /// read-only, and an unprocessable body rules the server could not read.
     async fn playlist_refusal(response: reqwest::Response) -> anyhow::Error {
         let status = response.status();
-        let reason = response.text().await.unwrap_or_default();
+        let reason = response.text_within().await.unwrap_or_default();
         let reason = reason.trim();
         let detail = match reason.is_empty() {
             true => String::new(),
@@ -869,9 +870,8 @@ impl SubsonicClient {
             .error_for_status()
             .map_err(reqwest::Error::without_url)
             .context("the server refused the new order")?
-            .json()
+            .json_within()
             .await
-            .map_err(reqwest::Error::without_url)
             .context("the new order answered no json")?;
         let response = &answer["subsonic-response"];
         if response["status"].as_str() != Some("ok") {
@@ -1308,6 +1308,7 @@ impl MusicApi for SubsonicClient {
     /// Every song on the server. An empty `search3` query lists the whole library on
     /// OpenSubsonic servers, a page at a time.
     async fn all_tracks(&self) -> Result<Vec<Track>> {
+        let mut paged = Paged::default();
         let mut tracks = Vec::new();
         let mut offset = 0i32;
         loop {
@@ -1327,8 +1328,17 @@ impl MusicApi for SubsonicClient {
                 .map_err(bare)
                 .context("cannot load the songs")?;
             let fetched = page.song.len();
-            tracks.extend(page.song.into_iter().map(|song| self.song(song)));
-            if fetched < LIBRARY_PAGE as usize {
+            let ids: Vec<String> = page.song.iter().map(|song| song.id.clone()).collect();
+            let (fresh, turn) = paged.absorb(&ids);
+            tracks.extend(
+                page.song
+                    .into_iter()
+                    .zip(fresh)
+                    .filter(|(_, fresh)| *fresh)
+                    .map(|(song, _)| self.song(song)),
+            );
+            let ended = fetched < LIBRARY_PAGE as usize || !matches!(turn, Turn::More);
+            if ended || tracks.len() >= MOST_ENTRIES {
                 break;
             }
             offset += fetched as i32;
@@ -1532,6 +1542,7 @@ impl MusicApi for SubsonicClient {
     }
 
     async fn all_albums(&self) -> Result<Vec<Album>> {
+        let mut paged = Paged::default();
         let mut albums = Vec::new();
         let mut offset = 0i32;
         loop {
@@ -1545,8 +1556,15 @@ impl MusicApi for SubsonicClient {
                 .map_err(bare)
                 .context("cannot load the albums")?;
             let fetched = page.len();
-            albums.extend(page.into_iter().map(|album| self.convert_album(album)));
-            if fetched == 0 {
+            let ids: Vec<String> = page.iter().map(|album| album.id.clone()).collect();
+            let (fresh, turn) = paged.absorb(&ids);
+            albums.extend(
+                page.into_iter()
+                    .zip(fresh)
+                    .filter(|(_, fresh)| *fresh)
+                    .map(|(album, _)| self.convert_album(album)),
+            );
+            if !matches!(turn, Turn::More) || albums.len() >= MOST_ENTRIES {
                 break;
             }
             offset += fetched as i32;
@@ -2025,7 +2043,7 @@ impl PlaylistCovers for SubsonicClient {
             .await?;
         let status = response.status();
         if !status.is_success() {
-            let reason = response.text().await.unwrap_or_default();
+            let reason = response.text_within().await.unwrap_or_default();
             anyhow::bail!(
                 "navidrome refused the cover with {status}: {}",
                 reason.trim()
@@ -2054,7 +2072,7 @@ impl SmartPlaylists for SubsonicClient {
             return Err(Self::playlist_refusal(response).await);
         }
         let value: serde_json::Value = response
-            .json()
+            .json_within()
             .await
             .context("navidrome answered no json for the playlist")?;
         Ok(self.read_smart_playlist(&value)?)
@@ -2081,7 +2099,7 @@ impl SmartPlaylists for SubsonicClient {
             return Err(Self::playlist_refusal(response).await);
         }
         let value: serde_json::Value = response
-            .json()
+            .json_within()
             .await
             .context("navidrome answered no json for the new playlist")?;
         value["id"]
@@ -2118,7 +2136,7 @@ impl SmartPlaylists for SubsonicClient {
             return Err(Self::playlist_refusal(response).await);
         }
         let value: serde_json::Value = response
-            .json()
+            .json_within()
             .await
             .context("navidrome answered no json for the saved playlist")?;
         Ok(self.read_smart_playlist(&value)?)
@@ -2368,9 +2386,8 @@ impl SubsonicClient {
             .error_for_status()
             .map_err(reqwest::Error::without_url)
             .with_context(|| format!("the server refused the genre {genre_id}"))?
-            .json()
+            .json_within()
             .await
-            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("the genre {genre_id} answered no json"))?;
         let response = &answer["subsonic-response"];
         if response["status"].as_str() != Some("ok") {

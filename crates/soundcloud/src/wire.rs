@@ -577,7 +577,9 @@ fn count(value: &Value) -> u32 {
 
 /// A length in milliseconds.
 fn millis(value: &Value, key: &str) -> Option<Duration> {
-    value[key].as_u64().map(Duration::from_millis)
+    value[key]
+        .as_u64()
+        .map(|millis| music::length(Duration::from_millis(millis)))
 }
 
 /// A string field worth showing: present and not blank.
@@ -691,23 +693,26 @@ fn artist_names(credited: &str) -> Vec<String> {
     names
 }
 
-/// A name with the artists it features split off, as in "Drake feat. Rihanna".
+/// A name with the artists it features split off, as in "Drake feat. Rihanna". The marks past
+/// `MOST_FEATURED` stay in the last name, since an uploader can write as many as fit.
 fn featured(part: &str) -> Vec<&str> {
+    const MOST_FEATURED: usize = 50;
     const MARKS: [&str; 4] = [" feat. ", " ft. ", " featuring ", " feat "];
     // an ascii lowercase copy keeps every byte where it was
     let lower = part.to_ascii_lowercase();
-    let cut = MARKS
-        .iter()
-        .filter_map(|mark| lower.find(mark).map(|at| (at, mark.len())))
-        .min_by_key(|(at, _)| *at);
-    match cut {
-        Some((at, len)) => {
-            let mut names = vec![&part[..at]];
-            names.extend(featured(&part[at + len..]));
-            names
-        }
-        _ => vec![part],
+    let mut names = Vec::new();
+    let mut from = 0;
+    while names.len() < MOST_FEATURED
+        && let Some((at, len)) = MARKS
+            .iter()
+            .filter_map(|mark| lower[from..].find(mark).map(|at| (at, mark.len())))
+            .min_by_key(|(at, _)| *at)
+    {
+        names.push(&part[from..from + at]);
+        from += at + len;
     }
+    names.push(&part[from..]);
+    names
 }
 
 /// Whether two names are the same artist, whatever their case and punctuation.

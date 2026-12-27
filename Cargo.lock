@@ -2576,7 +2576,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 [[package]]
 name = "opensubsonic"
 version = "0.7.0"
-source = "git+https://github.com/sonorahq/opensubsonic-rs?rev=4033840b99116569af71ee5868f5ecc37e22c076#4033840b99116569af71ee5868f5ecc37e22c076"
+source = "git+https://github.com/sonorahq/opensubsonic-rs?rev=cde9bfc9af236aadf88cc65dceb50b6dab743209#cde9bfc9af236aadf88cc65dceb50b6dab743209"
 dependencies = [
  "bytes",
  "futures-util",
@@ -3256,7 +3256,7 @@ dependencies = [
 [[package]]
 name = "rodio"
 version = "0.22.2"
-source = "git+https://github.com/sonorahq/rodio?rev=6af0170e8d9792a5ff1681087644bcc5eb544f2b#6af0170e8d9792a5ff1681087644bcc5eb544f2b"
+source = "git+https://github.com/sonorahq/rodio?rev=848090ade045ac8603a16aff289344e07276a7a3#848090ade045ac8603a16aff289344e07276a7a3"
 dependencies = [
  "atomic_float",
  "cpal",
@@ -5427,7 +5427,7 @@ dependencies = [
 [[package]]
 name = "ytmusic"
 version = "0.1.0"
-source = "git+https://github.com/sonorahq/ytmusic-rs?rev=ac918c0ce4e6c6f3e6706ee08116c239218171fb#ac918c0ce4e6c6f3e6706ee08116c239218171fb"
+source = "git+https://github.com/sonorahq/ytmusic-rs?rev=8618354f3bf238637fba8a536d4aef84158b1c03#8618354f3bf238637fba8a536d4aef84158b1c03"
 dependencies = [
  "anyhow",
  "async-trait",

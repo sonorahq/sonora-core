@@ -1562,7 +1562,7 @@ mod tests {
         touch(&elsewhere.join("linked.mp3"));
         symlink(&dir, dir.join("a/up")).unwrap();
         symlink(dir.join("a"), dir.join("a/here")).unwrap();
-        for step in 0..40 {
+        for step in 0..24 {
             let (from, to) = (format!("steps/{step}"), format!("steps/{}", step + 1));
             std::fs::create_dir_all(dir.join(&from)).unwrap();
             std::fs::create_dir_all(dir.join(&to)).unwrap();

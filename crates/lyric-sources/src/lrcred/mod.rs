@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use lyrics::ttml;
+use music::answer::Bounded as _;
 use music::{Isrc, LyricsHit, LyricsProvider, LyricsQuery};
 
 const SOURCE: &str = lyrics::LRC_RED;
@@ -98,7 +99,7 @@ impl LrcRed {
             anyhow::bail!("the apple lyrics catalogue answered with status {status}");
         }
         let found: Found = response
-            .json()
+            .json_within()
             .await
             .context("cannot read the apple lyrics catalogue response")?;
         Ok(found.results)
@@ -120,7 +121,7 @@ impl LrcRed {
             anyhow::bail!("the apple lyrics sheet answered with status {status}");
         }
         response
-            .text()
+            .text_within()
             .await
             .context("cannot read the apple lyrics sheet")
     }

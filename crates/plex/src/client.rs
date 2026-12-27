@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use engine::Loudness;
+use music::answer::{Bounded as _, MOST_ENTRIES};
 use music::features::{CollectionRadio, PlaylistOrder, Radio, SmartPlaylists};
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, ArtistRef, Genre,
@@ -238,7 +239,7 @@ impl PlexClient {
         let envelope: Envelope = self
             .request(Method::GET, path, query)
             .await?
-            .json()
+            .json_within()
             .await
             .with_context(|| format!("cannot read the plex answer for {path}"))?;
         Ok(envelope.container)
@@ -280,7 +281,8 @@ impl PlexClient {
             let fetched = page.metadata.len();
             let total = page.total_size;
             items.extend(page.metadata);
-            if fetched == 0 || total.is_some_and(|total| items.len() >= total) {
+            let ended = fetched == 0 || total.is_some_and(|total| items.len() >= total);
+            if ended || items.len() >= MOST_ENTRIES {
                 return Ok(items);
             }
         }
@@ -322,7 +324,8 @@ impl PlexClient {
                     return;
                 }
                 start += fetched;
-                if fetched == 0 || total.is_some_and(|total| start >= total) {
+                let ended = fetched == 0 || total.is_some_and(|total| start >= total);
+                if ended || start >= MOST_ENTRIES {
                     return;
                 }
             }
@@ -416,6 +419,7 @@ impl PlexClient {
             .into(),
             ..Default::default()
         }
+        .fitted()
     }
 
     pub(crate) fn album(&self, item: Item) -> Album {
@@ -459,6 +463,7 @@ impl PlexClient {
             copyrights: Vec::new(),
             added_at: item.added_at,
         }
+        .fitted()
     }
 
     pub(crate) fn artist_card(&self, item: Item) -> SavedArtist {
@@ -468,6 +473,7 @@ impl PlexClient {
             name: item.title,
             added_at: item.added_at,
         }
+        .fitted()
     }
 
     fn playlist_card(&self, item: Item) -> Playlist {
@@ -488,6 +494,7 @@ impl PlexClient {
             modified_at: item.updated_at,
             read_only: item.smart || item.content.is_some(),
         }
+        .fitted()
     }
 
     /// Sets how the listener rates an item. Five stars is a favorite, and `-1` takes a rating
@@ -764,7 +771,7 @@ impl PlexClient {
                 ANY,
             )
             .await?
-            .text()
+            .text_within()
             .await
             .context("cannot read the lyrics")?;
         Ok(Some(text))
@@ -1021,7 +1028,7 @@ impl MusicApi for PlexClient {
             )
             .await
             .context("cannot create the playlist")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the new playlist")?;
         let id = created
@@ -1585,7 +1592,7 @@ impl SmartPlaylists for PlexClient {
             )
             .await
             .context("cannot create the smart playlist")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the new smart playlist")?;
         created
