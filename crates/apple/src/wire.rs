@@ -1183,8 +1183,8 @@ pub fn station(value: &Resource) -> Option<music::Station> {
     })
 }
 
-/// One playlist of the library. Its catalog copy names whoever shared it, and a playlist without
-/// one is `listener`'s own.
+/// One playlist of the library. Its catalog copy names whoever shared it. Without one it is
+/// `listener`'s own when they can edit it, and nobody is named when they cannot.
 pub fn library_playlist(value: &Resource, listener: &Contributor) -> Option<Playlist> {
     let id = value.id.as_str()?;
     let attributes = value.attributes.as_ref()?;
@@ -1193,14 +1193,18 @@ pub fn library_playlist(value: &Resource, listener: &Contributor) -> Option<Play
         let handle = text(&attributes.curator_social_handle).unwrap_or_default();
         Some((text(&attributes.curator_name)?, handle))
     });
-    let (owner, owner_id) = shared.unwrap_or_else(|| (listener.name.clone(), listener.id.clone()));
+    let owned = attributes.can_edit.as_bool().unwrap_or(false);
+    let (owner, owner_id) = shared.unwrap_or_else(|| match owned {
+        true => (listener.name.clone(), listener.id.clone()),
+        false => Default::default(),
+    });
     Some(Playlist {
         revision: None,
         id: ItemId::provider(id),
         name: text(&attributes.name)?,
         owner,
         owner_id,
-        owned: attributes.can_edit.as_bool().unwrap_or(false),
+        owned,
         collaborative: attributes.has_collaboration.as_bool().unwrap_or(false),
         blend: false,
         public: attributes.is_public.as_bool().unwrap_or(false),

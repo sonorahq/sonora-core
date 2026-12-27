@@ -10,8 +10,7 @@ use async_trait::async_trait;
 use futures::StreamExt as _;
 use music::features::{AccountFollows, Circles, Profiles};
 use music::{
-    Circle, Contributor, Follower, GenreItem, ItemId, Pages, SHELF, UserDetail, UserShelf,
-    UserShelfKind,
+    Circle, Contributor, Follower, GenreItem, ItemId, Pages, UserDetail, UserShelf, UserShelfKind,
 };
 use serde_json::Value;
 
@@ -41,9 +40,9 @@ impl Profiles for SoundCloudClient {
         wire::person(&user).context("soundcloud answered without the account")
     }
 
+    /// Every account has an artist page, under the same id.
     async fn artist_page(&self, user_id: &str) -> Result<Option<ItemId>> {
-        let user = self.raw_user(numeric(user_id)?).await?;
-        Ok(wire::account(&user).and_then(|page| page.artist))
+        Ok(Some(ItemId::provider(numeric(user_id)?)))
     }
 }
 
@@ -126,12 +125,8 @@ impl SoundCloudClient {
     }
 
     async fn user_shelf(&self, kind: UserShelfKind, path: String, read: Read) -> Option<UserShelf> {
-        let most = match kind {
-            UserShelfKind::Playlists => UserShelf::PLAYLISTS,
-            _ => SHELF,
-        };
         match self
-            .first(&path, most, |page| read(page, self.user()))
+            .first(&path, kind.most(), |page| read(page, self.user()))
             .await
         {
             Ok(items) => UserShelf::of(kind, items, identity),

@@ -428,9 +428,10 @@ pub trait Profiles: Send + Sync {
         Ok(self.user(user_id).await?.who)
     }
 
-    /// [`UserDetail::artist`] alone, for a link to an account opened where only music can be.
-    async fn artist_page(&self, user_id: &str) -> Result<Option<ItemId>> {
-        Ok(self.user(user_id).await?.artist)
+    /// The artist page that stands for `user_id` where only music can be opened, as in a search
+    /// or the queue. A provider whose accounts are never artists leaves the default.
+    async fn artist_page(&self, _user_id: &str) -> Result<Option<ItemId>> {
+        Ok(None)
     }
 }
 

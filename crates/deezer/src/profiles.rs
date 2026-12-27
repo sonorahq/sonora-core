@@ -68,13 +68,13 @@ impl Profiles for DeezerClient {
             UserShelf::of(UserShelfKind::Playlists, made, GenreItem::Playlist),
             UserShelf::of(UserShelfKind::SavedPlaylists, saved, GenreItem::Playlist),
             UserShelf::of(
-                UserShelfKind::Albums,
-                read(&albums, wire::album),
+                UserShelfKind::TopAlbums,
+                read(wire::rows(&home["top_album"]), wire::album),
                 GenreItem::Album,
             ),
             UserShelf::of(
-                UserShelfKind::TopAlbums,
-                read(wire::rows(&home["top_album"]), wire::album),
+                UserShelfKind::Albums,
+                read(&albums, wire::album),
                 GenreItem::Album,
             ),
             UserShelf::of(
@@ -197,15 +197,26 @@ impl DeezerClient {
         }
     }
 
-    /// The songs an account liked last, read from the playlist that holds them as the web player
-    /// does. The tab for them comes back empty for some accounts that have plenty.
+    /// The songs an account liked last, the newest first. They are the end of the playlist that
+    /// holds them, since the tab for them comes back empty for some accounts that have plenty.
     async fn loved(&self, user: &Value) -> Vec<Value> {
         let Some(playlist_id) = wire::id(&user["LOVEDTRACKS_ID"]) else {
             return Vec::new();
         };
-        let input = json!({ "playlist_id": playlist_id, "start": 0, "nb": SHELF });
-        match self.gw("playlist.getSongs", input).await {
-            Ok(songs) => wire::rows(&songs).to_vec(),
+        let from = async |start: usize| {
+            let input = json!({ "playlist_id": playlist_id, "start": start, "nb": SHELF });
+            self.gw("playlist.getSongs", input).await
+        };
+        let songs = async {
+            let first = from(0).await?;
+            let total = wire::number(&first, &["total"]).unwrap_or(0) as usize;
+            match total > SHELF {
+                true => from(total - SHELF).await,
+                false => Ok(first),
+            }
+        };
+        match songs.await {
+            Ok(songs) => wire::rows(&songs).iter().rev().cloned().collect(),
             Err(error) => {
                 log::warn!("deezer: cannot read the liked songs of an account: {error:#}");
                 Vec::new()
@@ -213,11 +224,14 @@ impl DeezerClient {
         }
     }
 
-    /// Every playlist an account made or saved, or those the page `opened` with when the rest
+    /// The playlists an account made or saved, or those the page `opened` with when the rest
     /// cannot be read.
     async fn playlist_rows(&self, opened: &Value, user_id: &str) -> Vec<Value> {
         let tab = "playlists";
-        match self.profile_page(user_id, tab, SHELF as u32).await {
+        match self
+            .profile_page(user_id, tab, UserShelfKind::PLAYLISTS as u32)
+            .await
+        {
             Ok(page) => wire::rows(&page["TAB"][tab]).to_vec(),
             Err(error) => {
                 log::warn!("deezer: cannot read the playlists of an account: {error:#}");

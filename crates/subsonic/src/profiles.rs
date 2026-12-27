@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use music::features::Profiles;
 use music::{
     Album, Contributor, GenreItem, MusicApi as _, SHELF, Track, UserDetail, UserShelf,
-    UserShelfKind, escape,
+    UserShelfKind, escape, picture,
 };
 use opensubsonic::AlbumListOptions;
 use opensubsonic::api::lists::AlbumListType;
@@ -227,10 +227,7 @@ impl SubsonicClient {
             escape::component(user_id)
         );
         let mut found = self.image_at(&address).await?;
-        if found
-            .host_str()
-            .is_some_and(|host| host.ends_with(GRAVATAR))
-        {
+        if found.host_str().is_some_and(is_gravatar) {
             found.set_query(Some(&format!("s={COVER}&d=404")));
             return self.image_at(found.as_str()).await.map(String::from);
         }
@@ -243,19 +240,29 @@ impl SubsonicClient {
     /// Where the image at `address` is in the end, after every redirect. A server without a
     /// picture answers with an error or in json.
     async fn image_at(&self, address: &str) -> Option<reqwest::Url> {
-        let answer = self
-            .http
-            .get(address)
-            .timeout(PICTURE_WAIT)
-            .send()
+        let read = async {
+            let request = reqwest::Request::new(Method::GET, address.parse()?);
+            // the address signs the listener in, so it must not follow the redirect as a referer
+            let answer = tokio::time::timeout(PICTURE_WAIT, picture::send(request)).await??;
+            anyhow::Ok(
+                answer
+                    .error_for_status()
+                    .map_err(reqwest::Error::without_url)?,
+            )
+        };
+        let answer = read
             .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(reqwest::Error::without_url)
-            .inspect_err(|error| log::info!("subsonic: a user has no picture: {error}"))
+            .inspect_err(|error| log::info!("subsonic: a user has no picture: {error:#}"))
             .ok()?;
         let kind = answer.headers().get(CONTENT_TYPE)?.to_str().ok()?;
         kind.starts_with("image/").then(|| answer.url().clone())
     }
+}
+
+/// Whether `host` is Gravatar or one of its mirrors.
+fn is_gravatar(host: &str) -> bool {
+    host.strip_suffix(GRAVATAR)
+        .is_some_and(|front| front.is_empty() || front.ends_with('.'))
 }
 
 /// The songs with a play to their name, the most played first and, among equals, the one played

@@ -52,7 +52,7 @@ impl Profiles for YouTubeClient {
             self.whole(shelf(&page, VIDEOS), SHELF, parse::two_row_video),
             self.whole(
                 shelf(&page, PLAYLISTS),
-                UserShelf::PLAYLISTS,
+                UserShelfKind::PLAYLISTS,
                 parse::two_row_playlist
             ),
         );
@@ -67,10 +67,7 @@ impl Profiles for YouTubeClient {
         let top_playlists: Vec<Playlist> =
             cards(shelf(&page, PLAYLISTS_ON_REPEAT), parse::two_row_playlist)
                 .into_iter()
-                .map(|playlist| {
-                    let owned = playlist.owned;
-                    wire::playlist(playlist, owned, true)
-                })
+                .map(|playlist| wire::playlist(playlist, false, true))
                 .collect();
         let shelves = [
             UserShelf::of(UserShelfKind::TopTracks, top, GenreItem::Track),
@@ -145,12 +142,16 @@ impl YouTubeClient {
         most: usize,
         read: fn(&Value) -> Option<T>,
     ) -> Vec<T> {
-        let shown = cards(shelf, read);
+        let mut shown = cards(shelf, read);
+        shown.truncate(most);
         let Some(more) = shelf.and_then(more) else {
             return shown;
         };
         match self.grid(more, most, read).await {
-            Ok(all) if all.len() > shown.len() => all,
+            Ok(mut all) if all.len() > shown.len() => {
+                all.truncate(most);
+                all
+            }
             Ok(_) => shown,
             Err(error) => {
                 log::warn!("youtube: cannot read a whole shelf of a channel: {error:#}");
@@ -196,7 +197,10 @@ fn channel(page: &Value, id: &str) -> Option<UserDetail> {
     let header = person.or_else(|| parse::find_renderer(page, "musicImmersiveHeaderRenderer"))?;
     let picture = |part: &str| wire::cover(&parse::thumbnails(header.get(part)?));
     let (avatar, banner) = match person {
-        Some(_) => (picture("foregroundThumbnail"), picture("thumbnail")),
+        Some(_) => (
+            picture("foregroundThumbnail"),
+            picture("thumbnail").map(|url| wire::channel_banner(&url)),
+        ),
         None => (picture("thumbnail"), None),
     };
     let name = header.run_text(&["title"])?;
@@ -337,7 +341,7 @@ mod tests {
             json!({
                 "title": text("Someone"),
                 "foregroundThumbnail": pictures("https://example.com/face"),
-                "thumbnail": pictures("https://example.com/wide"),
+                "thumbnail": pictures("https://example.com/wide=w1000-h500"),
                 "subscriptionButton": subscribe,
             }),
             "Profile • @some1",
@@ -349,7 +353,10 @@ mod tests {
             person.who.avatar.as_deref(),
             Some("https://example.com/face")
         );
-        assert_eq!(person.banner.as_deref(), Some("https://example.com/wide"));
+        assert_eq!(
+            person.banner.as_deref(),
+            Some("https://example.com/wide=w2560-fcrop64=1,00005a57ffffa5a8")
+        );
         assert_eq!(person.handle.as_deref(), Some("some1"));
         assert_eq!(
             (person.followers, person.followed),

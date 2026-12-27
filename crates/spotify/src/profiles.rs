@@ -86,7 +86,7 @@ async fn read(session: &Session, user_id: &str) -> Result<UserDetail> {
         .with_context(|| format!("cannot read the profile of {id}"))?;
     let listed = found.public_playlists.len();
     if found.total_public_playlists_count > Some(listed as u64) {
-        let rest = UserShelf::PLAYLISTS.saturating_sub(listed) as u32;
+        let rest = UserShelfKind::PLAYLISTS.saturating_sub(listed) as u32;
         match session
             .api()
             .public_playlists(id, listed as u32, rest)

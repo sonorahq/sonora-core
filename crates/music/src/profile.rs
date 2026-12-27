@@ -4,8 +4,7 @@
 use crate::{Contributor, GenreItem, ItemId};
 
 /// The most items a provider puts on one shelf of a profile, so a page never reads or draws a
-/// whole library. [`UserShelfKind::Playlists`] is the exception and may hold up to
-/// [`UserShelf::PLAYLISTS`].
+/// whole library. [`UserShelfKind::most`] knows the one exception.
 pub const SHELF: usize = 30;
 
 /// An account's page, holding only what the account shows to the listener.
@@ -29,7 +28,8 @@ pub struct UserDetail {
     /// Whether the listener follows the account. `None` for their own and wherever the service
     /// does not tell.
     pub followed: Option<bool>,
-    /// The artist page of the same account, for one that also puts out music.
+    /// The artist page of the same account, for one that also puts out music. Following either
+    /// one follows both.
     pub artist: Option<ItemId>,
     /// In the order the page shows them. A provider leaves an empty shelf out.
     pub shelves: Vec<UserShelf>,
@@ -43,16 +43,9 @@ pub struct UserShelf {
 }
 
 impl UserShelf {
-    /// The most playlists a profile lists.
-    pub const PLAYLISTS: usize = 200;
-
     /// The shelf of `items`, cut to what a shelf of `kind` may hold, or `None` without any.
     pub fn of<T>(kind: UserShelfKind, items: Vec<T>, item: fn(T) -> GenreItem) -> Option<Self> {
-        let most = match kind {
-            UserShelfKind::Playlists => Self::PLAYLISTS,
-            _ => SHELF,
-        };
-        let items: Vec<_> = items.into_iter().take(most).map(item).collect();
+        let items: Vec<_> = items.into_iter().take(kind.most()).map(item).collect();
         (!items.is_empty()).then_some(Self { kind, items })
     }
 }
@@ -80,6 +73,19 @@ pub enum UserShelfKind {
     RecentArtists,
     /// Artists the account follows or marked as favorites.
     Artists,
+}
+
+impl UserShelfKind {
+    /// The most playlists of its own a profile lists.
+    pub const PLAYLISTS: usize = 200;
+
+    /// The most items a shelf of this kind holds.
+    pub fn most(self) -> usize {
+        match self {
+            Self::Playlists => Self::PLAYLISTS,
+            _ => SHELF,
+        }
+    }
 }
 
 /// One side of who follows whom around an account.

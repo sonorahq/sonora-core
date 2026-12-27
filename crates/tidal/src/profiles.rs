@@ -98,6 +98,12 @@ impl Profiles for TidalClient {
         };
         Ok(self.who(&found, user_id, wire::PORTRAIT).await)
     }
+
+    async fn artist_page(&self, user_id: &str) -> Result<Option<ItemId>> {
+        let page_id = self.page_id(user_id).await?;
+        let page = self.account_page(&page_id).await?;
+        Ok(wire::puts_out_music(&page).then(|| ItemId::provider(page_id)))
+    }
 }
 
 #[async_trait]
@@ -217,7 +223,7 @@ impl TidalClient {
         let listener = self.user_id().await;
         let limit = PLAYLIST_PAGE.to_string();
         let mut playlists = Vec::new();
-        for offset in (0..UserShelf::PLAYLISTS).step_by(PLAYLIST_PAGE) {
+        for offset in (0..UserShelfKind::PLAYLISTS).step_by(PLAYLIST_PAGE) {
             let offset = offset.to_string();
             let mut query = WEB.to_vec();
             query.extend([

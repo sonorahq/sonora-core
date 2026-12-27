@@ -93,7 +93,7 @@ impl AppleClient {
         );
         let limit = PLAYLIST_PAGE.to_string();
         let mut playlists = Vec::new();
-        for offset in (PLAYLIST_PAGE..UserShelf::PLAYLISTS).step_by(PLAYLIST_PAGE) {
+        for offset in (PLAYLIST_PAGE..UserShelfKind::PLAYLISTS).step_by(PLAYLIST_PAGE) {
             let offset = offset.to_string();
             let query = [
                 ("limit", limit.as_str()),

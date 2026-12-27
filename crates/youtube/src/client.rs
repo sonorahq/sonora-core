@@ -213,8 +213,8 @@ impl MusicApi for YouTubeClient {
         Some(url)
     }
 
-    /// An album is one browse. A playlist searches for every video row on it and an artist asks
-    /// for every top track without a length, and Google answers a burst by blocking the network.
+    /// An album is one browse. A playlist searches for every video row on it, and Google answers a
+    /// burst by blocking the network, which already takes a few artists read in a row.
     fn reads_ahead(&self, kind: MediaKind) -> bool {
         kind == MediaKind::Album
     }
