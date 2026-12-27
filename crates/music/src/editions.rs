@@ -164,17 +164,17 @@ pub fn merged(name: &str, own: Vec<Album>, named: Vec<Album>) -> Vec<Album> {
         .chain(named)
         .filter(|album| seen.insert(album.id.clone()))
         .collect();
-    let root = std::iter::once(name)
+    let bases: Vec<_> = std::iter::once(name)
         .chain(albums.iter().map(|album| album.name.as_str()))
         .map(|name| read(name).base)
         .filter(|base| !base.is_empty())
-        .min_by_key(String::len)
-        .unwrap_or_default();
+        .collect();
     albums.sort_by_key(|album| {
         let named = read(&album.name);
-        let grade = match named.base == root {
-            true => named.grade,
-            false => named.grade.max(Grade::Extended),
+        let longer = bases.iter().any(|base| extends(&named.base, base));
+        let grade = match longer {
+            true => named.grade.max(Grade::Extended),
+            false => named.grade,
         };
         closeness(album, grade)
     });
@@ -228,7 +228,10 @@ fn groups(releases: &[Album]) -> Vec<Vec<usize>> {
     // The plainest come first and the oldest among them, so what a version belongs to is there
     // before it whatever order the listing has.
     let mut seats: Vec<_> = (0..releases.len()).collect();
-    seats.sort_by_key(|&seat| (names[seat].grade, year(&releases[seat]), seat));
+    seats.sort_by_key(|&seat| {
+        let dated = Some(year(&releases[seat])).filter(|year| *year > 0);
+        (names[seat].grade, dated.unwrap_or(u32::MAX), seat)
+    });
 
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut named: HashMap<(Bucket, &str), Vec<usize>> = HashMap::new();
@@ -257,8 +260,9 @@ fn groups(releases: &[Album]) -> Vec<Vec<usize>> {
 }
 
 /// The group the release at `seat` belongs to, out of the ones that share its name, each given
-/// with the seat of the release that opened it. An artist can use a name for several albums, and a
-/// version then goes to one of them only when it came out about when that one did.
+/// with the seat of the release that opened it. One of its own kind comes before an EP the album
+/// shares its name with. An artist can use a name for several albums, and a release that is not
+/// one of them by its year then stays on its own.
 fn home(
     releases: &[Album],
     names: &[Named],
@@ -279,12 +283,15 @@ fn home(
                     _ => true,
                 }
         })
-        .map(|(group, first, _)| (year(album).abs_diff(year(first)), group))
+        .map(|(group, first, _)| {
+            let kinds_differ = album.release_type != first.release_type;
+            (kinds_differ, year(album).abs_diff(year(first)), group)
+        })
         .collect();
     open.sort();
     match open[..] {
-        [(apart, _), _, ..] if apart > 1 && grade != Grade::Plain => None,
-        [(_, group), ..] => Some(group),
+        [(kind, apart, _), (next, ..), ..] if apart > 1 && kind == next => None,
+        [(.., group), ..] => Some(group),
         [] => None,
     }
 }
@@ -323,9 +330,7 @@ fn join_editions(releases: &[Album], buckets: &[Bucket], names: &mut [Named]) {
                         && album.base.chars().count() >= SHORTEST
                         && buckets[other] == buckets[seat]
                         && same_artist(&releases[other], &releases[seat])
-                        && base
-                            .strip_prefix(album.base.as_str())
-                            .is_some_and(|rest| rest.starts_with(' '))
+                        && extends(base, &album.base)
                 })
                 .map(|other| names[other].base.clone())
                 .max_by_key(String::len)
@@ -340,9 +345,8 @@ fn join_editions(releases: &[Album], buckets: &[Bucket], names: &mut [Named]) {
 }
 
 /// Whether two releases of one plain name are one album. An artist can use a name for years, as
-/// Weezer does, so they have to come out within a year of each other. A clean and an explicit
-/// release are a pair whatever their years, as services date them apart, unless their tracks tell
-/// them apart.
+/// Weezer does, so they have to come out within a year of each other. Services date the clean
+/// edition of an explicit album by its reissue, so that one may be any number of years younger.
 fn same_album(left: &Album, right: &Album) -> bool {
     let (first, second) = (year(left), year(right));
     let tracks_agree =
@@ -351,7 +355,12 @@ fn same_album(left: &Album, right: &Album) -> bool {
         && match first == 0 || second == 0 {
             true => tracks_agree,
             false => {
-                first.abs_diff(second) <= 1 || (left.explicit != right.explicit && tracks_agree)
+                let (elder, younger) = match first <= second {
+                    true => (left, right),
+                    false => (right, left),
+                };
+                let cleaned = elder.explicit && !younger.explicit;
+                first.abs_diff(second) <= 1 || (cleaned && tracks_agree)
             }
         }
 }
@@ -389,9 +398,14 @@ fn read(name: &str) -> Named {
         };
         let end = open + close;
         kept.push_str(&rest[..open]);
-        for clause in clauses(&rest[open + 1..end]) {
-            let (naming, found) = graded(clause);
-            grade = grade.max(found);
+        let read: Vec<_> = clauses(&rest[open + 1..end]).map(graded).collect();
+        let found = read.iter().map(|(_, found)| *found).max();
+        grade = grade.max(found.unwrap_or(Grade::Plain));
+        for (naming, _) in read {
+            // the year in `Remastered, 2011` belongs to the version
+            if found > Some(Grade::Plain) && words(naming).iter().all(|(_, word)| fills(word)) {
+                continue;
+            }
             kept.push(' ');
             kept.push_str(naming);
         }
@@ -483,18 +497,25 @@ fn graded(clause: &str) -> (&str, Grade) {
 /// What `words` make of a release when they say nothing but which version it is.
 fn version_only(words: &[(usize, String)]) -> Option<Grade> {
     let tells = |word: &str| look(WORDS, word).or_else(|| look(WEAK, word));
-    let known = |word: &str| {
-        tells(word).is_some()
-            || look(LOOSE, word).is_some()
-            || FILL.contains(&word)
-            || word.starts_with(|letter: char| letter.is_ascii_digit())
-    };
+    let known = |word: &str| tells(word).is_some() || look(LOOSE, word).is_some() || fills(word);
     let words = || words.iter().map(|(_, word)| word.as_str());
     words().all(known).then_some(())?;
     words()
         .filter_map(tells)
         .max()
         .or_else(|| words().filter_map(|word| look(LOOSE, word)).max())
+}
+
+/// Whether `word` names nothing beside a version word, as a year or a number does.
+fn fills(word: &str) -> bool {
+    FILL.contains(&word) || word.starts_with(|letter: char| letter.is_ascii_digit())
+}
+
+/// Whether the folded name `longer` is `base` with more words after it.
+fn extends(longer: &str, base: &str) -> bool {
+    longer
+        .strip_prefix(base)
+        .is_some_and(|rest| rest.starts_with(' '))
 }
 
 /// What `word` stands for in `known`. Japanese runs words together, so there it only has to be
@@ -595,6 +616,9 @@ mod tests {
             ),
             ("Abbey Road (2019 Mix)", "abbey road", Grade::Recording),
             ("Revolver [Mono]", "revolver", Grade::Remaster),
+            ("Nevermind (Remastered, 2011)", "nevermind", Grade::Remaster),
+            ("Issues (Live at Wembley, 1986)", "issues", Grade::Recording),
+            ("Venom (2018)", "venom 2018", Grade::Plain),
             ("Scorpion - Clean Version", "scorpion", Grade::Clean),
             ("Fearless: Deluxe Edition", "fearless", Grade::Extended),
             ("Issues (Live at Home)", "issues", Grade::Recording),
@@ -723,11 +747,45 @@ mod tests {
         assert_eq!(versions(&releases, &releases[0].id), []);
         assert_eq!(versions(&releases, &releases[1].id), [releases[2].clone()]);
 
+        let uncounted = vec![album("Weezer", 2001, 0), album("Weezer", 1994, 0)];
+        assert_eq!(distinct(uncounted.clone()), uncounted);
+        let explicit = Album {
+            explicit: true,
+            ..album("Weezer", 2016, 0)
+        };
+        let with_explicit = [&uncounted[..], &[explicit]].concat();
+        assert_eq!(distinct(with_explicit.clone()), with_explicit);
+        // an undated twin from the page of one of them does not tie the others together
+        let undated = [&uncounted[..], &[album("Weezer", 0, 0)]].concat();
+        assert_eq!(versions(&undated, &undated[0].id), []);
+
+        let encore = Album {
+            explicit: true,
+            ..album("Encore", 2006, 0)
+        };
+        let clean = album("Encore", 2016, 0);
+        assert_eq!(distinct(vec![clean, encore.clone()]), [encore]);
+
         let later = vec![
             album("Weezer (2024 Remaster)", 2024, 10),
             album("Weezer", 2026, 10),
         ];
         assert_eq!(distinct(later.clone()), later);
+    }
+
+    #[test]
+    fn a_deluxe_album_goes_to_the_album_before_an_ep_of_that_name() {
+        let ep = Album {
+            release_type: ReleaseType::Ep,
+            ..album("Midnight", 1998, 4)
+        };
+        let full = album("Midnight", 1999, 10);
+        let deluxe = album("Midnight (Deluxe)", 2014, 14);
+        for releases in [[&ep, &full, &deluxe], [&deluxe, &full, &ep]] {
+            let releases = releases.map(Clone::clone);
+            assert_eq!(versions(&releases, &full.id), std::slice::from_ref(&deluxe));
+            assert_eq!(versions(&releases, &ep.id), []);
+        }
     }
 
     #[test]
@@ -777,5 +835,14 @@ mod tests {
             vec![live],
         );
         assert_eq!(merged[..2], [plain, deluxe]);
+
+        // a shorter spelling of the name in the set does not push the plain album back
+        let full = album("The Dark Side", 1973, 10);
+        let short = Album {
+            explicit: true,
+            ..album("Dark Side (Deluxe)", 2011, 15)
+        };
+        let merged = super::merged("The Dark Side", vec![short.clone(), full.clone()], vec![]);
+        assert_eq!(merged, [full, short]);
     }
 }

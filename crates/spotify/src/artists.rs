@@ -505,12 +505,15 @@ pub(super) async fn album_catalogue(
         })
         .take(SUGGESTIONS)
         .collect::<Vec<_>>();
+    // Without a listing the album still has to be there for its versions among the related ones.
+    let alone = (listed.len() == 1).then_some(&album_uri);
     let requests: Vec<_> = artist_uris
         .iter()
         .map(|&uri| (uri, &[ExtensionKind::ArtistV4][..]))
         .chain(
             related
                 .iter()
+                .chain(alone)
                 .map(|uri| (uri.as_str(), &[ExtensionKind::AlbumV4][..])),
         )
         .collect();
@@ -526,6 +529,10 @@ pub(super) async fn album_catalogue(
         }
     });
     let mut data = data?;
+    own.extend(alone.and_then(|uri| {
+        let album = release_cards(std::slice::from_ref(uri), &mut data).next()?;
+        Some((uri.clone(), album))
+    }));
     let mut releases: Vec<_> = listed.iter().filter_map(|uri| own.remove(uri)).collect();
     let mut seen: HashSet<_> = releases.iter().map(|album| album.id.clone()).collect();
     releases
@@ -561,7 +568,7 @@ fn siblings(artist: &ArtistMessage, album_uri: &str) -> Vec<String> {
 }
 
 /// The artist's releases of the kind `album_uri` is of, since a version of an album is seldom filed
-/// under singles. Empty when the artist's own listing does not hold it.
+/// under singles. All of them when the artist's own listing does not hold it.
 fn beside(artist: &ArtistMessage, album_uri: &str) -> Vec<String> {
     [
         &artist.album_group,
@@ -571,7 +578,7 @@ fn beside(artist: &ArtistMessage, album_uri: &str) -> Vec<String> {
     .into_iter()
     .map(|groups| group_uris(groups).collect::<Vec<_>>())
     .find(|uris| uris.iter().any(|uri| uri == album_uri))
-    .unwrap_or_default()
+    .unwrap_or_else(|| release_uris(artist))
 }
 
 /// The versions of an album and the related releases beside them, both picked out of the hydrated
@@ -860,6 +867,6 @@ mod tests {
         assert!(siblings(&artist, &uri(1)).is_empty());
         assert!(siblings(&artist, &uri(5)).is_empty());
         assert_eq!(beside(&artist, &uri(3)), [uri(1), uri(2), uri(3), uri(4)]);
-        assert!(beside(&artist, &uri(5)).is_empty());
+        assert_eq!(beside(&artist, &uri(5)).len(), 4);
     }
 }
