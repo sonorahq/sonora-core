@@ -25,10 +25,10 @@ use music::features::{
     PlaylistOrder, PlaylistVisibility, Radio, ShelfPages, Stations,
 };
 use music::{
-    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Filed, Found,
-    Genre, GenreDetail, GenreItem, GenreSection, HomeFeed, Isrc, ItemId, MediaKind, MusicApi,
-    OutlineEntry, Page, Pages, PinOutcome, PinTarget, PinTargetKind, PlayedFrom, Playlist,
-    PlaylistDetail, PlaylistFolder, SavedArtist, SearchPart, SectionLink, Station, Track,
+    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Contributor, Filed,
+    Found, Genre, GenreDetail, GenreItem, GenreSection, HomeFeed, Isrc, ItemId, MediaKind,
+    MusicApi, OutlineEntry, Page, Pages, PinOutcome, PinTarget, PinTargetKind, PlayedFrom,
+    Playlist, PlaylistDetail, PlaylistFolder, SavedArtist, SearchPart, SectionLink, Station, Track,
     UserProfile, escape,
 };
 use serde::de::IgnoredAny;
@@ -138,6 +138,13 @@ pub(crate) const ALBUM_ARTISTS: (&str, &str) = ("include[albums]", "artists");
 /// Asks for a playlist's `trackCount`, which Apple leaves out of a playlist unless extended.
 const TRACK_COUNT: (&str, &str) = ("extend", "trackCount");
 
+/// Library playlists with who shared them, which only the catalog copy says.
+const PLAYLISTS_QUERY: &[(&str, &str)] = &[
+    TRACK_COUNT,
+    ("include", "catalog"),
+    ("fields[playlists]", "curatorName,curatorSocialHandle"),
+];
+
 /// The kinds of thing the web player asks its Listen Now page for. Asked without them, Apple
 /// answers with a shorter page that leaves out shelves such as Replay.
 const LISTEN_NOW_TYPES: &str = "activities,albums,apple-curators,artists,concerts,curators,\
@@ -193,7 +200,7 @@ const RATED_ALBUMS: usize = 100;
 const RATED_ARTISTS: usize = 25;
 const RATED_SONGS: usize = 100;
 
-/// What the listener is called on their own playlists, until Apple offers a name for them.
+/// What the listener is called on their own playlists when they have no social profile.
 const OWNER: &str = "You";
 
 /// How many station tracks one request may ask for. Apple refuses more than ten.
@@ -246,6 +253,9 @@ pub struct AppleClient {
     /// What the last pin list said, so an unpin needs no lookup and a pin past the limit is
     /// not sent.
     pinned: Arc<Mutex<Pinned>>,
+    /// The listener as their social profile names them, read at sign-in. The id stays empty for
+    /// an account without a profile, so nothing leads to a page that is not there.
+    listener: Arc<Mutex<Contributor>>,
 }
 
 /// What the catalog says about a song that playback wants before the decoder can tell.
@@ -359,6 +369,7 @@ impl AppleClient {
             station: Arc::default(),
             listings: Arc::default(),
             pinned: Arc::default(),
+            listener: Arc::default(),
         };
         // A kept bearer token Apple has stopped taking is read off the page again, once.
         let body = match client.get("/me/storefront", &[]).await {
@@ -417,6 +428,19 @@ impl AppleClient {
 
     pub fn storefront(&self) -> &str {
         &self.storefront
+    }
+
+    /// Whom the listener's own playlists belong to.
+    fn listener(&self) -> Contributor {
+        let mut listener = self
+            .listener
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if listener.name.is_empty() {
+            listener.name = OWNER.to_owned();
+        }
+        listener
     }
 
     pub(super) fn root_genre(&self) -> &str {
@@ -685,14 +709,16 @@ impl AppleClient {
             )
             .await?;
         let answered: wire::Answer = wire::answer(&body);
+        let listener = self.listener();
         Ok(answered
             .data
             .iter()
             .filter_map(|row| match row.kind.as_str() {
                 Some("albums") => wire::album(row).map(GenreItem::Album),
                 Some("library-albums") => wire::library_album(row).map(GenreItem::Album),
-                Some("playlists") | Some("library-playlists") => {
-                    wire::playlist(row).map(GenreItem::Playlist)
+                Some("playlists") => wire::playlist(row).map(GenreItem::Playlist),
+                Some("library-playlists") => {
+                    wire::library_playlist(row, &listener).map(GenreItem::Playlist)
                 }
                 Some("stations") => wire::station(row).map(GenreItem::Station),
                 _ => None,
@@ -715,13 +741,14 @@ impl AppleClient {
             )
             .await?;
         let answered: wire::Answer = wire::answer(&body);
+        let listener = self.listener();
         Ok(answered
             .data
             .iter()
             .filter_map(|row| match row.kind.as_str() {
                 Some("library-albums") => wire::library_album(row).map(GenreItem::Album),
                 Some("library-playlists") => {
-                    wire::library_playlist(row, OWNER).map(GenreItem::Playlist)
+                    wire::library_playlist(row, &listener).map(GenreItem::Playlist)
                 }
                 _ => None,
             })
@@ -1505,6 +1532,7 @@ impl AppleClient {
             .first()
             .context("Apple Music has no page for this shelf")?;
         let name = group_title(group).unwrap_or_default().to_owned();
+        let listener = self.listener();
 
         let mut sections = Vec::new();
         let mut earlier = Vec::new();
@@ -1512,7 +1540,7 @@ impl AppleClient {
             if part.kind.as_str() != Some("personal-recommendation") {
                 continue;
             }
-            let items = group_items(part);
+            let items = group_items(part, &listener);
             match group_title(part) {
                 Some(title) if !items.is_empty() => sections.push(GenreSection {
                     title: title.to_owned(),
@@ -1524,7 +1552,7 @@ impl AppleClient {
         }
         // A group of plain rows has no parts, and its rows are the whole page.
         let (title, rest) = match sections.is_empty() && earlier.is_empty() {
-            true => (name.clone(), group_items(group)),
+            true => (name.clone(), group_items(group, &listener)),
             false => (EARLIER.to_owned(), earlier),
         };
         if !rest.is_empty() {
@@ -1769,8 +1797,9 @@ impl MusicApi for AppleClient {
         }
     }
 
-    /// The account, named and pictured from the listener's Apple Music profile when they have
-    /// one; otherwise the service name with no picture. A missing profile never fails sign-in.
+    /// The account, named and pictured from the listener's social profile when they have one,
+    /// with its handle for an id. Otherwise the service name with no picture and no id. A
+    /// missing profile never fails sign-in.
     async fn profile(&self) -> Result<UserProfile> {
         let body = match self.get("/me/social-profile", &[]).await {
             Ok(body) => body,
@@ -1781,15 +1810,21 @@ impl MusicApi for AppleClient {
             }
         };
         let social: wire::Answer = wire::answer(&body);
-        let attributes = social.data.first().and_then(|row| row.attributes.as_ref());
-        let display_name = attributes
-            .and_then(|attributes| wire::text(&attributes.name))
-            .unwrap_or_else(|| "Apple Music".to_owned());
-        let avatar = attributes.and_then(|attributes| wire::artwork(attributes, wire::ART));
+        let found = social.data.first().and_then(wire::account);
+        if let Some(found) = &found {
+            *self
+                .listener
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = found.clone();
+        }
+        let listener = found.unwrap_or_default();
         Ok(UserProfile {
-            id: self.storefront.to_string(),
-            display_name,
-            avatar,
+            id: listener.id,
+            display_name: match listener.name.is_empty() {
+                true => "Apple Music".to_owned(),
+                false => listener.name,
+            },
+            avatar: listener.avatar,
         })
     }
 
@@ -2175,8 +2210,9 @@ impl MusicApi for AppleClient {
     }
 
     async fn playlists(&self) -> Result<Vec<Playlist>> {
-        self.walk("/me/library/playlists", PAGE, &[TRACK_COUNT], |row| {
-            wire::library_playlist(row, OWNER)
+        let listener = self.listener();
+        self.walk("/me/library/playlists", PAGE, PLAYLISTS_QUERY, |row| {
+            wire::library_playlist(row, &listener)
         })
         .await
     }
@@ -2333,14 +2369,18 @@ impl MusicApi for AppleClient {
             false => self.catalog(&format!("/playlists/{}", escape::component(playlist_id))),
         };
         let playlist = {
-            let body = self.get(&path, &[TRACK_COUNT]).await?;
+            let query = match mine {
+                true => PLAYLISTS_QUERY,
+                false => &[TRACK_COUNT],
+            };
+            let body = self.get(&path, query).await?;
             let answered: wire::Answer = wire::answer(&body);
             let found = answered
                 .data
                 .first()
                 .context("apple music has no such playlist")?;
             match mine {
-                true => wire::library_playlist(found, OWNER),
+                true => wire::library_playlist(found, &self.listener()),
                 false => wire::playlist(found),
             }
             .context("cannot read the apple playlist")?
@@ -2615,6 +2655,7 @@ impl MusicApi for AppleClient {
             let answered: wire::Answer = wire::answer(&body);
             let mut sections = Vec::new();
             let mut recents = Vec::new();
+            let listener = self.listener();
             for group in answered.data.iter().filter(|group| !is_new_releases(group)) {
                 let title = group_title(group).unwrap_or("For you").to_owned();
                 log_left_out(&title, group.relationships.contents.rows(), |kind| {
@@ -2628,7 +2669,7 @@ impl MusicApi for AppleClient {
                             | "stations"
                     )
                 });
-                let items = group_items(group);
+                let items = group_items(group, &listener);
                 match is_recents(group) {
                     true => recents = items,
                     false if !items.is_empty() => sections.push(GenreSection {
@@ -2896,7 +2937,7 @@ impl Pins for AppleClient {
         query.push(("limit", &limit));
         let body = self.get(PINS, &query).await?;
         let answered: wire::Answer = wire::answer(&body);
-        let mut pins = wire::pins(&answered, OWNER);
+        let mut pins = wire::pins(&answered, &self.listener().name);
         let count = answered.data.len();
         let mut links = self.remembered().links.clone();
         self.link_pins(&mut pins, &mut links).await;
@@ -3347,7 +3388,7 @@ fn group_title<'a>(group: &'a Resource) -> Option<&'a str> {
 }
 
 /// The rows of a recommendation group that a shelf can show, as its cards.
-fn group_items(group: &Resource) -> Vec<GenreItem> {
+fn group_items(group: &Resource, listener: &Contributor) -> Vec<GenreItem> {
     group
         .relationships
         .contents
@@ -3357,7 +3398,7 @@ fn group_items(group: &Resource) -> Vec<GenreItem> {
             Some("playlists") => wire::playlist(row).map(GenreItem::Playlist),
             Some("stations") => wire::station(row).map(GenreItem::Station),
             Some("library-playlists") => {
-                wire::library_playlist(row, OWNER).map(GenreItem::Playlist)
+                wire::library_playlist(row, listener).map(GenreItem::Playlist)
             }
             Some("albums") => wire::album(row).map(GenreItem::Album),
             Some("library-albums") => wire::library_album(row).map(GenreItem::Album),
@@ -3527,6 +3568,7 @@ mod tests {
                 station: Arc::default(),
                 listings: Arc::default(),
                 pinned: Arc::default(),
+                listener: Arc::default(),
             }
         }
 
