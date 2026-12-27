@@ -16,10 +16,10 @@ fn favorites<'a>(liked: &'a [Track], id: &'a str) -> impl Iterator<Item = &'a Tr
 
 #[uniffi::export]
 impl Sonora {
-    /// The songs of an artist as far as they are read, sorted and filtered: the popular ones, and
-    /// all of them once `finish_artist_songs` is through. The listener's favorites by the artist are
-    /// among them from the start, so a list narrowed down to those is whole at once. `loading` in
-    /// the answer says whether there may be more.
+    /// The songs of an artist, sorted and filtered, newest release first when no order is chosen.
+    /// The list is empty and `loading` until `finish_artist_songs` is through, since songs that
+    /// came in one by one would push the rest around. A list narrowed down to the listener's
+    /// favorites has those from the start.
     pub async fn artist_songs(
         &self,
         provider: String,
@@ -31,19 +31,19 @@ impl Sonora {
         self.run(async move {
             let signed = accounts.arrived(&provider).await?;
             let catalog = opened.catalog(&provider, &signed);
-            let known = match catalog.pages.peek_artist_songs(&id) {
-                Some(known) => known,
-                None => {
-                    let artist = catalog.pages.artist(&id).await?;
-                    (music::artist_songs(artist.top_tracks.clone(), &id), false)
-                }
-            };
+            let known = catalog.pages.peek_artist_songs(&id);
             let liked = library.known_likes(&provider, &signed).await;
             // a guest has no favorites to narrow the list down to
             let likes_songs = signed.account.authenticated;
             let arranged = tokio::task::spawn_blocking(move || {
-                let (songs, whole) = known;
-                let songs = music::with_favorites(songs, favorites(&liked, &id));
+                let whole = known.is_some();
+                let songs = match whole || (wanted.sieve.favorites && likes_songs) {
+                    true => {
+                        let songs = known.map_or_else(Vec::new, |songs| songs.as_ref().clone());
+                        music::with_favorites(songs, favorites(&liked, &id))
+                    }
+                    false => Vec::new(),
+                };
                 let likes: Likes<_> = favorites(&liked, &id)
                     .filter_map(|track| Some((track.id.clone()?, track.added_at)))
                     .collect();

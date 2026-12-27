@@ -1,6 +1,5 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::slice;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -53,8 +52,6 @@ const RECENT_ALBUMS: i32 = 30;
 const ALBUM_READS: usize = 4;
 /// How many songs `getTopSongs` ranks for the artist page.
 const TOP_SONGS: i32 = 20;
-/// How many songs `getTopSongs` ranks for the list of every song.
-const RANKED_SONGS: i32 = 100;
 /// How many pages of songs that match an artist's name are read. A common word matches much of a
 /// library, and past this many the songs the artist only guests on are left out.
 const NAME_PAGES: usize = 10;
@@ -1336,8 +1333,7 @@ impl MusicApi for SubsonicClient {
         Ok(music::artist_songs(tracks, artist_id))
     }
 
-    /// The songs the server ranks, then every release newest first, then the songs the artist only
-    /// guests on. A search for the name answers most of it in a few requests, and a release it does
+    /// Every release and the songs the artist only guests on. A search for the name answers most of it in a few requests, and a release it does
     /// not hold whole is read on its own. A request that goes unanswered fails the list, since an
     /// app keeps the answer as complete.
     async fn all_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
@@ -1356,11 +1352,7 @@ impl MusicApi for SubsonicClient {
             .map(|album| self.convert_album(album))
             .collect();
         let releases = music::newest_first(releases);
-        let (mut tracks, named) = tokio::join!(
-            self.ranked(&detail.name, RANKED_SONGS, held),
-            self.songs_naming(&detail.name),
-        );
-        let named = named?;
+        let named = self.songs_naming(&detail.name).await?;
 
         let places: HashMap<ItemId, usize> = releases
             .iter()
@@ -1368,11 +1360,6 @@ impl MusicApi for SubsonicClient {
             .map(|(at, album)| (album.id.clone(), at))
             .collect();
         let place = |track: &Track| places.get(track.album_id.as_ref()?).copied();
-        for track in &mut tracks {
-            if let Some(at) = place(track) {
-                releases[at].date_tracks(slice::from_mut(track));
-            }
-        }
         let mut found = vec![Vec::new(); releases.len()];
         let mut guested = Vec::new();
         for track in named {
@@ -1384,13 +1371,10 @@ impl MusicApi for SubsonicClient {
                 None => {}
             }
         }
-        let songs: Vec<Vec<Track>> = stream::iter(releases.into_iter().zip(found))
+        let songs: Vec<Vec<Track>> = stream::iter(releases.clone().into_iter().zip(found))
             .map(|(album, mut songs)| async move {
                 if album.track_count == 0 || songs.len() < album.track_count as usize {
                     songs = self.read_album(album.id.as_str()).await?.tracks;
-                } else {
-                    album.date_tracks(&mut songs);
-                    as_heard(&mut songs);
                 }
                 // a server may list the albums an artist only guests on as well
                 if !album.artist_refs.iter().all(|artist| artist.id.is_none())
@@ -1403,9 +1387,8 @@ impl MusicApi for SubsonicClient {
             .buffered(ALBUM_READS)
             .try_collect()
             .await?;
-        tracks.extend(songs.into_iter().flatten());
-        tracks.extend(guested);
-        let mut tracks = music::distinct_songs(tracks);
+        guested.extend(songs.into_iter().flatten());
+        let mut tracks = music::discography(guested, &releases);
         self.mark_subtitles(&mut tracks).await;
         Ok(tracks)
     }
@@ -3303,7 +3286,7 @@ mod tests {
         let songs = stub.client(None).all_artist_tracks("ar-2").await.unwrap();
 
         let ids: Vec<_> = songs.iter().filter_map(Track::provider_id).collect();
-        assert_eq!(ids, ["w-2", "p-1", "p-2", "w-1", "c-2", "g-1"]);
+        assert_eq!(ids, ["w-1", "w-2", "g-1", "p-1", "p-2", "c-2"]);
         let asked = stub.asked();
         let albums: Vec<_> = asked
             .iter()

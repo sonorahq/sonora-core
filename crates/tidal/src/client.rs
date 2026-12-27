@@ -1003,6 +1003,14 @@ impl TidalClient {
             .await
     }
 
+    /// The songs Tidal ranks for an artist, the most popular first.
+    async fn ranked_songs(&self, artist_id: &str) -> Result<Vec<Track>> {
+        let path = format!("/artists/{}/toptracks", escape::component(artist_id));
+        self.all(&path, &[], ARTIST_TRACKS, wire::track_list)
+            .await
+            .context("cannot load the artist's tracks")
+    }
+
     /// The songs of one release, none when Tidal no longer has it.
     async fn songs_of(&self, release: &Album) -> Result<Vec<Track>> {
         let path = format!("/albums/{}/tracks", escape::component(release.id.as_str()));
@@ -1463,20 +1471,16 @@ impl MusicApi for TidalClient {
     }
 
     async fn artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
-        let path = format!("/artists/{}/toptracks", escape::component(artist_id));
-        let tracks = self
-            .all(&path, &[], ARTIST_TRACKS, wire::track_list)
-            .await
-            .context("cannot load the artist's tracks")?;
+        let tracks = self.ranked_songs(artist_id).await?;
         Ok(music::artist_songs(tracks, artist_id))
     }
 
-    /// Tidal ranks 300 songs of an artist at most and leaves some out of a shorter ranking, so the
-    /// track lists of their releases follow it, newest first. It fails rather than answer with a
-    /// part of them, apart from a release Tidal lists and no longer has.
+    /// The track lists of the artist's releases, with what Tidal ranks among their songs and no
+    /// release of theirs holds. It fails rather than answer with a part of them, apart from a
+    /// release Tidal lists and no longer has.
     async fn all_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
         let (ranked, albums, singles) = tokio::join!(
-            self.artist_tracks(artist_id),
+            self.ranked_songs(artist_id),
             self.discography(artist_id, None),
             self.discography(artist_id, Some("EPSANDSINGLES")),
         );
@@ -1500,12 +1504,14 @@ impl MusicApi for TidalClient {
             .await
             .context("cannot load the songs of the artist's releases")?;
         songs.extend(read);
-        for release in &releases {
-            let mut listed = songs.remove(&release.id).unwrap_or_default();
-            release.date_tracks(&mut listed);
-            tracks.extend(listed);
-        }
-        Ok(music::artist_songs(tracks, artist_id))
+        let listed = releases
+            .iter()
+            .filter_map(|release| songs.remove(&release.id));
+        tracks.extend(listed.flatten());
+        Ok(music::discography(
+            music::credited(tracks, artist_id),
+            &releases,
+        ))
     }
 
     async fn artist_profile(&self, artist_id: &str) -> Result<ArtistProfile> {

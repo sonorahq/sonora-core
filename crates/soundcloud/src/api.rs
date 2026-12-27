@@ -341,9 +341,10 @@ impl MusicApi for SoundCloudClient {
         Ok(music::artist_songs(self.uploads(id).await?, id))
     }
 
-    /// The artist's sets can hold songs their uploads lack, kept off their profile or uploaded by
-    /// a label or a guest, so those follow the uploads. A song of somebody else joins only when it
-    /// credits the artist, since a mixtape or a label's best of is a set of other artists' songs.
+    /// The songs of the artist's sets in their order and the uploads that are on none. A set can
+    /// hold songs the uploads lack, kept off the profile or uploaded by a label or a guest. A song
+    /// of somebody else joins only when it credits the artist, since a mixtape or a label's best of
+    /// is a set of other artists' songs.
     async fn all_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
         let id = numeric(artist_id)?;
         let path = format!("users/{id}/albums");
@@ -353,30 +354,52 @@ impl MusicApi for SoundCloudClient {
                 .context("cannot load the artist's sets")
         };
         let (mut songs, sets) = futures::try_join!(self.uploads(id), sets)?;
-        let artist = sets
+        let uploads: HashMap<String, Track> = songs
             .iter()
-            .map(|set| &set["user"])
-            .find(|user| wire::id(&user["id"]).as_deref() == Some(id));
-        if let Some(artist) = artist {
-            let mut held: HashSet<String> = songs
+            .filter_map(|track| Some((track.provider_id()?.to_owned(), track.clone())))
+            .collect();
+        let mut asked = HashSet::new();
+        let stubs: Vec<String> = sets
+            .iter()
+            .flat_map(|set| wire::rows(&set["tracks"]))
+            .filter(|row| wire::stub(row) && wire::playable(row))
+            .filter_map(|row| wire::id(&row["id"]))
+            .filter(|id| !uploads.contains_key(id) && asked.insert(id.clone()))
+            .collect();
+        let read = self.raw_tracks(&stubs).await?;
+        let read: HashMap<String, &Value> = read
+            .iter()
+            .flat_map(wire::rows)
+            .filter_map(|row| Some((wire::id(&row["id"])?, row)))
+            .collect();
+
+        let albums = music::newest_first(releases(&sets));
+        for album in &albums {
+            let set = sets
                 .iter()
-                .filter_map(|track| track.provider_id().map(str::to_owned))
-                .collect();
-            let (stubs, full): (Vec<&Value>, Vec<&Value>) = sets
-                .iter()
-                .flat_map(|set| wire::rows(&set["tracks"]))
-                .filter(|row| wire::playable(row))
-                .filter(|row| wire::id(&row["id"]).is_some_and(|id| held.insert(id)))
-                .partition(|row| wire::stub(row));
-            let stubs: Vec<String> = stubs
-                .iter()
-                .filter_map(|row| wire::id(&row["id"]))
-                .collect();
-            let read = self.raw_tracks(&stubs).await?;
-            let rest = full.into_iter().chain(read.iter().flat_map(wire::rows));
-            songs.extend(rest.filter_map(|row| wire::set_song(row, artist)));
+                .find(|set| wire::id(&set["id"]).as_deref() == Some(album.id.as_str()));
+            let Some(set) = set else { continue };
+            for (number, row) in (1..).zip(wire::rows(&set["tracks"])) {
+                let Some(id) = wire::id(&row["id"]) else {
+                    continue;
+                };
+                let song = uploads.get(&id).cloned().or_else(|| {
+                    let row = match wire::stub(row) {
+                        true => read.get(&id)?,
+                        false => row,
+                    };
+                    wire::set_song(row, &set["user"])
+                });
+                songs.extend(song.map(|song| Track {
+                    album: album.name.as_str().into(),
+                    album_id: Some(album.id.clone()),
+                    album_artist: album.artists.as_str().into(),
+                    track_number: number,
+                    ..song
+                }));
+            }
         }
-        Ok(music::artist_songs(songs, id))
+        Ok(music::discography(music::credited(songs, id), &albums))
     }
 
     async fn artist_profile(&self, artist_id: &str) -> Result<ArtistProfile> {

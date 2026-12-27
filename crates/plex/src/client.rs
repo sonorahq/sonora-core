@@ -550,6 +550,20 @@ impl PlexClient {
         Ok(tracks)
     }
 
+    /// Every song on the releases of an artist in `ARTIST_ORDER`.
+    async fn songs_of(&self, artist_id: &str) -> Result<Vec<Track>> {
+        let query = [
+            ("type", TRACKS),
+            ("artist.id", artist_id),
+            ("sort", ARTIST_ORDER),
+        ];
+        let songs = self
+            .listing(&self.section("/all"), &query)
+            .await
+            .context("cannot load the songs of the artist")?;
+        Ok(songs.into_iter().map(|item| self.track(item)).collect())
+    }
+
     /// The releases of an artist, with the kind and the number of tracks of each.
     async fn artist_albums(&self, artist_id: &str) -> Result<Vec<Album>> {
         let mut items = self
@@ -910,19 +924,17 @@ impl MusicApi for PlexClient {
     /// Every song of the artist's releases in `ARTIST_ORDER`, so it begins with the popular ones the
     /// artist page shows.
     async fn artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
-        let query = [
-            ("type", TRACKS),
-            ("artist.id", artist_id),
-            ("sort", ARTIST_ORDER),
-        ];
-        let tracks = self
-            .listing(&self.section("/all"), &query)
-            .await
-            .context("cannot load the songs of the artist")?
-            .into_iter()
-            .map(|item| self.track(item))
-            .collect();
-        Ok(music::artist_songs(tracks, artist_id))
+        Ok(music::artist_songs(
+            self.songs_of(artist_id).await?,
+            artist_id,
+        ))
+    }
+
+    async fn all_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
+        let (songs, albums) =
+            tokio::try_join!(self.songs_of(artist_id), self.artist_albums(artist_id))
+                .context("cannot load the releases of the artist")?;
+        Ok(music::discography(songs, &music::newest_first(albums)))
     }
 
     async fn artist_profile(&self, artist_id: &str) -> Result<ArtistProfile> {

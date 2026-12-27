@@ -1,4 +1,5 @@
-//! Every song of an artist, checked against the track lists of all their releases. It runs on one
+//! Every song of an artist, checked against the track lists of all their releases and for their
+//! order. It runs on one
 //! stored Sonora session at a time: `SONORA_PROVIDER=tidal SONORA_ARTIST="Nirvana" cargo test -p
 //! probe artist_songs -- --ignored --nocapture`.
 
@@ -57,6 +58,29 @@ async fn artist_songs_hold_every_song_of_their_releases() -> Result<()> {
         songs.len(),
         began.elapsed()
     );
+
+    let mut last = None;
+    for song in &songs {
+        if last != song.album_id {
+            let date = song.release_date.map(|date| date.to_string());
+            println!("{} {}", date.unwrap_or_default(), song.album);
+            last = song.album_id.clone();
+        }
+        println!(
+            "    {}.{} {}",
+            song.disc_number, song.track_number, song.name
+        );
+    }
+    let mut runs: Vec<_> = songs.iter().map(|song| &song.album_id).collect();
+    runs.dedup();
+    let split = runs.len() - runs.iter().collect::<std::collections::HashSet<_>>().len();
+    let dates_fall = songs.windows(2).all(|pair| {
+        let year = |song: &Track| song.release_date.map(|date| date.year());
+        pair[0].album_id == pair[1].album_id || year(&pair[0]) >= year(&pair[1])
+    });
+    if split > 0 || !dates_fall {
+        bail!("the songs are out of order: {split} albums split, dates fall: {dates_fall}");
+    }
 
     let mut missing = Vec::new();
     for (release, tracks) in releases(api, id).await? {

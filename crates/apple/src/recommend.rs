@@ -3,7 +3,6 @@
 //! versions and related albums of an album with more from the same artist and its neighbours beside
 //! them. A view that comes back empty leaves its rail off the page rather than failing it.
 
-use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::pin::pin;
 
@@ -44,6 +43,9 @@ const RELEASE_PAGES: usize = 40;
 const TRACK_PAGE: usize = 300;
 const TRACK_PAGES: usize = 20;
 
+/// What the order of an artist's songs takes from their releases.
+const RELEASE_FIELDS: &str = "contentRating,isCompilation,isSingle,name,releaseDate,trackCount";
+
 /// How many requests of one listing are in flight at once.
 const AT_ONCE: usize = 4;
 
@@ -55,8 +57,7 @@ const ASKED_ONLY: (&str, &str) = ("omit[resource]", "autos");
 
 /// A release with its songs, as far as an artist's list of songs needs it.
 struct Release {
-    id: ItemId,
-    date: Option<ReleaseDate>,
+    album: Album,
     songs: Vec<Track>,
     /// How many tracks came along with the release when Apple keeps more of them back.
     cut_at: Option<usize>,
@@ -198,9 +199,9 @@ pub(crate) async fn artist_tracks(client: &AppleClient, artist_id: &str) -> Resu
     Ok(music::artist_songs(tracks, &artist_id))
 }
 
-/// Apple's ranked songs of an artist and behind them the ones only the track lists of their releases
-/// and the listener's uploads name, newest release first. An artist who is in the library alone has
-/// the songs of their library albums. The caller keeps the answer as complete, so a catalog part
+/// The songs of an artist's releases and of the listener's uploads by them, with the ones Apple ranks
+/// among their songs and no release holds. An artist who is in the library alone has the songs of
+/// their library albums. The caller keeps the answer as complete, so a catalog part
 /// that cannot be read fails the whole list. Uploads that cannot be read are only left out, since
 /// not every account has a cloud library to ask.
 pub(crate) async fn all_artist_tracks(client: &AppleClient, artist_id: &str) -> Result<Vec<Track>> {
@@ -221,9 +222,15 @@ pub(crate) async fn all_artist_tracks(client: &AppleClient, artist_id: &str) -> 
         Err(error) if error.is::<Missing>() && !releases.is_empty() => {}
         ranked => ranked?,
     }
-    releases.sort_by_key(|release| Reverse(release.date));
-    tracks.extend(releases.into_iter().flat_map(|release| release.songs));
-    Ok(music::artist_songs(tracks, &artist_id))
+    let mut albums = Vec::with_capacity(releases.len());
+    for release in releases {
+        albums.push(release.album);
+        tracks.extend(release.songs);
+    }
+    Ok(music::discography(
+        music::credited(tracks, &artist_id),
+        &albums,
+    ))
 }
 
 /// The catalog id of an artist, or nothing for one the listener has in the library alone.
@@ -257,7 +264,7 @@ async fn releases(client: &AppleClient, artist_id: &str) -> Result<Vec<Release>>
     let path = client.catalog(&format!("/artists/{}/albums", escape::component(artist_id)));
     let query = [
         ("include", "tracks"),
-        ("fields[albums]", "releaseDate"),
+        ("fields[albums]", RELEASE_FIELDS),
         SONG_ARTISTS,
         ARTIST_NAMES,
         ASKED_ONLY,
@@ -279,18 +286,15 @@ async fn releases(client: &AppleClient, artist_id: &str) -> Result<Vec<Release>>
 /// One row of an artist's albums with the songs that came along.
 fn release(row: &wire::Resource<'_>, root: &str) -> Option<Release> {
     let tracks = &row.relationships.tracks;
-    let id = ItemId::provider(row.id.as_str()?);
-    let attributes = row.attributes.as_ref();
-    let date = attributes.and_then(|attributes| attributes.release_date.as_str());
+    let album = wire::album(row)?;
     let mut songs: Vec<Track> = tracks
         .rows()
         .iter()
         .filter_map(|row| album_song(row, root))
         .collect();
-    file(&mut songs, &id);
+    file(&mut songs, &album.id);
     Some(Release {
-        id,
-        date: date.and_then(ReleaseDate::parse),
+        album,
         songs,
         cut_at: tracks.next.is_present().then(|| tracks.rows().len()),
     })
@@ -299,14 +303,14 @@ fn release(row: &wire::Resource<'_>, root: &str) -> Option<Release> {
 /// Reads the songs Apple kept back from a release with more tracks than it sends along.
 async fn finished(client: &AppleClient, mut release: Release) -> Result<Release> {
     if let Some(from) = release.cut_at.take() {
-        let id = escape::component(release.id.as_str());
+        let id = escape::component(release.album.id.as_str());
         let path = client.catalog(&format!("/albums/{id}/tracks"));
         let query = [SONG_ARTISTS, ARTIST_NAMES, ASKED_ONLY];
         let pages = (TRACK_PAGE, TRACK_PAGES);
         let song = |row: &wire::Resource<'_>| album_song(row, client.root_genre());
         let (mut songs, read) = paged(client, &path, &query, from, pages, song).await;
-        read.with_context(|| format!("cannot read every song of album {}", release.id))?;
-        file(&mut songs, &release.id);
+        read.with_context(|| format!("cannot read every song of album {}", release.album.id))?;
+        file(&mut songs, &release.album.id);
         release.songs.extend(songs);
     }
     Ok(release)
@@ -345,8 +349,7 @@ async fn uploads(client: &AppleClient, artist_id: &str) -> Result<Vec<Release>> 
                 credit(song, artist_id);
             }
             Ok(Release {
-                id: album.id,
-                date: album.release_date,
+                album,
                 songs,
                 cut_at: None,
             })
@@ -374,19 +377,20 @@ fn credit(song: &mut Track, artist_id: &str) {
 async fn library_tracks(client: &AppleClient, artist_id: &str) -> Result<Vec<Track>> {
     let artist = escape::component(artist_id);
     let path = format!("/me/library/artists/{artist}/albums");
-    let id = |row: &wire::Resource<'_>| row.id.as_str().map(str::to_owned);
     let pages = (ALBUM_PAGE, ALBUM_PAGES);
-    let (albums, read) = paged(client, &path, &[], 0, pages, id).await;
+    let (albums, read) = paged(client, &path, &[], 0, pages, wire::library_album).await;
     read.context("cannot read the artist's library albums")?;
-    let lists: Vec<Vec<Track>> = stream::iter(albums)
-        .map(|album| async move { client.album_tracks(&album).await })
+    let ids: Vec<ItemId> = albums.iter().map(|album| album.id.clone()).collect();
+    let lists: Vec<Vec<Track>> = stream::iter(ids)
+        .map(|id| async move {
+            let mut songs = client.album_tracks(id.as_str()).await?;
+            file(&mut songs, &id);
+            anyhow::Ok(songs)
+        })
         .buffered(AT_ONCE)
         .try_collect()
         .await?;
-    let mut tracks: Vec<Track> = lists.into_iter().flatten().collect();
-    let mut seen = HashSet::new();
-    tracks.retain(|track| track.playable && seen.insert(track.id.clone()));
-    Ok(tracks)
+    Ok(music::discography(lists.concat(), &albums))
 }
 
 /// Reads a listing from the row `from` on, `size` rows to a page and at most `most` pages. The rows
@@ -825,7 +829,7 @@ mod tests {
     }
 
     /// One release whose track list goes on past the two tracks sent along.
-    const BOX_SET: &str = r#"{"data":[{"id":"7","type":"albums","attributes":{"releaseDate":"1990-05-01"},"relationships":{"tracks":{"next":"/v1/catalog/us/albums/7/tracks?offset=2","data":[
+    const BOX_SET: &str = r#"{"data":[{"id":"7","type":"albums","attributes":{"name":"Box","releaseDate":"1990-05-01"},"relationships":{"tracks":{"next":"/v1/catalog/us/albums/7/tracks?offset=2","data":[
         {"id":"1","type":"songs","attributes":{"name":"One","playParams":{"id":"1"}}},
         {"id":"2","type":"music-videos","attributes":{"name":"Video","playParams":{"id":"2"}}}]}}}]}"#;
 

@@ -11,6 +11,7 @@ pub mod challenge;
 pub mod connect;
 pub mod cover;
 pub mod credentials;
+mod discography;
 pub mod drm;
 pub mod editions;
 pub mod escape;
@@ -48,6 +49,7 @@ use async_trait::async_trait;
 use jiff::fmt::temporal::DateTimeParser;
 
 pub use calendar::ReleaseDate;
+pub use discography::{artist_songs, credited, discography, with_favorites};
 pub use features::{Feature, Features};
 pub use models::SearchPart;
 pub use models::{
@@ -86,9 +88,6 @@ pub const STATION_PREFIX: &str = "station:";
 /// The most recommendations a provider hands one list of an album or artist page, so a
 /// rail never asks for or draws more than this many releases or artists.
 pub const SUGGESTIONS: usize = 10;
-
-/// The duration tolerance for recognizing the same recording across releases.
-const SAME_SONG: Duration = Duration::from_secs(5);
 
 pub fn distinct_covers<'a>(
     tracks: impl IntoIterator<Item = &'a Track>,
@@ -315,11 +314,11 @@ pub trait MusicApi: Send + Sync {
         Ok(self.artist(artist_id).await?.top_tracks)
     }
 
-    /// Every song of the artist's releases, popular ones first, for a page that lists them all. A
-    /// provider whose `artist_tracks` stops short of that, so that playback starts sooner, reads
-    /// the rest here.
+    /// Every song of the artist's releases for a page that lists them all, in the order
+    /// [`discography`] gives. It fails rather than answer with a part of them, since the answer is
+    /// kept as complete.
     async fn all_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
-        self.artist_tracks(artist_id).await
+        Ok(discography(self.artist_tracks(artist_id).await?, &[]))
     }
 
     async fn artist_profile(&self, artist_id: &str) -> Result<ArtistProfile>;
@@ -1697,138 +1696,6 @@ pub fn iso_8601_to_epoch(value: Option<&str>) -> Option<i64> {
     Some(timestamp.as_second())
 }
 
-/// Keeps playable songs credited to the artist in their supplied order, collapsing repeat
-/// ids and matching titles of similar duration across releases. Remaster labels do not
-/// distinguish songs.
-pub fn artist_songs(tracks: Vec<Track>, artist_id: &str) -> Vec<Track> {
-    let credited = tracks
-        .into_iter()
-        .filter(|track| {
-            let named = track
-                .artist_refs
-                .iter()
-                .filter_map(|artist| artist.id.as_ref().map(ItemId::as_str));
-            named.clone().next().is_none() || named.into_iter().any(|id| id == artist_id)
-        })
-        .collect();
-    distinct_songs(credited)
-}
-
-/// [`artist_songs`] for a list whose songs are the artist's whoever their own tags name. On a server
-/// of the listener's own, "Artist feat. Guest" on the artist's album is often an artist apart.
-pub fn distinct_songs(tracks: Vec<Track>) -> Vec<Track> {
-    let mut kept: HashMap<String, Vec<Duration>> = HashMap::new();
-    let mut ids = HashSet::new();
-    tracks
-        .into_iter()
-        .filter(|track| track.playable)
-        .filter(|track| {
-            if let Some(id) = &track.id
-                && !ids.insert(id.clone())
-            {
-                return false;
-            }
-            let lengths = kept.entry(song_title(&track.name)).or_default();
-            let repeat = lengths.iter().any(|length| {
-                !length.is_zero()
-                    && !track.duration.is_zero()
-                    && length.abs_diff(track.duration) <= SAME_SONG
-            });
-            if !repeat {
-                lengths.push(track.duration);
-            }
-            !repeat
-        })
-        .collect()
-}
-
-/// Puts the listener's favorites by an artist among all of the artist's `songs`, so a list of these
-/// narrowed down to the favorites holds every one of them. A favorite from another release takes
-/// the place of the same song, and one that is not there at all goes to the end.
-pub fn with_favorites<'a>(
-    mut songs: Vec<Track>,
-    favorites: impl IntoIterator<Item = &'a Track>,
-) -> Vec<Track> {
-    let favorites: Vec<&Track> = favorites.into_iter().collect();
-    let liked: HashSet<&TrackId> = favorites
-        .iter()
-        .filter_map(|track| track.id.as_ref())
-        .collect();
-    let mut held = HashSet::new();
-    let mut titled: HashMap<String, Vec<usize>> = HashMap::new();
-    for (at, song) in songs.iter().enumerate() {
-        match song.id.as_ref().and_then(|id| liked.get(id)) {
-            Some(id) => {
-                held.insert(*id);
-            }
-            None => titled.entry(song_title(&song.name)).or_default().push(at),
-        }
-    }
-    for favorite in favorites {
-        if favorite.id.as_ref().is_some_and(|id| !held.insert(id)) {
-            continue;
-        }
-        let mut track = favorite.clone();
-        let copies = titled.get_mut(&song_title(&favorite.name));
-        let copy = copies.and_then(|copies| {
-            let place = copies
-                .iter()
-                .position(|&at| songs[at].duration.abs_diff(favorite.duration) <= SAME_SONG)?;
-            Some(copies.swap_remove(place))
-        });
-        match copy {
-            Some(at) => {
-                track.added_at = songs[at].added_at;
-                if let Some(count) = songs[at].meta.playcount {
-                    track.meta.edit(|meta| meta.playcount = Some(count));
-                }
-                songs[at] = track;
-            }
-            None => songs.push(track),
-        }
-    }
-    songs
-}
-
-/// A track title reduced to what tells songs apart: lowercase, without a remaster note in
-/// brackets or after a dash, and with its spacing collapsed.
-fn song_title(name: &str) -> String {
-    let lower = name.to_lowercase();
-    let mut rest = match lower.rsplit_once(" - ") {
-        Some((head, tail)) if remaster_note(tail) => head,
-        _ => lower.as_str(),
-    };
-    let mut title = String::with_capacity(rest.len());
-    while let Some(open) = rest.find(['(', '[']) {
-        let close = match rest.as_bytes()[open] {
-            b'(' => ')',
-            _ => ']',
-        };
-        let Some(length) = rest[open..].find(close) else {
-            break;
-        };
-        let end = open + length + 1;
-        title.push_str(&rest[..open]);
-        if !remaster_note(&rest[open + 1..end - 1]) {
-            title.push_str(&rest[open..end]);
-        }
-        rest = &rest[end..];
-    }
-    title.push_str(rest);
-    title.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Recognizes remaster labels without discarding version names such as live or acoustic.
-fn remaster_note(note: &str) -> bool {
-    note.contains("remaster")
-        && note.split_whitespace().all(|word| {
-            matches!(
-                word,
-                "remaster" | "remastered" | "digitally" | "digital" | "version"
-            ) || word.chars().all(|character| character.is_ascii_digit())
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1880,38 +1747,5 @@ mod tests {
             iso_8601_to_epoch(Some("2021-03-20T10:45:07-03:00")),
             Some(afternoon)
         );
-    }
-
-    fn named(id: &str, name: &str, seconds: u64) -> Track {
-        Track {
-            id: Some(TrackId::from(id)),
-            name: name.to_owned(),
-            duration: Duration::from_secs(seconds),
-            playable: true,
-            ..Track::default()
-        }
-    }
-
-    #[test]
-    fn favorites_take_the_place_of_the_same_song_and_none_is_left_out() {
-        let mut counted = named("album", "Homesick", 200);
-        counted.meta.edit(|meta| meta.playcount = Some(7));
-        let songs = vec![
-            named("held", "All I Want", 203),
-            counted,
-            named("live", "If It Means a Lot to You", 300),
-        ];
-        let favorites = [
-            named("single", "Homesick (Remastered 2019)", 202),
-            named("again", "Homesick", 201),
-            named("held", "All I Want", 203),
-            named("studio", "If It Means a Lot to You", 243),
-        ];
-
-        let listed = with_favorites(songs, &favorites);
-
-        let ids: Vec<_> = listed.iter().filter_map(Track::provider_id).collect();
-        assert_eq!(ids, ["held", "single", "live", "again", "studio"]);
-        assert_eq!(listed[1].meta.playcount, Some(7));
     }
 }

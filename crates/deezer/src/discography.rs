@@ -1,19 +1,22 @@
 //! Every song of an artist's releases, for the page that lists them all.
 
-use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Range;
 
 use anyhow::{Context as _, Result, bail};
 use futures::stream::{self, StreamExt as _, TryStreamExt as _};
-use music::{Track, escape};
+use music::{Album, ItemId, ReleaseType, Track, escape};
 use serde_json::{Value, json};
 
 use crate::client::{DISCOGRAPHY, DeezerClient, TOP_SONGS};
 use crate::wire;
 
 /// The kinds Deezer files releases under. Each has a list of its own with room for five hundred.
-const KINDS: [&str; 3] = ["ALBUM", "EP", "SINGLES"];
+const KINDS: [(&str, ReleaseType); 3] = [
+    ("ALBUM", ReleaseType::Album),
+    ("EP", ReleaseType::Ep),
+    ("SINGLES", ReleaseType::Single),
+];
 /// How many releases and songs one request reads. The gateway answers about four hundred songs a
 /// second and gives up after ten seconds.
 const BATCH_RELEASES: usize = 100;
@@ -27,8 +30,8 @@ const SONGS_BY_ID: usize = 500;
 /// How many requests run at the same time for the listed releases, and again for those left out.
 const AT_ONCE: usize = 3;
 
-/// Every song of the artist's releases, in the order of Deezer's top hundred and by song rank after
-/// it. The gateway lists five hundred releases at most, albums before EPs and singles, so the lists
+/// Every song of the artist's releases, with those of Deezer's top hundred no release holds. The
+/// gateway lists five hundred releases at most, albums before EPs and singles, so the lists
 /// by kind name what it left out. Deezer names no more than five hundred of a kind anywhere, which
 /// only composers such as Bach go past. A request that fails fails the whole read.
 pub async fn every_song(client: &DeezerClient, artist_id: &str) -> Result<Vec<Track>> {
@@ -47,28 +50,38 @@ pub async fn every_song(client: &DeezerClient, artist_id: &str) -> Result<Vec<Tr
     let top = wire::track_list(&top.context("cannot load the artist's top tracks")?);
     let listing = listing.context("cannot list the artist's releases")?;
     let releases = rows(&listing).context("cannot read the artist's releases")?;
-    let held: HashSet<String> = releases.iter().filter_map(release_id).collect();
-    let mut left_out = by_kind.context("cannot list the artist's releases by kind")?;
-    left_out.retain(|id| !held.contains(id));
+    let mut kinds = by_kind.context("cannot list the artist's releases by kind")?;
+    let mut albums: Vec<Album> = releases.iter().filter_map(wire::album).collect();
+    for album in &mut albums {
+        if let Some(kind) = kinds.remove(album.id.as_str()) {
+            album.release_type = kind;
+        }
+    }
+    let left_out: Vec<String> = kinds.keys().cloned().collect();
 
     let (listed, others) = tokio::try_join!(
         listed_songs(client, artist_id, releases),
         songs_of(client, &left_out),
     )?;
-    let place: HashMap<_, _> = top
-        .iter()
-        .enumerate()
-        .filter_map(|(at, track)| Some((track.id.clone()?, at)))
-        .collect();
-    let mut songs: Vec<(u64, Track)> = listed.into_iter().chain(others).collect();
-    // A release names more about a song than the top hundred does, so its copy goes first.
-    songs.extend(top.into_iter().map(|track| (0, track)));
-    songs.sort_by_key(|(rank, track)| {
-        let place = track.id.as_ref().and_then(|id| place.get(id));
-        (place.copied().unwrap_or(usize::MAX), Reverse(*rank))
-    });
-    let songs = songs.into_iter().map(|(_, track)| track).collect();
-    Ok(music::artist_songs(songs, artist_id))
+    for (id, release_type) in kinds {
+        let id = ItemId::provider(id);
+        if let Some(song) = others
+            .iter()
+            .find(|song| song.album_id.as_ref() == Some(&id))
+        {
+            albums.push(Album {
+                name: song.album.to_string(),
+                id,
+                release_type,
+                ..Album::default()
+            });
+        }
+    }
+    let songs = listed.into_iter().chain(others).chain(top).collect();
+    Ok(music::discography(
+        music::credited(songs, artist_id),
+        &music::newest_first(albums),
+    ))
 }
 
 /// The body of `album.getDiscography` for the releases an artist leads, with up to `songs` songs
@@ -84,10 +97,13 @@ fn discography(artist_id: &str, start: usize, releases: usize, songs: u64) -> Va
     })
 }
 
-/// The ids of the artist's official releases, up to five hundred of each kind.
-async fn releases_by_kind(client: &DeezerClient, artist_id: &str) -> Result<Vec<String>> {
+/// The ids of the artist's official releases with their kinds, up to five hundred of each.
+async fn releases_by_kind(
+    client: &DeezerClient,
+    artist_id: &str,
+) -> Result<HashMap<String, ReleaseType>> {
     let jwt = &client.jwt().await?;
-    let lists = KINDS.map(|kind| async move {
+    let lists = KINDS.map(|(kind, release_type)| async move {
         let query = format!(
             "query Releases($artist: String!) {{ artist(artistId: $artist) {{ \
              rawAlbums(types: [{kind}], roles: [MAIN], mode: OFFICIAL) {{ albumId }} }} }}"
@@ -100,18 +116,19 @@ async fn releases_by_kind(client: &DeezerClient, artist_id: &str) -> Result<Vec<
         };
         Ok(releases
             .iter()
-            .filter_map(|release| wire::id(&release["albumId"]))
+            .filter_map(|release| Some((wire::id(&release["albumId"])?, release_type)))
             .collect::<Vec<_>>())
     });
-    Ok(futures::future::try_join_all(lists).await?.concat())
+    let lists = futures::future::try_join_all(lists).await?;
+    Ok(lists.into_iter().flatten().collect())
 }
 
-/// The ranked songs of the `releases` the gateway listed, read by their places in that list.
+/// The songs of the `releases` the gateway listed, read by their places in that list.
 async fn listed_songs(
     client: &DeezerClient,
     artist_id: &str,
     releases: &[Value],
-) -> Result<Vec<(u64, Track)>> {
+) -> Result<Vec<Track>> {
     let lengths: Vec<u64> = releases.iter().map(length).collect();
     let lists: Vec<_> = stream::iter(batches(&lengths))
         .map(|batch| batch_songs(client, artist_id, releases, batch))
@@ -121,14 +138,14 @@ async fn listed_songs(
     Ok(lists.into_iter().flatten().collect())
 }
 
-/// The ranked songs of one run of the listed `releases`. A release that comes back without all of
+/// The songs of one run of the listed `releases`. A release that comes back without all of
 /// its songs is read once more by itself.
 async fn batch_songs(
     client: &DeezerClient,
     artist_id: &str,
     releases: &[Value],
     batch: Range<usize>,
-) -> Result<Vec<(u64, Track)>> {
+) -> Result<Vec<Track>> {
     let body = discography(artist_id, batch.start, batch.len(), BATCH_SONGS);
     let answer = client
         .gw("album.getDiscography", body)
@@ -146,22 +163,18 @@ async fn batch_songs(
         let held = answered.get(&id).and_then(|songs| rows(songs).ok());
         let songs = match held {
             Some(songs) if songs.len() as u64 >= length(release) => {
-                songs.iter().filter_map(ranked).collect()
+                songs.iter().filter_map(playable).collect()
             }
             _ => release_songs(client, &id).await?,
         };
-        let (ranks, mut songs): (Vec<_>, Vec<_>) = songs.into_iter().unzip();
-        if let Some(album) = wire::album(release) {
-            album.date_tracks(&mut songs);
-        }
-        found.extend(ranks.into_iter().zip(songs));
+        found.extend(songs);
     }
     Ok(found)
 }
 
-/// The ranked songs of releases known by their ids alone. GraphQL names the songs of many releases
+/// The songs of releases known by their ids alone. GraphQL names the songs of many releases
 /// at once and the gateway then answers for hundreds of songs together.
-async fn songs_of(client: &DeezerClient, releases: &[String]) -> Result<Vec<(u64, Track)>> {
+async fn songs_of(client: &DeezerClient, releases: &[String]) -> Result<Vec<Track>> {
     if releases.is_empty() {
         return Ok(Vec::new());
     }
@@ -230,16 +243,16 @@ async fn named_songs(
     Ok((songs, unnamed))
 }
 
-async fn songs_by_id(client: &DeezerClient, ids: Vec<String>) -> Result<Vec<(u64, Track)>> {
+async fn songs_by_id(client: &DeezerClient, ids: Vec<String>) -> Result<Vec<Track>> {
     let answer = client
         .gw("song.getListData", json!({ "sng_ids": ids }))
         .await
         .context("cannot load songs by their ids")?;
-    Ok(rows(&answer)?.iter().filter_map(ranked).collect())
+    Ok(rows(&answer)?.iter().filter_map(playable).collect())
 }
 
-/// The ranked songs of one release, however many it has.
-async fn release_songs(client: &DeezerClient, release_id: &str) -> Result<Vec<(u64, Track)>> {
+/// The songs of one release, however many it has.
+async fn release_songs(client: &DeezerClient, release_id: &str) -> Result<Vec<Track>> {
     let answer = client
         .gw(
             "song.getListByAlbum",
@@ -247,7 +260,7 @@ async fn release_songs(client: &DeezerClient, release_id: &str) -> Result<Vec<(u
         )
         .await
         .with_context(|| format!("cannot load the songs of album {release_id}"))?;
-    Ok(rows(&answer)?.iter().filter_map(ranked).collect())
+    Ok(rows(&answer)?.iter().filter_map(playable).collect())
 }
 
 fn chunks(ids: &[String], size: usize) -> Vec<Vec<String>> {
@@ -272,9 +285,9 @@ fn length(release: &Value) -> u64 {
     wire::number(&release["SONGS"], &["total"]).unwrap_or(0)
 }
 
-/// A gateway song and its rank. `None` for a song the listener's country has no rights to and no
+/// A gateway song. `None` for a song the listener's country has no rights to and no
 /// other copy of.
-fn ranked(song: &Value) -> Option<(u64, Track)> {
+fn playable(song: &Value) -> Option<Track> {
     let empty = |key: &str| match &song[key] {
         Value::Object(fields) => fields.is_empty(),
         Value::Array(fields) => fields.is_empty(),
@@ -284,8 +297,7 @@ fn ranked(song: &Value) -> Option<(u64, Track)> {
     if empty("RIGHTS") && !replaced {
         return None;
     }
-    let rank = wire::number(song, &["RANK_SNG"]).unwrap_or(0);
-    Some((rank, wire::track(song)?))
+    wire::track(song)
 }
 
 /// Splits releases of these lengths into runs that one request can answer for. A release longer

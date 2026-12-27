@@ -548,6 +548,17 @@ impl MusicApi for LocalClient {
         })
     }
 
+    /// Every file of the artist's songs, a guest song among the albums of its year as well.
+    async fn all_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
+        let mut songs = self.songs_by(artist_id);
+        songs.sort_by_key(|song| {
+            let at = song.album_id.as_ref();
+            let at = at.and_then(|id| self.lookup.albums.get(id.as_str()));
+            Reverse(at.and_then(|&at| self.scanned.albums[at].release_date))
+        });
+        Ok(songs)
+    }
+
     /// The albums the artist only appears on: a track of theirs sits on it, but the album is
     /// credited to someone else. Newest first.
     async fn artist_catalogue(&self, artist_id: &str, _known: &[Track]) -> Result<ArtistCatalogue> {
@@ -1807,7 +1818,7 @@ mod tests {
     /// A song of an artist's own album stays with them when its file credits "Artist feat. Guest"
     /// as one name, and a second take of a title is not left out.
     #[tokio::test]
-    async fn an_artist_has_every_song_of_their_albums_then_the_guest_songs() {
+    async fn an_artist_has_every_song_of_their_albums_and_the_guest_songs() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("music");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1857,7 +1868,7 @@ mod tests {
         assert_eq!(
             titles,
             [
-                "Second", "Duet", "Same Day", "Second", "Tenth", "Undated", "Visit"
+                "Visit", "Second", "Duet", "Same Day", "Second", "Tenth", "Undated"
             ]
         );
     }

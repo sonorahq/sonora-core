@@ -392,23 +392,14 @@ impl CatalogSource {
         self.artist_songs.invalidate(id).await;
     }
 
-    /// The songs of an artist's own page while nothing else is known, and every song once
-    /// [`Self::artist_songs`] has read them. The flag says whether they are all there.
-    pub fn peek_artist_songs(&self, id: &str) -> Option<(Vec<Track>, bool)> {
-        if let Some(songs) = self.artist_songs.peek(id) {
-            return Some((songs.as_ref().clone(), true));
-        }
-        let artist = self.artists.peek(id)?;
-        let ranked = self.catalogues.peek(id);
-        let popular = match &ranked {
-            Some(ranked) if !ranked.top_tracks.is_empty() => &ranked.top_tracks,
-            _ => &artist.top_tracks,
-        };
-        Some((music::artist_songs(popular.clone(), id), false))
+    /// Every song of the artist once [`Self::artist_songs`] has read them.
+    pub fn peek_artist_songs(&self, id: &str) -> Option<Arc<Vec<Track>>> {
+        self.artist_songs.peek(id)
     }
 
-    /// Every song of the artist, popular ones first. Reading them takes some providers a request
-    /// for every album, so it is asked for only by a page that lists them all.
+    /// Every song of the artist, newest release first and each release in its own order. Reading
+    /// them takes some providers a request for every album, so it is asked for only by a page that
+    /// lists them all.
     pub async fn artist_songs(&self, id: &str) -> Result<Arc<Vec<Track>>> {
         self.artist_songs
             .load(id, self.backend.artist_songs(id))
