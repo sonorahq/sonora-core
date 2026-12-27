@@ -645,12 +645,15 @@ impl CatalogSource {
     /// Drops the cached song page, with the album and artist it was built from, so the next
     /// read asks the provider for all three.
     pub async fn invalidate_song(&self, id: &str) {
-        if let Some(page) = self.songs.peek(id) {
-            if let Some(album) = page.track.album_id.as_ref().map(ItemId::as_str) {
+        let track = match self.songs.peek(id) {
+            Some(page) => Some(page.track.clone()),
+            None => self.song_heads.peek(id).map(|head| head.track.clone()),
+        };
+        if let Some(track) = track {
+            if let Some(album) = track.album_id.as_ref().map(ItemId::as_str) {
                 self.albums.invalidate(album).await;
             }
-            if let Some(artist) = page
-                .track
+            if let Some(artist) = track
                 .artist_refs
                 .first()
                 .and_then(|first| first.id.as_ref().map(ItemId::as_str))

@@ -228,7 +228,7 @@ async fn replies_kept_apart_are_read_until_the_last() {
         ..comment("a")
     };
     let rig = rig(vec![vec![Some(vec![opened])]]);
-    *rig.service.answers.lock().unwrap() = vec![vec![comment("one")], vec![comment("two")]];
+    *rig.service.answers.lock().unwrap() = vec![vec![comment("one")], vec![], vec![comment("two")]];
     let comments = rig.comments;
     let sheet = comments.clone().more().await.unwrap();
     assert!(sheet.threads[0].more_replies);

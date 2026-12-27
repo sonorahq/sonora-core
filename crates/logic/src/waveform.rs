@@ -47,7 +47,7 @@ fn range(levels: &[f32]) -> (f32, f32) {
 /// full height: the range itself fills what is above `QUIET`, and anything quieter shrinks
 /// from there towards nothing, so silence still reads as silence.
 fn spread(level: f32, (low, high): (f32, f32)) -> f32 {
-    if high <= low {
+    if high <= low || level <= 0. {
         return level;
     }
     match level < low {
@@ -67,6 +67,8 @@ mod tests {
         assert_eq!(spread(0.8, range), QUIET);
         assert!((spread(0.4, range) - QUIET / 2.).abs() < f32::EPSILON);
         assert_eq!(spread(0., range), 0.);
+        // silence that takes up more of a song than its quiet end is silence all the same
+        assert_eq!(bars(&[0., 0., 1.], 3), [0., 0., 1.]);
         // a song of one level has no range to spread over
         assert_eq!(bars(&[0.5; 4], 2), [0.5, 0.5]);
     }

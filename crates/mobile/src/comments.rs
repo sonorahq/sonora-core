@@ -322,12 +322,20 @@ impl SongComments {
             let signed = self.session().await?;
             reading(&signed)?.comment_replies(&self.id, &thread).await
         };
-        let page = next(&mut listing, open).await?;
+        let mut page = next(&mut listing, open).await?;
+        // A page may come without any reply the app can read while more follow.
+        for _ in 1..PAGES {
+            if page.as_ref().is_none_or(|page| !page.is_empty()) {
+                break;
+            }
+            let opened = async { Err(anyhow::anyhow!("the replies are open already")) };
+            page = next(&mut listing, opened).await?;
+        }
         let mut held = self.held();
         if held.round != round {
             return Ok(());
         }
-        match page.filter(|page| !page.is_empty()) {
+        match page {
             Some(page) => held.discussion.admit_replies(id, page),
             None => held.answers.entry(id.to_owned()).or_default().ended = true,
         }
@@ -595,8 +603,9 @@ impl SongComments {
         self.run(|own| async move {
             let changed = own.held().like(&comment_id, liked);
             if changed {
+                // Held until the answer is taken in, so two answers are in the order of their calls.
+                let _liking = own.liking.lock().await;
                 let written = async {
-                    let _liking = own.liking.lock().await;
                     let signed = own.session().await?;
                     let service: Arc<dyn CommentLikes> = signed
                         .features
