@@ -27,7 +27,7 @@ use music::{
     Genre, GenreDetail, GenreItem, GenreSection, HomeFeed, Isrc, ItemId, MediaKind, MusicApi,
     Offer, OutlineEntry, Page, Pages, Playlist, PlaylistDetail, PlaylistFolder, Quality, RadioSeed,
     SUGGESTIONS, SavedArtist, SignInFailure, SignInProblem, Stream, Track, UserProfile,
-    distinct_covers, escape,
+    distinct_covers, editions, escape,
 };
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -118,6 +118,11 @@ const LATEST: &[(&str, &str)] = &[("order", "DATE"), ("orderDirection", "DESC")]
 /// How many similar artists lend their releases to a thin album rail, and how many each lends.
 const SIMILAR_ARTISTS: usize = 6;
 const SIMILAR_RELEASES: usize = 2;
+/// How many releases of a similar artist are read to find those. A new album alone can take a
+/// dozen, as every version comes in several masters.
+const SIMILAR_LISTING: usize = 25;
+/// The most releases of an artist an album page looks for other versions among.
+const DISCOGRAPHY: usize = 500;
 
 /// How many times a playlist write is run while it finds the playlist stale, and how much
 /// longer each wait between runs is, so a write that followed the last within moments finds
@@ -900,8 +905,8 @@ impl TidalClient {
     }
 
     /// The first `limit` of an artist's releases of one kind, for a rail that only shows a few.
-    /// `filter` is as [`Self::discography`] takes it, and the twins are left for
-    /// [`wire::distinct`] to fold.
+    /// `filter` is as [`Self::discography`] takes it, or `ALL` for albums, EPs and singles in one
+    /// answer, and the twins are left for [`wire::distinct`] to fold.
     async fn releases(
         &self,
         artist_id: &str,
@@ -913,6 +918,18 @@ impl TidalClient {
         query.extend(filter.map(|filter| ("filter", filter)));
         let page = self.get(&releases_path(artist_id), &query).await?;
         Ok(wire::release_list(&page))
+    }
+
+    /// The album `album_id` and the other versions Tidal's own page of it lists, five at most.
+    /// Empty when the page cannot be read.
+    async fn named_versions(&self, album_id: &str) -> Vec<wire::Release> {
+        let mut query = WEB.to_vec();
+        query.push(("albumId", album_id));
+        self.get("/pages/album", &query)
+            .await
+            .map(|page| wire::page_versions(&page))
+            .inspect_err(|error| log::debug!("tidal: versions of {album_id}: {error:#}"))
+            .unwrap_or_default()
     }
 
     /// Every one of an artist's releases of one kind. No `filter` lists albums,
@@ -1661,23 +1678,20 @@ impl MusicApi for TidalClient {
         let Some(artist_id) = artist_id else {
             return Ok(AlbumCatalogue::default());
         };
-        let (more_by, similar) = tokio::join!(
-            // Twice as many as the rail shows, so twins folded away still leave it full.
-            self.releases(artist_id, None, SUGGESTIONS * 2),
+        let (releases, similar, named) = tokio::join!(
+            self.releases(artist_id, Some("ALL"), DISCOGRAPHY),
             self.similar_artists(artist_id),
+            self.named_versions(album_id),
         );
         // Nothing read at all is an error rather than an empty rail, so the catalog does not
         // keep the empty answer for the rest of the session.
-        let (more_by, similar) = match (more_by, similar) {
+        let (releases, similar) = match (releases, similar) {
             (Err(error), Err(_)) => return Err(error.context("cannot read any recommendations")),
-            (more_by, similar) => (more_by.unwrap_or_default(), similar.unwrap_or_default()),
+            (releases, similar) => (releases.unwrap_or_default(), similar.unwrap_or_default()),
         };
-        let mut seen = HashSet::from([ItemId::provider(album_id)]);
-        let mut liked: Vec<Album> = wire::distinct(wire::without(more_by, album_id))
-            .into_iter()
-            .filter(|album| seen.insert(album.id.clone()))
-            .take(SUGGESTIONS)
-            .collect();
+        let more_by = wire::full_length(releases.clone());
+        let versions = wire::versions(releases, named, album_id);
+        let mut liked = editions::distinct(wire::distinct(wire::without(more_by, &versions.ids)));
         if liked.len() < SUGGESTIONS {
             let lenders: Vec<String> = similar
                 .iter()
@@ -1685,29 +1699,34 @@ impl MusicApi for TidalClient {
                 .map(|artist| artist.id.to_string())
                 .collect();
             let lent = stream::iter(lenders)
-                .map(|id| async move {
-                    let releases = self.releases(&id, None, SIMILAR_RELEASES * 2).await?;
-                    anyhow::Ok(
-                        wire::distinct(releases)
-                            .into_iter()
-                            .take(SIMILAR_RELEASES)
-                            .collect::<Vec<_>>(),
-                    )
+                .map(|id| {
+                    let versions = &versions;
+                    async move {
+                        let releases = self.releases(&id, None, SIMILAR_LISTING).await?;
+                        let others = wire::distinct(wire::without(releases, &versions.ids));
+                        anyhow::Ok(
+                            editions::distinct(others)
+                                .into_iter()
+                                .take(SIMILAR_RELEASES)
+                                .collect::<Vec<_>>(),
+                        )
+                    }
                 })
                 .buffered(LOOKUPS)
                 .collect::<Vec<_>>()
                 .await;
-            for album in lent.into_iter().flatten().flatten() {
-                if liked.len() >= SUGGESTIONS {
-                    break;
-                }
-                if seen.insert(album.id.clone()) {
-                    liked.push(album);
-                }
-            }
+            let mut seen: HashSet<ItemId> = liked.iter().map(|album| album.id.clone()).collect();
+            liked.extend(
+                lent.into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|album| seen.insert(album.id.clone())),
+            );
+            liked = editions::distinct(liked);
         }
+        liked.truncate(SUGGESTIONS);
         Ok(AlbumCatalogue {
-            versions: Vec::new(),
+            versions: versions.shown,
             also_like: liked,
             similar,
         })

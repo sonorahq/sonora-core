@@ -64,7 +64,7 @@ pub fn album(source: ytmusic::Album) -> Album {
         .collect::<Vec<_>>()
         .join(", ");
     Album {
-        explicit: false,
+        explicit: source.explicit,
         id: ItemId::provider(source.browse_id),
         name: source.title,
         artists,
@@ -87,6 +87,11 @@ pub fn album(source: ytmusic::Album) -> Album {
         copyrights: Vec::new(),
         added_at: None,
     }
+}
+
+/// The album a shelf card stands for.
+pub fn album_card(card: &serde_json::Value) -> Option<Album> {
+    ytmusic::parse::two_row_album(card).map(album)
 }
 
 pub fn album_detail(source: ytmusic::AlbumDetail) -> AlbumDetail {

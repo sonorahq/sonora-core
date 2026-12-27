@@ -14,7 +14,7 @@ use music::features::{
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Comment,
     Contributor, Feed, Genre, GenreDetail, HomeFeed, MediaKind, MusicApi, Pages, Playlist,
-    PlaylistDetail, RadioSeed, SUGGESTIONS, SavedArtist, SkipSegment, Track, UserProfile, escape,
+    PlaylistDetail, RadioSeed, SavedArtist, SkipSegment, Track, UserProfile, escape,
 };
 use tokio::task::JoinSet;
 use ytmusic::YtMusic;
@@ -22,7 +22,7 @@ use ytmusic::dedup;
 use ytmusic::library::LIKED_SONGS;
 
 use crate::sponsorblock::SponsorBlock;
-use crate::{genres, radio, releases, search, subscriptions, wire};
+use crate::{genres, radio, releases, search, subscriptions, versions, wire};
 
 const PORTRAIT_LIMIT: usize = 24;
 /// Limits concurrent album reads while building an artist's queue.
@@ -510,34 +510,13 @@ impl MusicApi for YouTubeClient {
         Ok(self.album(album_id).await?.tracks)
     }
 
-    /// The artist's own releases without the album the page is already showing. Similar
-    /// artists stay out: the client library reads no similarity off artist pages.
+    /// Similar artists stay out, since the client library reads no similarity off artist pages.
     async fn album_catalogue(
         &self,
         album_id: &str,
         artist_id: Option<&str>,
     ) -> Result<AlbumCatalogue> {
-        let Some(artist_id) = artist_id else {
-            return Ok(AlbumCatalogue::default());
-        };
-        let artist = self
-            .api
-            .artist(artist_id)
-            .await
-            .with_context(|| format!("cannot load more from artist {artist_id}"))?;
-        let also_like = artist
-            .albums
-            .into_iter()
-            .chain(artist.singles)
-            .map(wire::album)
-            .filter(|album| album.id.as_str() != album_id)
-            .take(SUGGESTIONS)
-            .collect();
-        Ok(AlbumCatalogue {
-            versions: Vec::new(),
-            also_like,
-            similar: Vec::new(),
-        })
+        versions::catalogue(&self.api, album_id, artist_id).await
     }
 
     async fn playlist(&self, playlist_id: &str) -> Result<PlaylistDetail> {

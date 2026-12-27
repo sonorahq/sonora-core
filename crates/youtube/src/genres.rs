@@ -311,10 +311,8 @@ fn item(node: &Value) -> Option<GenreItem> {
         }
         return Some(GenreItem::Playlist(playlist));
     }
-    if let Some(source) = parse::two_row_album(node) {
-        let thumb = thumb(&source.thumbnails);
-        let mut album = wire::album(source);
-        album.cover = thumb;
+    if let Some(mut album) = wire::album_card(node) {
+        album.cover = thumb(&parse::thumbnails(node));
         return Some(GenreItem::Album(album));
     }
     if let Some(artist) = artist(node) {

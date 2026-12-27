@@ -518,7 +518,7 @@ pub fn album(value: &Value) -> Option<Album> {
         .and_then(|year| year.parse().ok())
         .unwrap_or(0);
     Some(Album {
-        explicit: false,
+        explicit: explicit_album(value),
         id: ItemId::provider(album_id),
         name: plain(value, &["ALB_TITLE", "title"]).unwrap_or_default(),
         artists,
@@ -537,6 +537,39 @@ pub fn album(value: &Value) -> Option<Album> {
         label: plain(value, &["label", "LABEL"]).unwrap_or_default(),
         copyrights: Vec::new(),
         added_at: when(value, &["ADDED_AT", "time_add", "DATE_ADD"]),
+    })
+}
+
+/// Whether a listing marks an album explicit. Cards, search and album pages of the gateway leave the
+/// flag out and only give the status, where 1 is explicit and 4 is explicit in part.
+fn explicit_album(value: &Value) -> bool {
+    truthy(value, &["explicit_lyrics", "EXPLICIT_LYRICS"])
+        || value
+            .get("EXPLICIT_ALBUM_CONTENT")
+            .and_then(|content| number(content, &["EXPLICIT_LYRICS_STATUS"]))
+            .is_some_and(|status| matches!(status, 1 | 4))
+}
+
+/// One album from Deezer's GraphQL api, which credits no artist here. Its date is the day the
+/// album first came out, whichever edition this is.
+pub fn release(value: &Value) -> Option<Album> {
+    let date = text(value, &["releaseDate"]).and_then(music::ReleaseDate::parse);
+    let cover = |size: &str| value["cover"][size][0].as_str().map(str::to_owned);
+    Some(Album {
+        id: ItemId::provider(value.get("id").and_then(id)?),
+        name: plain(value, &["displayTitle"])?,
+        explicit: truthy(value, &["isExplicit"]),
+        release_type: match text(value, &["type"]) {
+            Some("SINGLES") => ReleaseType::Single,
+            Some("EP") => ReleaseType::Ep,
+            _ => ReleaseType::Album,
+        },
+        cover: cover("small"),
+        cover_large: cover("large"),
+        year: date.map_or(0, |date| date.year() as i32),
+        track_count: number(value, &["tracksCount"]).unwrap_or(0) as u32,
+        release_date: date,
+        ..Album::default()
     })
 }
 
@@ -800,7 +833,7 @@ pub fn unlocks_at(songs: &Value) -> Option<i64> {
 mod tests {
     use serde_json::json;
 
-    use super::{account, hidden, playlist};
+    use super::{account, album, hidden, playlist};
 
     #[test]
     fn an_account_reads_the_same_from_both_apis() {
@@ -831,6 +864,25 @@ mod tests {
         assert!(page(false, false, "1"));
         assert!(page(true, true, "1"));
         assert!(page(true, false, "2"));
+    }
+
+    #[test]
+    fn an_album_is_explicit_by_its_flag_or_its_status() {
+        let explicit = |mut row: serde_json::Value| {
+            row["id"] = json!(1);
+            album(&row).unwrap().explicit
+        };
+        let status =
+            |status| json!({ "EXPLICIT_ALBUM_CONTENT": { "EXPLICIT_LYRICS_STATUS": status } });
+
+        assert!(explicit(json!({ "explicit_lyrics": true })));
+        assert!(explicit(json!({ "EXPLICIT_LYRICS": "1" })));
+        assert!(!explicit(json!({ "EXPLICIT_LYRICS": "0" })));
+        assert!(explicit(status(1)));
+        assert!(explicit(status(4)));
+        // edited, and a rating nobody gave
+        assert!(!explicit(status(3)));
+        assert!(!explicit(status(6)));
     }
 
     #[test]

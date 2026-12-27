@@ -8,6 +8,9 @@ use opensubsonic::data::{
     AlbumId3, ArtistId3, Child, Contributor, ItemDate, ItemGenre, RecordLabel,
 };
 
+/// The brackets a server may put around the version of an album.
+const BRACKETS: [(char, char); 4] = [('(', ')'), ('[', ']'), ('{', '}'), ('<', '>')];
+
 pub fn track(song: Child, cover: Option<String>) -> Track {
     // only an OpenSubsonic server names the album's artists, so a plain one leaves this empty
     let (album_artist, _) = artists_of(
@@ -40,7 +43,7 @@ pub fn track(song: Child, cover: Option<String>) -> Track {
         duration: music::length(Duration::from_secs(song.duration.unwrap_or(0).max(0) as u64)),
         added_at: iso_8601_to_epoch(song.created.as_deref()),
         release_date: music::ReleaseDate::from_parts(song.year.unwrap_or_default(), 0, 0),
-        explicit: song.explicit_status.as_deref() == Some("explicit"),
+        explicit: explicit(song.explicit_status.as_deref()),
         track_number: song.track.unwrap_or(0).max(0) as u32,
         disc_number: song.disc_number.unwrap_or(1).max(1) as u32,
         genres: genres(song.genres.as_deref(), song.genre),
@@ -135,9 +138,9 @@ pub fn album(source: AlbumId3, cover: Option<String>, cover_large: Option<String
     let year = source.year.unwrap_or(0);
     let label = labels(source.record_labels.as_deref());
     Album {
-        explicit: false,
+        explicit: explicit(source.explicit_status.as_deref()),
         id: ItemId::provider(source.id),
-        name: source.name,
+        name: album_name(&source.name, source.version.as_deref()),
         artists,
         artist_refs,
         cover,
@@ -151,6 +154,51 @@ pub fn album(source: AlbumId3, cover: Option<String>, cover_large: Option<String
         added_at: iso_8601_to_epoch(source.created.as_deref()),
     }
     .fitted()
+}
+
+/// Whether an OpenSubsonic server marks a song or an album explicit. A clean edit and one the
+/// server knows nothing about both read as not explicit.
+pub fn explicit(status: Option<&str>) -> bool {
+    status == Some("explicit")
+}
+
+/// The name of an album with its version in brackets, once. Navidrome joins the two itself since
+/// 0.61 unless told not to, even when the name tells the version already, while older releases and
+/// other servers keep the version in its own field.
+pub fn album_name(name: &str, version: Option<&str>) -> String {
+    let version = version.unwrap_or_default().trim();
+    let bare = BRACKETS
+        .iter()
+        .find_map(|&(open, close)| version.strip_prefix(open)?.strip_suffix(close))
+        .unwrap_or(version)
+        .trim();
+    if bare.is_empty() {
+        return name.to_owned();
+    }
+    let title = BRACKETS
+        .iter()
+        .find_map(|(open, close)| name.strip_suffix(&format!(" {open}{bare}{close}")))
+        .unwrap_or(name);
+    match (says_version(title, bare), title == name) {
+        (true, _) => title.to_owned(),
+        (false, false) => name.to_owned(),
+        (false, true) => format!("{name} ({bare})"),
+    }
+}
+
+/// Whether `name` already tells `version`, in brackets or as the words it ends with. A name such as
+/// `Live Through This` does not tell that it is live.
+fn says_version(name: &str, version: &str) -> bool {
+    let (name, version) = (name.to_lowercase(), version.to_lowercase());
+    name.match_indices(&version).any(|(at, _)| {
+        let (front, back) = (&name[..at], &name[at + version.len()..]);
+        let whole =
+            !front.ends_with(char::is_alphanumeric) && !back.starts_with(char::is_alphanumeric);
+        let opened = |letter: char| BRACKETS.iter().any(|(open, _)| *open == letter);
+        let closed = |letter: char| BRACKETS.iter().any(|(_, close)| *close == letter);
+        let bracketed = front.matches(opened).count() > front.matches(closed).count();
+        whole && (bracketed || (back.is_empty() && !front.trim().is_empty()))
+    })
 }
 
 /// The record labels an OpenSubsonic server lists for an album, joined into one credit. A
@@ -329,5 +377,46 @@ mod tests {
         assert_eq!(listed(Some("admin")).owner_id, "Admin");
         assert!(!listed(Some("someone")).owned);
         assert!(!listed(None).owned);
+    }
+
+    #[test]
+    fn an_album_shows_its_version_once() {
+        let cases = [
+            ("Nevermind", None, "Nevermind"),
+            ("Nevermind", Some(" "), "Nevermind"),
+            (
+                "Nevermind",
+                Some("Deluxe Edition"),
+                "Nevermind (Deluxe Edition)",
+            ),
+            ("Nevermind", Some("[Deluxe]"), "Nevermind (Deluxe)"),
+            (
+                "Nevermind (Deluxe Edition)",
+                Some("Deluxe Edition"),
+                "Nevermind (Deluxe Edition)",
+            ),
+            ("Nevermind [Deluxe]", Some("[Deluxe]"), "Nevermind [Deluxe]"),
+            (
+                "Nevermind [Deluxe Edition] (deluxe edition)",
+                Some("deluxe edition"),
+                "Nevermind [Deluxe Edition]",
+            ),
+            (
+                "Nevermind (30th Anniversary Super Deluxe)",
+                Some("super deluxe"),
+                "Nevermind (30th Anniversary Super Deluxe)",
+            ),
+            ("Fearless - Deluxe", Some("Deluxe"), "Fearless - Deluxe"),
+            (
+                "Live Through This",
+                Some("Live"),
+                "Live Through This (Live)",
+            ),
+            ("Alive", Some("live"), "Alive (live)"),
+            ("Live", Some("Live"), "Live (Live)"),
+        ];
+        for (name, version, shown) in cases {
+            assert_eq!(album_name(name, version), shown, "{name} {version:?}");
+        }
     }
 }

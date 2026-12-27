@@ -22,7 +22,7 @@ use music::{
     ArtistRef, Encoding, Genre, GenreDetail, GenreItem, GenreSection, HomeFeed, Isrc, ItemId,
     MediaKind, MusicApi, Offer, Page, Pages, Playlist, PlaylistDetail, Plays, Quality, RadioSeed,
     ReleaseDate, SUGGESTIONS, SavedArtist, Stream, Track, UpcomingRelease, UserProfile,
-    distinct_covers, escape,
+    distinct_covers, editions, escape,
 };
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
@@ -54,6 +54,16 @@ const RESET_PICTURE: &str = "mutation ResetDefaultPlaylistCover($input: ResetDef
     resetDefaultPlaylistCover(input: $input) { __typename \
     ... on ResetDefaultPlaylistCoverMutationOutput { playlist { id } } \
     ... on ResetDefaultPlaylistCoverMutationError { playlistNotFound userIsNotPlaylistOwner isLovedTracksPlaylist } } }";
+
+/// What Deezer knows of an album and of the other versions it lists for it, with the name of the
+/// artist beside them. The artist's own listing leaves most clean editions out, this does not.
+const VERSIONS: &str = "fragment Release on Album { \
+    id displayTitle isExplicit type tracksCount releaseDate \
+    cover { small: urls(pictureRequest: {width: 300, height: 300}) \
+    large: urls(pictureRequest: {width: 1200, height: 1200}) } } \
+    query Versions($album: String!, $artist: String!) { artist(artistId: $artist) { name } \
+    album(albumId: $album) { ...Release \
+    alternativeVersions(first: 50) { edges { node { ...Release } } } } }";
 
 /// The audio formats `get_url` knows, best first. The license decides which ones come back, and
 /// a track never mastered in hi-res answers no url for `FLAC_24`, so the next format is tried.
@@ -164,6 +174,9 @@ const BACKOFF: Duration = Duration::from_secs(1);
 /// How long an album waits for its full tracklist before it opens with the tracks the album
 /// answer embeds.
 const TRACKLIST_WAIT: Duration = Duration::from_secs(10);
+
+/// How long the rail waits for the versions Deezer names before it goes by the artist's listing.
+const VERSIONS_WAIT: Duration = Duration::from_secs(5);
 
 /// The public api's error codes for a call that goes through once asked again later.
 const QUOTA_ERROR: u64 = 4;
@@ -936,27 +949,31 @@ impl DeezerClient {
         }
     }
 
-    /// Up to `SUGGESTIONS` of the artist's own albums without the album the page is already
-    /// showing. One more is asked for, since the page's album may be among them.
-    async fn more_from_artist(&self, album_id: &str, artist_id: &str) -> Result<Vec<Album>> {
+    /// Everything the artist put out, as Deezer lists it, which credits no artist.
+    async fn releases(&self, artist_id: &str) -> Result<Vec<Album>> {
         let page = self
             .public(&format!(
-                "/artist/{}/albums?limit={}",
-                escape::component(artist_id),
-                SUGGESTIONS + 1
+                "/artist/{}/albums?limit={DISCOGRAPHY}",
+                escape::component(artist_id)
             ))
             .await
-            .with_context(|| format!("cannot load more from artist {artist_id}"))?;
-        Ok(page
-            .get("data")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(wire::album)
-            .filter(|album| album.id.as_str() != album_id)
-            .take(SUGGESTIONS)
-            .collect())
+            .with_context(|| format!("cannot load the releases of artist {artist_id}"))?;
+        Ok(wire::rows(&page).iter().filter_map(wire::album).collect())
+    }
+
+    /// What Deezer answers [`VERSIONS`] with, null where it does not know the album.
+    async fn named_versions(&self, album_id: &str, artist_id: &str) -> Result<Value> {
+        let jwt = self.jwt().await?;
+        let ids = json!({ "album": album_id, "artist": artist_id });
+        let mut answer = self.pipe_answer(&jwt, VERSIONS, ids).await?;
+        let data = answer.get_mut("data").map(Value::take).unwrap_or_default();
+        if data["album"].is_null() {
+            log::warn!(
+                "deezer: no versions of album {album_id}: {}",
+                answer["errors"]
+            );
+        }
+        Ok(data)
     }
 
     /// Up to `SUGGESTIONS` artists Deezer lists as related, for the rail's artists tab.
@@ -1757,38 +1774,56 @@ impl MusicApi for DeezerClient {
         let Some(artist_id) = artist_id else {
             return Ok(AlbumCatalogue::default());
         };
-        let detail_path = format!("/artist/{}", escape::component(artist_id));
-        let (detail, more_by, similar) = tokio::join!(
-            self.public(&detail_path),
-            self.more_from_artist(album_id, artist_id),
+        let (named, releases, similar) = tokio::join!(
+            tokio::time::timeout(VERSIONS_WAIT, self.named_versions(album_id, artist_id)),
+            self.releases(artist_id),
             self.similar_artists(artist_id),
         );
-        let own = ArtistRef {
-            name: detail
+        let named = named
+            .map_err(anyhow::Error::from)
+            .flatten()
+            .unwrap_or_else(|error| {
+                log::warn!("deezer: cannot read the versions of album {album_id}: {error:#}");
+                Value::Null
+            });
+        // Nothing read at all is an error rather than an empty rail, so the catalog does not
+        // keep the empty answer for the rest of the session.
+        let (mut releases, similar) = match (releases, similar) {
+            (Err(error), Err(_)) => return Err(error.context("cannot read any recommendations")),
+            pair => {
+                if let Err(error) = &pair.0 {
+                    log::warn!("deezer: cannot read more from this artist: {error:#}");
+                }
+                if let Err(error) = &pair.1 {
+                    log::warn!("deezer: cannot read related artists: {error:#}");
+                }
+                (pair.0.unwrap_or_default(), pair.1.unwrap_or_default())
+            }
+        };
+        let name = match wire::plain(&named["artist"], &["name"]) {
+            Some(name) => name,
+            None => self
+                .public(&format!("/artist/{}", escape::component(artist_id)))
+                .await
                 .ok()
                 .and_then(|detail| wire::plain(&detail, &["name"]))
                 .unwrap_or_default(),
+        };
+        let own = ArtistRef {
+            name,
             id: Some(ItemId::provider(artist_id)),
             channel: false,
         };
-        // Nothing read at all is an error rather than an empty rail, so the catalog does not
-        // keep the empty answer for the rest of the session.
-        let (more_by, similar) = match (more_by, similar) {
-            (Err(error), Err(_)) => return Err(error.context("cannot read any recommendations")),
-            pair => pair,
-        };
-        if let Err(error) = &more_by {
-            log::warn!("deezer: cannot read more from this artist: {error:#}");
-        }
-        if let Err(error) = &similar {
-            log::warn!("deezer: cannot read related artists: {error:#}");
-        }
-        let (more_by, similar) = (more_by.unwrap_or_default(), similar.unwrap_or_default());
-        let mut seen = HashSet::new();
-        let mut liked: Vec<Album> = more_by
+        let page = ItemId::provider(album_id);
+        let versions = versions_of(&page, &releases, &named["album"]);
+        let mut seen: HashSet<ItemId> = versions.iter().map(|album| album.id.clone()).collect();
+        seen.insert(page);
+        releases.retain(|album| !seen.contains(&album.id));
+        let mut liked: Vec<Album> = editions::distinct(releases)
             .into_iter()
-            .map(|album| album.credit(&own))
             .filter(|album| seen.insert(album.id.clone()))
+            .take(SUGGESTIONS)
+            .map(|album| album.credit(&own))
             .collect();
         // One artist at a time, so a thin rail never holds more than one slot of the
         // quota while a search waits for its own.
@@ -1797,21 +1832,21 @@ impl MusicApi for DeezerClient {
                 if liked.len() >= SUGGESTIONS {
                     break;
                 }
-                match self.more_from_artist(album_id, artist.id.as_str()).await {
+                match self.releases(artist.id.as_str()).await {
                     Ok(releases) => {
                         let theirs = ArtistRef {
                             name: artist.name.clone(),
                             id: Some(ItemId::provider(artist.id.to_string())),
                             channel: false,
                         };
-                        for album in releases.into_iter().take(SIMILAR_RELEASES) {
-                            if liked.len() >= SUGGESTIONS {
-                                break;
-                            }
-                            if seen.insert(album.id.clone()) {
-                                liked.push(album.credit(&theirs));
-                            }
-                        }
+                        let wanted = SIMILAR_RELEASES.min(SUGGESTIONS - liked.len());
+                        liked.extend(
+                            editions::distinct(releases)
+                                .into_iter()
+                                .filter(|album| seen.insert(album.id.clone()))
+                                .take(wanted)
+                                .map(|album| album.credit(&theirs)),
+                        );
                     }
                     Err(error) => {
                         log::warn!(
@@ -1823,7 +1858,10 @@ impl MusicApi for DeezerClient {
             }
         }
         Ok(AlbumCatalogue {
-            versions: Vec::new(),
+            versions: versions
+                .into_iter()
+                .map(|album| album.credit(&own))
+                .collect(),
             also_like: liked,
             similar,
         })
@@ -2188,6 +2226,35 @@ impl PlaylistCovers for DeezerClient {
     }
 }
 
+/// The other versions of the album `page`, from the artist's `releases` and from what Deezer
+/// answers of the album in [`VERSIONS`]. A release in both keeps what the listing says,
+/// since its date is the edition's own rather than the album's.
+fn versions_of(page: &ItemId, releases: &[Album], named: &Value) -> Vec<Album> {
+    let others: Vec<Album> = named["alternativeVersions"]["edges"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|edge| wire::release(&edge["node"]))
+        .collect();
+    let known: HashSet<ItemId> = others.iter().map(|album| album.id.clone()).collect();
+    let mut pool = releases.to_vec();
+    for album in wire::release(named).into_iter().chain(others) {
+        if pool.iter().all(|listed| listed.id != album.id) {
+            pool.push(album);
+        }
+    }
+    let name = pool
+        .iter()
+        .find(|album| album.id == *page)
+        .map_or("", |album| album.name.as_str());
+    let own = pool
+        .iter()
+        .filter(|album| known.contains(&album.id) && album.id != *page)
+        .cloned()
+        .collect();
+    editions::merged(name, own, editions::versions(&pool, page))
+}
+
 /// Locks a mutex whose guarded value is still sound after a panic elsewhere.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -2244,4 +2311,51 @@ fn formats_from(quality: Quality) -> &'static [&'static str] {
         Quality::Normal | Quality::Low => 3,
     };
     &FORMATS[first..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_come_from_deezer_and_from_the_names_in_the_listing() {
+        let listed = |id: u32, title: &str, explicit: bool, date: &str| {
+            wire::album(&json!({
+                "id": id, "title": title, "explicit_lyrics": explicit,
+                "record_type": "album", "release_date": date,
+            }))
+            .unwrap()
+        };
+        let node = |id: &str, title: &str, explicit: bool| {
+            json!({
+                "id": id, "displayTitle": title, "isExplicit": explicit, "type": "ALBUM",
+                "tracksCount": 12, "releaseDate": "2024-08-23T00:00:00.000Z",
+            })
+        };
+        let releases = [
+            listed(1, "Sweet (Deluxe)", true, "2025-02-14"),
+            listed(2, "Sweet", true, "2024-08-23"),
+            listed(3, "Sweet (Live)", false, "2025-06-01"),
+            listed(4, "Sweet 25", true, "2025-08-23"),
+            listed(5, "Other", false, "2020-01-01"),
+        ];
+        // the clean edition is the page's own album and is missing from the artist's listing
+        let mut named = node("9", "Sweet", false);
+        named["alternativeVersions"] = json!({ "edges": [
+            { "node": node("4", "Sweet 25", true) },
+            { "node": node("1", "Sweet (Deluxe)", true) },
+            { "node": node("2", "Sweet", true) },
+        ] });
+        let ids = |page: &str, named: &Value| -> Vec<String> {
+            versions_of(&ItemId::provider(page), &releases, named)
+                .iter()
+                .map(|album| album.id.to_string())
+                .collect()
+        };
+
+        assert_eq!(ids("9", &named), ["2", "1", "4", "3"]);
+        assert_eq!(ids("2", &Value::Null), ["1", "3"]);
+        let deluxe = &versions_of(&ItemId::provider("9"), &releases, &named)[1];
+        assert_eq!(deluxe.year, 2025);
+    }
 }

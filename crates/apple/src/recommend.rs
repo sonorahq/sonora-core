@@ -1,15 +1,15 @@
-//! What an artist or an album page fills in behind its own rows, from the views the
-//! web player reads its own rails off: every album of an artist with its appears-on view, and the related-albums view of an album with more from the same artist and its
-//! neighbours beside it. A view that comes back empty leaves its rail off the page rather
-//! than failing it.
+//! What an artist or an album page fills in behind its own rows, from the views the web player
+//! reads its own rails off: every album of an artist with its appears-on view, and the other
+//! versions and related albums of an album with more from the same artist and its neighbours beside
+//! them. A view that comes back empty leaves its rail off the page rather than failing it.
 
 use std::collections::HashSet;
 
 use anyhow::{Context as _, Result};
 use jiff::civil::Date;
-use music::escape;
 use music::{
     Album, AlbumCatalogue, ArtistCatalogue, ItemId, ReleaseDate, SUGGESTIONS, SavedArtist, Track,
+    editions, escape,
 };
 
 use crate::client::{ALBUM_ARTISTS, AppleClient, Missing};
@@ -27,6 +27,27 @@ const ALBUM_PAGES: usize = 10;
 
 /// The page size for Apple's ranked artist songs.
 const SONG_PAGE: usize = 100;
+
+/// What the views of an album's own page say.
+#[derive(Default)]
+struct Neighbours {
+    /// The album itself, when the catalog has it.
+    page: Option<Album>,
+    /// The other editions Apple groups with the album. It knows more than the names tell, such as
+    /// an anthology or a live set under a name of its own, but leaves out remixes of a single.
+    versions: Vec<Album>,
+    related: Vec<Album>,
+}
+
+/// What an album page takes from its artist. Any list may hold the page's own album.
+#[derive(Default)]
+struct Releases {
+    /// The releases Apple puts on the artist page, one edition of each album, often a deluxe one.
+    shown: Vec<Album>,
+    /// The artist's releases in every edition, the most popular first.
+    listing: Vec<Album>,
+    similar: Vec<SavedArtist>,
+}
 
 /// Every album of one artist, newest first, and its appears-on view, once a library id has been
 /// turned into the catalog's. Uploaded albums from the user's library are merged into the
@@ -172,79 +193,110 @@ pub(crate) async fn artist_tracks(client: &AppleClient, artist_id: &str) -> Resu
     Ok(music::artist_songs(tracks, &artist_id))
 }
 
-/// The related-albums view of one album, without the album itself. A library album that is
-/// not in the catalog has no related albums to read.
-async fn related_albums(client: &AppleClient, album_id: &str) -> Result<Vec<Album>> {
-    if AppleClient::is_mine(album_id) {
-        return Ok(Vec::new());
-    }
-    let body = client
-        .get(
-            &client.catalog(&format!("/albums/{}", escape::component(album_id))),
-            &[("views", "related-albums"), ALBUM_ARTISTS],
-        )
-        .await
-        .context("cannot read the related albums")?;
+/// The page's own album with its other versions and related albums. A library album answers with
+/// its catalog copy alone, since Apple leaves views out on the way from the library, and one that
+/// is not in the catalog with nothing.
+async fn neighbours(client: &AppleClient, album_id: &str) -> Result<Neighbours> {
+    let id = escape::component(album_id);
+    let mine = AppleClient::is_mine(album_id);
+    let path = match mine {
+        true => format!("/me/library/albums/{id}/catalog"),
+        false => client.catalog(&format!("/albums/{id}")),
+    };
+    let query = [("views", "other-versions,related-albums"), ALBUM_ARTISTS];
+    let body = match client.get(&path, &query).await {
+        Err(error) if mine && error.is::<Missing>() => return Ok(Neighbours::default()),
+        answered => answered.context("cannot read the related albums")?,
+    };
     let answered: wire::Answer = wire::answer(&body);
     let found = answered
         .data
         .first()
         .context("apple music has no such album")?;
-    Ok(wire::view(found, "related-albums")
-        .iter()
-        .filter_map(wire::album)
-        .filter(|album| album.id.as_str() != album_id)
-        .collect())
+    let albums = |view| {
+        wire::view(found, view)
+            .iter()
+            .filter_map(wire::album)
+            .collect()
+    };
+    Ok(Neighbours {
+        page: wire::album(found),
+        versions: albums("other-versions"),
+        related: albums("related-albums"),
+    })
 }
 
-/// The artist's own releases without the album the page is already showing, with the
-/// artists Apple lists as similar beside them, read in a single request.
+/// The artist's own releases, with the artists Apple lists as similar beside them. The listing
+/// takes a request of its own, made only when `every_edition` asks for it, and stays empty when
+/// that request fails.
 async fn more_from_artist(
     client: &AppleClient,
-    album_id: &str,
     artist_id: &str,
-) -> Result<(Vec<Album>, Vec<SavedArtist>)> {
+    every_edition: bool,
+) -> Result<Releases> {
     let catalog_id = match client.catalog_artist(artist_id).await {
         Ok(id) => id,
         Err(_) if AppleClient::is_mine(artist_id) => {
-            return library_more_from_artist(client, album_id, artist_id).await;
+            return library_more_from_artist(client, artist_id).await;
         }
         Err(error) => return Err(error),
     };
-    let body = client
-        .get(
-            &client.catalog(&format!("/artists/{}", escape::component(&catalog_id))),
-            &[
-                ("views", "full-albums,singles,similar-artists"),
-                ALBUM_ARTISTS,
-            ],
-        )
-        .await
-        .context("cannot read more from this artist")?;
+    let path = client.catalog(&format!("/artists/{}", escape::component(&catalog_id)));
+    let views = [
+        ("views", "full-albums,singles,similar-artists"),
+        ALBUM_ARTISTS,
+    ];
+    let (answered, listing) = tokio::join!(client.get(&path, &views), async {
+        match every_edition {
+            true => popular_releases(client, &path).await,
+            false => Ok(Vec::new()),
+        }
+    });
+    let body = answered.context("cannot read more from this artist")?;
     let answered: wire::Answer = wire::answer(&body);
     let found = answered
         .data
         .first()
         .context("apple music has no such artist")?;
-    let more = wire::view(found, "full-albums")
+    let shown = wire::view(found, "full-albums")
         .iter()
         .chain(wire::view(found, "singles").iter())
         .filter_map(wire::album)
-        .filter(|album| album.id.as_str() != album_id)
         .collect();
     let similar = wire::view(found, "similar-artists")
         .iter()
         .filter_map(wire::similar_artist)
         .collect();
-    Ok((more, similar))
+    let listing = listing.unwrap_or_else(|error| {
+        log::warn!("apple: cannot read every edition by {catalog_id}: {error:#}");
+        Vec::new()
+    });
+    Ok(Releases {
+        shown,
+        listing,
+        similar,
+    })
+}
+
+/// The first page of every edition of an artist's releases, which Apple sorts by popularity.
+/// `artist` is the catalog path of the artist.
+async fn popular_releases(client: &AppleClient, artist: &str) -> Result<Vec<Album>> {
+    let limit = ALBUM_PAGE.to_string();
+    let body = match client
+        .get(
+            &format!("{artist}/albums"),
+            &[("limit", &limit), ALBUM_ARTISTS],
+        )
+        .await
+    {
+        Err(error) if error.is::<Missing>() => return Ok(Vec::new()),
+        answered => answered?,
+    };
+    Ok(wire::outline(&body).read(&wire::album))
 }
 
 /// The library-only releases of an artist that has no catalog equivalent.
-async fn library_more_from_artist(
-    client: &AppleClient,
-    album_id: &str,
-    artist_id: &str,
-) -> Result<(Vec<Album>, Vec<SavedArtist>)> {
+async fn library_more_from_artist(client: &AppleClient, artist_id: &str) -> Result<Releases> {
     let body = match client
         .get(
             &format!(
@@ -256,18 +308,17 @@ async fn library_more_from_artist(
         .await
     {
         Ok(body) => body,
-        Err(error) if error.is::<Missing>() => return Ok((Vec::new(), Vec::new())),
+        Err(error) if error.is::<Missing>() => return Ok(Releases::default()),
         Err(error) => {
             return Err(error).context("cannot read library albums from this artist");
         }
     };
-    let outline = wire::outline(&body);
-    let more = outline
-        .read(&wire::library_album)
-        .into_iter()
-        .filter(|album| album.id.as_str() != album_id)
-        .collect();
-    Ok((more, Vec::new()))
+    let listing = wire::outline(&body).read(&wire::library_album);
+    Ok(Releases {
+        shown: listing.clone(),
+        listing,
+        similar: Vec::new(),
+    })
 }
 
 /// A few releases by one similar artist, skipping the page's own album.
@@ -310,62 +361,110 @@ async fn similar_releases(client: &AppleClient, album_id: &str, similar: &[Strin
     releases
 }
 
-/// The related-albums view of one album with the artist's own releases first, topped up
-/// from similar artists while the rail is thin, read together and deduplicated by id.
-/// Either half failing only empties its own half; the page keeps the other.
+/// The other versions of one album and a rail of what to play next: the artist's own releases,
+/// then the related albums, topped up from similar artists while the rail is thin. Either half
+/// failing only empties its own half and the page keeps the other.
 pub(crate) async fn album_catalogue(
     client: &AppleClient,
     album_id: &str,
     artist_id: Option<&str>,
 ) -> Result<AlbumCatalogue> {
-    let related = related_albums(client, album_id);
+    // A library album spends the request for the listing on finding its catalog copy instead.
+    let every_edition = !AppleClient::is_mine(album_id);
     let more = async {
         match artist_id {
-            Some(artist_id) => more_from_artist(client, album_id, artist_id).await,
-            None => Ok((Vec::new(), Vec::new())),
+            Some(artist_id) => more_from_artist(client, artist_id, every_edition).await,
+            None => Ok(Releases::default()),
         }
     };
-    let (also_like, more) = tokio::join!(related, more);
+    let (neighbours, more) = tokio::join!(neighbours(client, album_id), more);
     // Nothing read at all is an error rather than an empty rail, so the catalog does not keep
     // the empty answer for the rest of the session.
-    let (also_like, more) = match (also_like, more) {
+    let (neighbours, more) = match (neighbours, more) {
         (Err(error), Err(_)) => return Err(error.context("cannot read any recommendations")),
         (Err(error), _) if artist_id.is_none() => return Err(error),
         pair => pair,
     };
-    if let Err(error) = &also_like {
+    let neighbours = neighbours.unwrap_or_else(|error| {
         log::warn!("apple: cannot read the related albums: {error:#}");
-    }
-    let (more_by, similar) = match more {
-        Ok(more) => more,
-        Err(error) => {
-            log::warn!("apple: cannot read more from this artist: {error:#}");
-            (Vec::new(), Vec::new())
-        }
+        Neighbours::default()
+    });
+    let more = more.unwrap_or_else(|error| {
+        log::warn!("apple: cannot read more from this artist: {error:#}");
+        Releases::default()
+    });
+    let similar = more.similar.clone();
+    let own = match &neighbours.page {
+        Some(page) => page.id.clone(),
+        None => ItemId::provider(album_id),
     };
-    let mut seen = HashSet::new();
-    let mut liked: Vec<Album> = more_by
-        .into_iter()
-        .chain(also_like.unwrap_or_default())
-        .filter(|album| seen.insert(album.id.clone()))
-        .take(SUGGESTIONS)
-        .collect();
-    let similar_ids: Vec<String> = similar.iter().map(|artist| artist.id.to_string()).collect();
-    if liked.len() < SUGGESTIONS && !similar_ids.is_empty() {
-        for album in similar_releases(client, album_id, &similar_ids).await {
-            if liked.len() >= SUGGESTIONS {
-                break;
-            }
-            if seen.insert(album.id.clone()) {
-                liked.push(album);
-            }
-        }
+    let mut catalogue = arrange(&own, neighbours, more);
+    if catalogue.also_like.len() < SUGGESTIONS && !similar.is_empty() {
+        let similar_ids: Vec<String> = similar.iter().map(|artist| artist.id.to_string()).collect();
+        let releases = similar_releases(client, own.as_str(), &similar_ids).await;
+        let versions = &catalogue.versions;
+        let fresh = releases
+            .into_iter()
+            .filter(|album| !versions.iter().any(|version| version.id == album.id));
+        catalogue.also_like.extend(fresh);
+        catalogue.also_like = rail(catalogue.also_like);
     }
-    Ok(AlbumCatalogue {
-        versions: Vec::new(),
-        also_like: liked,
-        similar: similar.into_iter().take(SUGGESTIONS).collect(),
-    })
+    Ok(catalogue)
+}
+
+/// Sorts what was read for the page of album `id` into its other versions and the rail under
+/// them. Apple's own list of versions wins and the names add what it leaves out.
+fn arrange(id: &ItemId, neighbours: Neighbours, more: Releases) -> AlbumCatalogue {
+    let mut seen = HashSet::new();
+    let every: Vec<Album> = neighbours
+        .page
+        .iter()
+        .chain(&neighbours.versions)
+        .chain(&more.listing)
+        .chain(&more.shown)
+        .filter(|album| seen.insert(album.id.clone()))
+        .cloned()
+        .collect();
+    let name = every
+        .iter()
+        .find(|album| album.id == *id)
+        .map_or("", |album| album.name.as_str());
+    let named = editions::versions(&every, id);
+    let mut versions = editions::merged(name, neighbours.versions, named);
+    versions.retain(|album| album.id != *id);
+    let mut taken: HashSet<ItemId> = versions.iter().map(|album| album.id.clone()).collect();
+    taken.insert(id.clone());
+
+    // The artist page may show a deluxe edition, so each release gives way to its plainest one.
+    let repeats = editions::repeats(&every);
+    let plainest = |album: Album| match repeats.contains(&album.id) {
+        true => editions::versions(&every, &album.id)
+            .into_iter()
+            .next()
+            .unwrap_or(album),
+        false => album,
+    };
+    let also_like = more
+        .shown
+        .into_iter()
+        .map(plainest)
+        .chain(neighbours.related)
+        .filter(|album| !taken.contains(&album.id))
+        .collect();
+    AlbumCatalogue {
+        versions,
+        also_like: rail(also_like),
+        similar: more.similar.into_iter().take(SUGGESTIONS).collect(),
+    }
+}
+
+/// The first of `albums` that fit a rail, each album once.
+fn rail(mut albums: Vec<Album>) -> Vec<Album> {
+    let mut seen = HashSet::new();
+    albums.retain(|album| seen.insert(album.id.clone()));
+    let mut albums = editions::distinct(albums);
+    albums.truncate(SUGGESTIONS);
+    albums
 }
 
 /// A feed read asks for descending dates so it can stop after the page crossing the cutoff.
@@ -423,4 +522,54 @@ async fn album_pages(
         }
     }
     Ok((albums, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn album(id: &str, name: &str, tracks: u32) -> Album {
+        Album {
+            id: ItemId::provider(id),
+            name: name.into(),
+            year: 2024,
+            track_count: tracks,
+            ..Album::default()
+        }
+    }
+
+    fn ids(albums: &[Album]) -> Vec<&str> {
+        albums.iter().map(|album| album.id.as_str()).collect()
+    }
+
+    /// Apple files an anthology under the album although its name does not say so, and its artist
+    /// page shows the deluxe edition of the others.
+    #[test]
+    fn versions_join_apples_list_with_the_names_and_leave_the_rail() {
+        let page = album("page", "Poets", 16);
+        let anthology = album("anthology", "Poets: The Anthology", 31);
+        let live = album("live", "Poets (Live)", 9);
+        let folklore = album("folklore", "Folklore", 16);
+        let deluxe = album("deluxe", "Folklore (Deluxe Version)", 17);
+        let catalogue = arrange(
+            &page.id,
+            Neighbours {
+                page: Some(page.clone()),
+                versions: vec![anthology.clone()],
+                related: vec![live.clone(), folklore.clone()],
+            },
+            Releases {
+                shown: vec![
+                    anthology,
+                    deluxe.clone(),
+                    page.clone(),
+                    album("lover", "Lover", 18),
+                ],
+                listing: vec![deluxe, live, folklore],
+                similar: Vec::new(),
+            },
+        );
+        assert_eq!(ids(&catalogue.versions), ["anthology", "live"]);
+        assert_eq!(ids(&catalogue.also_like), ["folklore", "lover"]);
+    }
 }

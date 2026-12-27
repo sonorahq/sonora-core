@@ -10,6 +10,7 @@ use futures::{StreamExt as _, stream};
 use music::Library;
 use music::answer::{self, Bounded as _, MOST_ENTRIES};
 use music::cover::{self, CoverLimits};
+use music::editions;
 use music::escape;
 use music::features::{
     CollectionRadio, PlaylistCovers, PlaylistOrder, PlaylistVisibility, Radio, RadioStations,
@@ -973,9 +974,9 @@ impl SubsonicClient {
         );
         let year = detail.year.unwrap_or(0);
         Album {
-            explicit: false,
+            explicit: wire::explicit(detail.explicit_status.as_deref()),
             id: ItemId::provider(id),
-            name: detail.name.clone(),
+            name: wire::album_name(&detail.name, detail.version.as_deref()),
             artists,
             artist_refs,
             cover,
@@ -1041,9 +1042,13 @@ impl SubsonicClient {
         }
     }
 
-    /// Up to `SUGGESTIONS` of the artist's own albums in the chosen library, without the album
-    /// the page is already showing.
-    async fn more_from_artist(&self, album_id: &str, artist_id: &str) -> Result<Vec<Album>> {
+    /// The other versions of the album the page shows, then up to `SUGGESTIONS` of the artist's
+    /// other albums, each once. Both come from the artist's albums in the chosen library.
+    async fn more_from_artist(
+        &self,
+        album_id: &str,
+        artist_id: &str,
+    ) -> Result<(Vec<Album>, Vec<Album>)> {
         let held = self.library_albums().await?;
         let detail = self
             .client
@@ -1051,14 +1056,19 @@ impl SubsonicClient {
             .await
             .map_err(bare)
             .with_context(|| format!("cannot load more from artist {artist_id}"))?;
-        Ok(detail
+        let mut releases: Vec<Album> = detail
             .album
             .into_iter()
             .filter(|album| held.as_ref().is_none_or(|held| held.contains(&album.id)))
             .map(|album| self.convert_album(album))
-            .filter(|album| album.id.as_str() != album_id)
-            .take(SUGGESTIONS)
-            .collect())
+            .collect();
+        let shown = ItemId::provider(album_id);
+        let versions = editions::versions(&releases, &shown);
+        releases
+            .retain(|album| album.id != shown && !versions.iter().any(|held| held.id == album.id));
+        let mut more = editions::distinct(releases);
+        more.truncate(SUGGESTIONS);
+        Ok((versions, more))
     }
 
     /// Up to `SUGGESTIONS` artists the server lists as similar, for the rail's artists tab.
@@ -1088,9 +1098,9 @@ impl SubsonicClient {
             .collect())
     }
 
-    /// A few albums each from the first similar artists, skipping the page's own album and
-    /// anything outside the chosen library. This is the cross-artist half of the rail. One
-    /// artist failing only shortens the rail, and an unreadable library leaves it empty.
+    /// A few albums each from the first similar artists, every one once, skipping the page's own
+    /// album and anything outside the chosen library. This is the cross-artist half of the rail.
+    /// One artist failing only shortens the rail, and an unreadable library leaves it empty.
     async fn similar_releases(&self, album_id: &str, similar: &[SavedArtist]) -> Vec<Album> {
         let held = match self.library_albums().await {
             Ok(held) => held,
@@ -1113,12 +1123,15 @@ impl SubsonicClient {
                         return None;
                     }
                 };
+                let releases = detail
+                    .album
+                    .into_iter()
+                    .filter(|album| held.as_ref().is_none_or(|held| held.contains(&album.id)))
+                    .map(|album| client.convert_album(album))
+                    .collect();
                 Some(
-                    detail
-                        .album
+                    editions::distinct(releases)
                         .into_iter()
-                        .filter(|album| held.as_ref().is_none_or(|held| held.contains(&album.id)))
-                        .map(|album| client.convert_album(album))
                         .filter(|album| album.id.as_str() != album_id)
                         .take(SIMILAR_RELEASES)
                         .collect::<Vec<Album>>(),
@@ -1679,8 +1692,10 @@ impl MusicApi for SubsonicClient {
         if let Err(error) = &similar {
             log::warn!("subsonic: cannot read similar artists: {error:#}");
         }
-        let (more_by, similar) = (more_by.unwrap_or_default(), similar.unwrap_or_default());
-        let mut seen = HashSet::new();
+        let (versions, more_by) = more_by.unwrap_or_default();
+        let similar = similar.unwrap_or_default();
+        // An album two artists made is listed under both, and so are its versions.
+        let mut seen: HashSet<ItemId> = versions.iter().map(|album| album.id.clone()).collect();
         let mut liked: Vec<Album> = more_by
             .into_iter()
             .filter(|album| seen.insert(album.id.clone()))
@@ -1696,7 +1711,7 @@ impl MusicApi for SubsonicClient {
             }
         }
         Ok(AlbumCatalogue {
-            versions: Vec::new(),
+            versions,
             also_like: liked,
             similar,
         })

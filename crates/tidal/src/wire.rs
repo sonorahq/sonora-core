@@ -8,7 +8,7 @@ use std::time::Duration;
 use jiff::civil::Date;
 use music::{
     Album, ArtistRef, Contributor, Credit, Follower, Genre, GenreItem, GenreSection, ItemId,
-    Playlist, ReleaseType, SavedArtist, Track, TrackId, calendar,
+    Playlist, ReleaseType, SavedArtist, Track, TrackId, calendar, editions,
 };
 use serde_json::Value;
 
@@ -32,17 +32,29 @@ const TIDAL_IMAGES: &str = "https://resources.tidal.com/images/";
 const GENRE: &str = "640x426";
 /// The media tag of an album whose master Tidal serves in hi-res.
 const HIRES: &str = "HIRES_LOSSLESS";
+/// What Tidal titles the module of an album page that lists the other versions of the album, in the
+/// language every request asks for.
+const OTHER_VERSIONS: &str = "Other versions";
 /// The fewest tracks a release Tidal calls a single has to hold to be read as an EP.
 const EP_TRACKS: u32 = 4;
 
 /// An album as a catalogue listing reads it, before [`distinct`] folds the masters of one
 /// release into one.
+#[derive(Clone)]
 pub struct Release {
     album: Album,
     twin: Twin,
-    explicit: bool,
     hires: bool,
+    atmos_only: bool,
     popularity: u64,
+}
+
+/// The other versions of an album, as [`versions`] finds them.
+pub struct Versions {
+    /// The versions to show, plainest first and each of them once.
+    pub shown: Vec<Album>,
+    /// Every release that is the album or a version of it, the ones not shown included.
+    pub ids: HashSet<ItemId>,
 }
 
 /// What two masters of one release share. The title, version and artist are compared without
@@ -280,7 +292,10 @@ pub fn album(wrapper: &Value) -> Option<Album> {
         .unwrap_or_default();
     let cover = text(value, "cover");
     Some(Album {
-        explicit: false,
+        explicit: value
+            .get("explicit")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         id: ItemId::provider(id),
         name: text(value, "title")?.to_owned(),
         artists,
@@ -346,15 +361,11 @@ pub fn release(wrapper: &Value) -> Option<Release> {
         .and_then(|metadata| metadata.get("tags"))
         .and_then(Value::as_array)
         .is_some_and(|tags| tags.iter().any(|tag| tag.as_str() == Some(HIRES)));
-    let explicit = value
-        .get("explicit")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     Some(Release {
         album,
         twin,
-        explicit,
         hires,
+        atmos_only: atmos_only(value),
         popularity: number(value, "popularity").unwrap_or(0),
     })
 }
@@ -376,20 +387,96 @@ pub fn released_since(mut releases: Vec<Release>, since: Date) -> (Vec<Release>,
     (releases, older.is_some())
 }
 
-/// The releases without the album `album_id` and every twin of it, for a rail beside that
-/// album's own page.
-pub fn without(releases: Vec<Release>, album_id: &str) -> Vec<Release> {
-    let Some(twin) = releases
+/// The album an album page is about, then the other versions Tidal lists on it. It names five at
+/// most and knows some that no name tells, such as `emails i can't send fwd:`.
+pub fn page_versions(page: &Value) -> Vec<Release> {
+    let header = modules(page).filter_map(|module| module.get("album"));
+    let listed = modules(page)
+        .filter(|module| text(module, "title") == Some(OTHER_VERSIONS))
+        .flat_map(|module| items(module.get("pagedList").unwrap_or(&Value::Null)));
+    header.chain(listed).filter_map(release).collect()
+}
+
+/// The other versions of the album `album_id`: what goes by its name among `releases`, then the
+/// ones Tidal `named` with what goes by theirs. A clean and an explicit master are two versions,
+/// while masters that differ only in hi-res are one, and one in Dolby Atmos alone is not shown
+/// since it cannot play.
+pub fn versions(mut releases: Vec<Release>, named: Vec<Release>, album_id: &str) -> Versions {
+    let own = ItemId::provider(album_id);
+    let mut roots = vec![own.clone()];
+    for release in named {
+        roots.push(release.album.id.clone());
+        if !releases
+            .iter()
+            .any(|held| held.album.id == release.album.id)
+        {
+            releases.push(release);
+        }
+    }
+    let albums: Vec<Album> = releases
         .iter()
-        .find(|release| release.album.id.as_str() == album_id)
-        .map(|release| release.twin.clone())
-    else {
-        return releases;
-    };
-    releases
+        .map(|release| release.album.clone())
+        .collect();
+    let name = albums
+        .iter()
+        .find(|album| album.id == own)
+        .map_or("", |album| album.name.as_str());
+    let mut ids = HashSet::new();
+    let mut found = Vec::new();
+    for root in roots {
+        let others = editions::versions(&albums, &root);
+        for id in std::iter::once(root).chain(others.into_iter().map(|album| album.id)) {
+            if ids.insert(id.clone()) {
+                found.push(id);
+            }
+        }
+    }
+
+    let mut related: HashMap<ItemId, Release> = releases
         .into_iter()
-        .filter(|release| release.twin != twin)
-        .collect()
+        .filter(|release| !release.atmos_only && ids.contains(&release.album.id))
+        .map(|release| (release.album.id.clone(), release))
+        .collect();
+    let master = |release: &Release| (release.twin.clone(), release.album.explicit);
+    let open = related.get(&own).map(master);
+    let mut shown: Vec<Release> = Vec::new();
+    for release in found.iter().filter_map(|id| related.remove(id)) {
+        let copy = Some(master(&release));
+        if copy == open {
+            continue;
+        }
+        let rank = |release: &Release| (release.hires, release.popularity);
+        match shown.iter_mut().find(|held| Some(master(held)) == copy) {
+            Some(held) if rank(&release) > rank(held) => *held = release,
+            Some(_) => {}
+            None => shown.push(release),
+        }
+    }
+    Versions {
+        shown: editions::merged(
+            name,
+            shown.into_iter().map(|release| release.album).collect(),
+            Vec::new(),
+        ),
+        ids,
+    }
+}
+
+/// The releases that are none of `ids`.
+pub fn without(mut releases: Vec<Release>, ids: &HashSet<ItemId>) -> Vec<Release> {
+    releases.retain(|release| !ids.contains(&release.album.id));
+    releases
+}
+
+/// The releases Tidal files as albums, out of a listing that holds the EPs and singles too.
+pub fn full_length(mut releases: Vec<Release>) -> Vec<Release> {
+    releases.retain(|release| {
+        !matches!(
+            release.album.release_type,
+            ReleaseType::Single | ReleaseType::Ep
+        )
+    });
+    releases
 }
 
 /// The albums of a catalogue listing with each release shown once. Tidal lists some releases
@@ -405,7 +492,7 @@ pub fn distinct(releases: Vec<Release>) -> Vec<Album> {
             Some(&seat) => {
                 let held = &kept[seat];
                 let rank =
-                    |release: &Release| (release.explicit, release.hires, release.popularity);
+                    |release: &Release| (release.album.explicit, release.hires, release.popularity);
                 if rank(&release) > rank(held) {
                     kept[seat] = release;
                 }
@@ -831,11 +918,13 @@ fn artists_of(value: &Value) -> (String, Vec<ArtistRef>) {
     (names, refs)
 }
 
-/// Text lowercased with its runs of whitespace made single spaces, for comparing names.
+/// Text lowercased with its runs of whitespace made single spaces and its apostrophes straight,
+/// for comparing names.
 fn normalized(text: &str) -> String {
     text.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+        .replace('’', "'")
         .to_lowercase()
 }
 
@@ -847,7 +936,7 @@ fn folded(text: &str) -> String {
         .collect()
 }
 
-/// Whether a track is a Dolby Atmos copy with no stereo version behind it. Only a Widevine
+/// Whether a track or an album is a Dolby Atmos copy with no stereo version behind it. Only a Widevine
 /// stream carries one, which Sonora does not play.
 fn atmos_only(value: &Value) -> bool {
     value
@@ -869,7 +958,8 @@ mod tests {
 
     use super::{
         PORTRAIT, PORTRAIT_LARGE, account, album, artist, explore_links, genre, members,
-        page_sections, playlist, portrait, release_list, released_since, with_explore,
+        page_sections, page_versions, playlist, portrait, release_list, released_since, versions,
+        with_explore,
     };
 
     #[test]
@@ -1068,5 +1158,64 @@ mod tests {
             ]
         );
         assert_eq!(read[0].who.avatar.as_deref(), Some("320"));
+    }
+
+    #[test]
+    fn versions_are_the_masters_of_an_album_that_differ_to_a_listener() {
+        let row = |id: u64, title: &str, tracks: u32, explicit: bool, tag: &str| {
+            json!({
+                "id": id,
+                "title": title,
+                "type": "ALBUM",
+                "numberOfTracks": tracks,
+                "releaseDate": "2022-07-15",
+                "explicit": explicit,
+                "audioModes": [match tag { "DOLBY_ATMOS" => tag, _ => "STEREO" }],
+                "mediaMetadata": { "tags": [tag] },
+                "artists": [{ "id": 4751756, "name": "Sabrina Carpenter" }],
+            })
+        };
+        let listing = json!({ "items": [
+            row(1, "emails i can't send fwd:", 17, true, "LOSSLESS"),
+            row(2, "emails i can’t send fwd:", 17, true, "HIRES_LOSSLESS"),
+            row(3, "emails i can't send", 13, true, "HIRES_LOSSLESS"),
+            row(4, "emails i can't send", 13, true, "LOSSLESS"),
+            row(5, "emails i can't send", 13, false, "LOSSLESS"),
+            row(6, "emails i can't send", 13, false, "HIRES_LOSSLESS"),
+            row(7, "emails i can't send", 13, true, "DOLBY_ATMOS"),
+            row(8, "emails i can't send (Deluxe)", 15, true, "LOSSLESS"),
+            row(9, "Singular Act I", 8, false, "LOSSLESS"),
+        ] });
+        let page = json!({ "rows": [
+            { "modules": [{
+                "type": "ALBUM_HEADER",
+                "title": "",
+                "album": row(4, "emails i can't send", 13, true, "LOSSLESS"),
+            }] },
+            { "modules": [{
+                "type": "ALBUM_LIST",
+                "title": "Other versions",
+                "pagedList": { "items": [
+                    row(2, "emails i can’t send fwd:", 17, true, "HIRES_LOSSLESS"),
+                ] },
+            }] },
+            { "modules": [{
+                "type": "ALBUM_LIST",
+                "title": "More Albums by Sabrina Carpenter",
+                "pagedList": { "items": [row(9, "Singular Act I", 8, false, "LOSSLESS")] },
+            }] },
+        ] });
+        let found = |album_id| {
+            let found = versions(release_list(&listing), page_versions(&page), album_id);
+            let shown: Vec<_> = found
+                .shown
+                .iter()
+                .map(|album| album.id.to_string())
+                .collect();
+            (shown, found.ids.len())
+        };
+        assert_eq!(found("4"), (vec!["6".into(), "8".into(), "2".into()], 8));
+        // A page of the Atmos master still leads to the one that plays.
+        assert_eq!(found("7").0, ["3", "6", "8", "2"]);
     }
 }
