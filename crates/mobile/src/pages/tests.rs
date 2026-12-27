@@ -950,4 +950,12 @@ async fn the_releases_are_read_until_their_list_grows() {
     assert_eq!(shown(all), ("record remix old".into(), true));
     let singles = shown(ReleaseFilter::Singles);
     assert_eq!(singles, ("remix ahead old".into(), true));
+    assert!(!releases.broke());
+
+    // A page that fails ends the list for now, and the next page that is opened reads it anew.
+    let (sender, pages) = tokio::sync::mpsc::channel(8);
+    let releases = Releases::new(Vec::new(), false, Some(pages));
+    sender.send(Err(anyhow::anyhow!("gone"))).await.unwrap();
+    releases.read_on(&catalog, all).await;
+    assert!(releases.known().list(all).whole && releases.broke());
 }

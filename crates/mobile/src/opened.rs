@@ -3,6 +3,7 @@
 //! services. A whole playlist is kept on the disk too, for the next launch.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -207,6 +208,9 @@ pub(crate) struct Releases {
     known: Mutex<Discography>,
     /// Whether the discography could not be read, so only what the overview named is here.
     partial: bool,
+    /// Whether a read broke off. A page that is open keeps what there is, and the next one that is
+    /// opened starts over.
+    broken: AtomicBool,
     /// Whether the service hands singles out by the page.
     paged: bool,
     /// The pages of singles nobody has read yet, on a service that hands them out that way. Whoever
@@ -219,6 +223,7 @@ impl Releases {
         Self {
             known: Mutex::new(Discography::new(albums, pages.is_some())),
             partial,
+            broken: AtomicBool::new(false),
             paged: pages.is_some(),
             pages: tokio::sync::Mutex::new(pages),
         }
@@ -226,6 +231,10 @@ impl Releases {
 
     pub fn known(&self) -> MutexGuard<'_, Discography> {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn broke(&self) -> bool {
+        self.broken.load(Ordering::Relaxed)
     }
 
     fn page(&self, accounts: &Accounts, slug: &str) -> ReleasePage {
@@ -257,7 +266,10 @@ impl Releases {
         };
         let (page, outcome) = match page {
             Ok(page) => (page.map(|page| page.items), Ok(())),
-            Err(error) => (None, Err(error)),
+            Err(error) => {
+                self.broken.store(true, Ordering::Relaxed);
+                (None, Err(error))
+            }
         };
         if page.is_none() {
             *pages = None;
@@ -267,7 +279,8 @@ impl Releases {
     }
 
     /// Reads until the list shows more than it does now, or all of it is there: first the songs of
-    /// releases that may have taken in a single, then the next page.
+    /// releases that may have taken in a single, then the next page. Once a release takes too long
+    /// it reads no more songs, so a slow service does not hold the list back.
     pub async fn read_on(&self, catalog: &Catalog, filter: ReleaseFilter) {
         let before = self.known().list(filter).seats.len();
         let mut pages = self.pages.lock().await;
@@ -286,11 +299,15 @@ impl Releases {
                 }
                 continue;
             };
-            let detail = tokio::time::timeout(PATIENCE, catalog.pages.album(id.as_str())).await;
-            let detail = detail
-                .context("the songs took too long")
-                .flatten()
-                .inspect_err(|error| log::warn!("artist: no songs of a release: {error:#}"));
+            let read = tokio::time::timeout(PATIENCE, catalog.pages.album(id.as_str()));
+            let Ok(detail) = read.await else {
+                log::warn!("artist: the songs of a release took too long");
+                self.broken.store(true, Ordering::Relaxed);
+                self.known().give_up();
+                continue;
+            };
+            let detail =
+                detail.inspect_err(|error| log::warn!("artist: no songs of a release: {error:#}"));
             let tracks = detail.as_ref().map_or(&[][..], |detail| &detail.tracks);
             self.known().read(&id, tracks);
         }
@@ -337,7 +354,14 @@ impl Opened {
         })?
     }
 
-    /// The releases of an artist as far as `signed` read them.
+    /// Drops the releases of an artist where a read broke off, for a page that is being opened.
+    fn drop_broken(&self, slug: &str, id: &str) {
+        if self.releases.look(slug, id, |read| read.value.broke()) == Some(true) {
+            self.releases.take(slug, id);
+        }
+    }
+
+    /// The releases of an artist as far as `signed` read them, for a page that is being opened.
     pub fn releases(
         &self,
         accounts: &Accounts,
@@ -345,17 +369,20 @@ impl Opened {
         signed: &Arc<Signed>,
         id: &str,
     ) -> Option<ReleasePage> {
+        self.drop_broken(slug, id);
         let held = self.held_releases(slug, signed, id)?;
         Some(held.page(accounts, slug))
     }
 
     /// The releases of an artist, which start with the discography the page read before, or with
-    /// what its overview named where there is none.
+    /// what its overview named where there is none. `reads` says whether to ask for a discography
+    /// that is not at hand.
     async fn all_releases(
         &self,
         slug: &str,
         signed: &Arc<Signed>,
         id: &str,
+        reads: bool,
     ) -> Result<Arc<Releases>> {
         let catalog = self.catalog(slug, signed);
         let held = || {
@@ -366,17 +393,17 @@ impl Opened {
         if let Some(held) = held() {
             return Ok(held);
         }
-        // Nobody reads the batches, since the lists stand only over the whole discography.
-        let (preview, _) = tokio::sync::mpsc::channel(1);
-        let whole = catalog.pages.artist_catalogue(id, &[], preview).await;
-        let partial = whole.is_err();
-        let mut albums = match whole {
-            Ok(whole) => whole.albums.clone(),
-            Err(error) => {
-                log::warn!("artist: no discography: {error:#}");
-                Vec::new()
-            }
-        };
+        let mut whole = catalog.pages.peek_artist_catalogue(id);
+        if whole.is_none() && reads {
+            // Nobody reads the batches, since the lists stand only over the whole discography.
+            let (preview, _) = tokio::sync::mpsc::channel(1);
+            let read = catalog.pages.artist_catalogue(id, &[], preview).await;
+            whole = read
+                .inspect_err(|error| log::warn!("artist: no discography: {error:#}"))
+                .ok();
+        }
+        let partial = whole.is_none();
+        let mut albums = whole.map_or_else(Vec::new, |whole| whole.albums.clone());
         if albums.is_empty() {
             albums = catalog.pages.artist(id).await?.albums.clone();
         }
@@ -390,7 +417,7 @@ impl Opened {
         Ok(releases)
     }
 
-    /// Opens the releases of an artist whose discography was just read, for the page to show.
+    /// Opens the releases of an artist whose discography was just asked for, for the page to show.
     pub async fn open_releases(
         &self,
         accounts: &Accounts,
@@ -398,7 +425,8 @@ impl Opened {
         signed: &Arc<Signed>,
         id: &str,
     ) -> Result<ReleasePage> {
-        let releases = self.all_releases(slug, signed, id).await?;
+        self.drop_broken(slug, id);
+        let releases = self.all_releases(slug, signed, id, false).await?;
         Ok(releases.page(accounts, slug))
     }
 
@@ -839,7 +867,10 @@ impl Sonora {
         let (accounts, opened) = (self.accounts.clone(), self.pages.opened.clone());
         let signed = accounts.arrived(&provider).await?;
         self.run(async move {
-            let releases = opened.all_releases(&provider, &signed, &id).await?;
+            if first {
+                opened.drop_broken(&provider, &id);
+            }
+            let releases = opened.all_releases(&provider, &signed, &id, true).await?;
             if !releases.paged {
                 return Ok(ReleasePage::default());
             }
@@ -865,7 +896,7 @@ impl Sonora {
         let (accounts, opened) = (self.accounts.clone(), self.pages.opened.clone());
         let signed = accounts.arrived(&provider).await?;
         self.run(async move {
-            let releases = opened.all_releases(&provider, &signed, &id).await?;
+            let releases = opened.all_releases(&provider, &signed, &id, true).await?;
             let catalog = opened.catalog(&provider, &signed);
             releases.read_on(&catalog, kind.into()).await;
             Ok(releases.page(&accounts, &provider))

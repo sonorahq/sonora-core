@@ -93,6 +93,10 @@ pub struct Discography {
     advances: Advances,
     /// The releases the list of everything showed before a later page came, which stay in it.
     stood: HashSet<ItemId>,
+    /// The releases that list had left out by then, which would now push the others down.
+    passed: HashSet<ItemId>,
+    /// Whether no more track lists are read, so whatever is still open counts as no advance single.
+    given_up: bool,
 }
 
 impl Discography {
@@ -127,9 +131,15 @@ impl Discography {
 
     /// Takes in the next page of singles, or `None` when there are no more.
     pub fn admit(&mut self, page: Option<Vec<Album>>) {
-        let shown = self.list(ReleaseFilter::All).seats;
-        let shown = shown.into_iter().map(|seat| self.albums[seat].id.clone());
-        self.stood.extend(shown);
+        let seats = self.list(ReleaseFilter::All).seats;
+        let end = seats.last().map_or(0, |last| last + 1);
+        for (seat, album) in self.albums[..end].iter().enumerate() {
+            let side = match seats.contains(&seat) {
+                true => &mut self.stood,
+                false => &mut self.passed,
+            };
+            side.insert(album.id.clone());
+        }
         let Some(page) = page else {
             self.more = false;
             return;
@@ -141,7 +151,16 @@ impl Discography {
 
     /// The release whose track list the list of everything needs next, see [`Advances::next`].
     pub fn wanted(&self) -> Option<ItemId> {
-        self.advances.next(&self.albums)
+        match self.given_up {
+            true => None,
+            false => self.advances.next(&self.albums),
+        }
+    }
+
+    /// Asks for no more track lists, for a service that does not answer in time. The list of
+    /// everything then shows the singles it was waiting to tell apart.
+    pub fn give_up(&mut self) {
+        self.given_up = true;
     }
 
     /// Takes in the track list of the release `id`, see [`Advances::read`].
@@ -171,7 +190,8 @@ impl Discography {
             if !self.belongs(filter, album) {
                 continue;
             }
-            if filter == ReleaseFilter::All && self.advances.awaits(&self.albums, album) {
+            let waits = filter == ReleaseFilter::All && !self.given_up;
+            if waits && self.advances.awaits(&self.albums, album) {
                 listed.whole = false;
                 break;
             }
@@ -185,7 +205,9 @@ impl Discography {
             ReleaseFilter::Singles => false,
             _ if self.stood.contains(&album.id) => false,
             ReleaseFilter::All => {
-                self.repeats.contains(&album.id) || self.advances.holds(&album.id)
+                self.passed.contains(&album.id)
+                    || self.repeats.contains(&album.id)
+                    || self.advances.holds(&album.id)
             }
             ReleaseFilter::Albums | ReleaseFilter::Eps => self.repeats.contains(&album.id),
         };
@@ -531,6 +553,12 @@ mod tests {
         );
         assert!(!discography.offers(ReleaseFilter::Eps));
 
+        let mut slow = discography.clone();
+        slow.give_up();
+        assert_eq!(slow.wanted(), None);
+        let every = vec!["Later", "Sweet", "Espresso", "Hits"];
+        assert_eq!(names(&slow, ReleaseFilter::All), (every, true));
+
         let deluxe = discography.wanted().unwrap();
         discography.read(&deluxe, &songs(&["Espresso"]));
         assert_eq!(discography.wanted(), None);
@@ -570,5 +598,27 @@ mod tests {
         discography.admit(None);
         let shown = vec!["Song (Acoustic)", "Other", "Song", "Record"];
         assert_eq!(names(&discography, ReleaseFilter::All), (shown, true));
+    }
+
+    #[test]
+    fn a_page_puts_nothing_between_the_releases_that_were_listed() {
+        use ReleaseType::Single;
+        let mut discography = Discography::new(Vec::new(), true);
+        discography.admit(Some(vec![
+            release("Song", Single, 1, "2025-01-01"),
+            release("Song", Single, 1, "2024-06-01"),
+            release("Other", Single, 1, "2024-05-01"),
+        ]));
+        let ids = |discography: &Discography| -> Vec<_> {
+            let seats = discography.list(ReleaseFilter::All).seats.into_iter();
+            seats
+                .map(|seat| discography.albums()[seat].id.as_str().to_owned())
+                .collect()
+        };
+        let shown = ids(&discography);
+        assert_eq!(shown.len(), 2);
+        // an older one of the name splits the two that were taken for one
+        discography.admit(Some(vec![release("Song", Single, 1, "2023-01-01")]));
+        assert!(ids(&discography).starts_with(&shown));
     }
 }
