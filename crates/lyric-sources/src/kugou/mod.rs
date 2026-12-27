@@ -286,6 +286,7 @@ fn hit(song: &Song, krc: &str, title: &str) -> Option<LyricsHit> {
         artist: song.singer.clone(),
         album: (!song.album.is_empty()).then(|| song.album.clone()),
         duration: song.length(),
+        isrc: None,
         writers: Vec::new(),
         attribution: None,
     })

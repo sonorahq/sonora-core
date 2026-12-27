@@ -221,6 +221,7 @@ fn hit(song: &Song, sheet: &Sheet) -> Option<LyricsHit> {
         artist: song.artist(),
         album: song.album.as_ref().and_then(|album| album.name.clone()),
         duration: song.length(),
+        isrc: None,
         writers: [&sheet.yrc, &sheet.lrc]
             .into_iter()
             .filter_map(lyric)

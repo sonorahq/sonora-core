@@ -73,6 +73,7 @@ fn query(id: &str) -> LyricsQuery {
         artist: "Singer".to_owned(),
         album: None,
         duration: Duration::from_secs(180),
+        isrc: None,
         track: Some(TrackKey {
             provider: "youtube",
             kind: "youtube",

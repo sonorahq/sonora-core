@@ -96,6 +96,7 @@ impl LyricsProvider for JellyfinLyrics {
             artist: query.artist.clone(),
             album: query.album.clone(),
             duration: (!query.duration.is_zero()).then_some(query.duration),
+            isrc: None,
             writers: Vec::new(),
             attribution: None,
         }])

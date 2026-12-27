@@ -14,7 +14,7 @@ pub mod ttml;
 use std::collections::HashSet;
 use std::time::Duration;
 
-use music::{Lyrics, LyricsHit, LyricsLine, LyricsQuery, LyricsWord};
+use music::{Isrc, Lyrics, LyricsHit, LyricsLine, LyricsQuery, LyricsWord};
 
 /// The provider that reads a local file's own tags.
 pub const LOCAL: &str = "Local";
@@ -178,18 +178,35 @@ pub fn instrumental(query: &LyricsQuery, hits: &[LyricsHit]) -> bool {
     matching().any(|hit| hit.instrumental) && !matching().any(|hit| !hit.lyrics.is_empty())
 }
 
-/// Whether a hit is for the queried track at all: the same title and artist, and a length close
-/// enough when both are known. Ranking and the instrumental check never look at any other hit.
+/// Whether a hit is for the queried track at all: the same recording by its ISRC, or the same
+/// title and artist, and a length close enough when both are known. Ranking and the instrumental
+/// check never look at any other hit.
 pub fn matched(query: &LyricsQuery, hit: &LyricsHit) -> bool {
-    matches(query, &hit.title, &hit.artist, hit.duration)
+    same_recording(query, hit.isrc.as_ref(), hit.duration)
+        || matches(query, &hit.title, &hit.artist, hit.duration)
+}
+
+/// Whether a song a source lists under `isrc` is the queried recording, whatever it is called
+/// there. A length that is way off means the query carries a wrong code, so the names have to
+/// match instead.
+pub fn same_recording(
+    query: &LyricsQuery,
+    isrc: Option<&Isrc>,
+    duration: Option<Duration>,
+) -> bool {
+    query.isrc.is_some() && query.isrc.as_ref() == isrc && lasts_alike(query, duration)
 }
 
 /// [`matched`] for a song a source lists before handing over its lyrics, so a source can skip
 /// downloading sheets that would be dropped anyway.
 pub fn matches(query: &LyricsQuery, title: &str, artist: &str, duration: Option<Duration>) -> bool {
-    if !alike(title, &query.title) || !artists_alike(artist, &query.artist) {
-        return false;
-    }
+    alike(title, &query.title)
+        && artists_alike(artist, &query.artist)
+        && lasts_alike(query, duration)
+}
+
+/// Whether a length is close enough to the queried one, which an unknown one always is.
+fn lasts_alike(query: &LyricsQuery, duration: Option<Duration>) -> bool {
     duration.is_none_or(|duration| {
         query.duration.is_zero() || duration.as_secs().abs_diff(query.duration.as_secs()) <= WAY_OFF
     })
@@ -205,10 +222,11 @@ pub fn score(query: &LyricsQuery, hit: &LyricsHit) -> i64 {
             score -= i64::from(DRIFTED);
         }
     }
-    if alike(&hit.title, &query.title) {
+    let recorded = same_recording(query, hit.isrc.as_ref(), hit.duration);
+    if recorded || alike(&hit.title, &query.title) {
         score += i64::from(TITLE);
     }
-    if artists_alike(&hit.artist, &query.artist) {
+    if recorded || artists_alike(&hit.artist, &query.artist) {
         score += i64::from(ARTIST);
     }
     if let Some(album) = &query.album
@@ -443,6 +461,7 @@ mod tests {
             artist: artist.to_owned(),
             album: None,
             duration: Some(Duration::from_secs(seconds)),
+            isrc: None,
             writers: Vec::new(),
             attribution: None,
         }
@@ -466,8 +485,32 @@ mod tests {
             artist: "Spiritbox".to_owned(),
             album: None,
             duration: Duration::from_secs(263),
+            isrc: None,
             track: None,
         }
+    }
+
+    #[test]
+    fn a_hit_for_the_recording_counts_whatever_the_song_is_called() {
+        let coded = LyricsQuery {
+            isrc: Isrc::read("USRC12100001"),
+            ..query()
+        };
+        let renamed = |isrc: &str, seconds| LyricsHit {
+            isrc: Isrc::read(isrc),
+            ..hit("Hastıyım", "Someone Else", seconds, true)
+        };
+        assert!(matched(&coded, &renamed("USRC12100001", 263)));
+        assert!(!matched(&coded, &renamed("USRC12100002", 263)));
+        assert!(!matched(&query(), &renamed("USRC12100001", 263)));
+        // a length that is way off means the track carries a wrong code
+        assert!(!matched(&coded, &renamed("USRC12100001", 180)));
+        // another release of the song keeps matching by name
+        let reissue = LyricsHit {
+            isrc: Isrc::read("USRC12100002"),
+            ..hit("Jaded", "Spiritbox", 263, true)
+        };
+        assert!(matched(&coded, &reissue));
     }
 
     #[test]
@@ -547,6 +590,7 @@ mod tests {
             artist: "Trivium".to_owned(),
             album: Some("In Waves".to_owned()),
             duration: Duration::from_secs(302),
+            isrc: None,
             track: None,
         };
         let ranked = rank(&query, vec![noisy, hit("In Waves", "Trivium", 302, true)]);
@@ -611,6 +655,7 @@ mod tests {
             artist: "Pinback".to_owned(),
             album: Some("Nautical Antiques".to_owned()),
             duration: Duration::from_secs(213),
+            isrc: None,
             track: None,
         };
 

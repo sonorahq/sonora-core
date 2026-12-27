@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use lyric_sources::{genius, kugou, lrclib, lrcred, netease, unison};
-use music::{Lyrics, LyricsHit, LyricsProvider, LyricsQuery, MusicApi, Track, TrackKey};
+use music::{Isrc, Lyrics, LyricsHit, LyricsProvider, LyricsQuery, MusicApi, Track, TrackKey};
 use spotify::{AuthConfig, SpotifyClient, auth};
 use youtube::YouTubeClient;
 use ytmusic::YtMusic;
@@ -47,6 +47,7 @@ async fn main() -> Result<()> {
         artist: track.artists.to_string(),
         album: (!track.album.is_empty()).then(|| track.album.to_string()),
         duration: track.duration,
+        isrc: track.meta.isrc.as_deref().and_then(Isrc::read),
         track: track.provider_id().map(|id| TrackKey {
             provider,
             kind: provider,

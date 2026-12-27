@@ -128,13 +128,7 @@ pub(crate) fn sources(spotify: Arc<dyn LyricsProvider>) -> Vec<Arc<dyn LyricsPro
 /// The query the sources take for `track`. `key` lets a source look the track up by its id when
 /// it belongs to the service the source is part of.
 pub(crate) fn query(track: &music::Track, key: Option<TrackKey>) -> LyricsQuery {
-    LyricsQuery {
-        title: track.name.clone(),
-        artist: track.artists.to_string(),
-        album: Some(track.album.to_string()).filter(|album| !album.is_empty()),
-        duration: track.duration,
-        track: key,
-    }
+    logic::lyrics::found::query_for(track, key)
 }
 
 /// Everything the sources said about one song: every sheet that matched it and who replied.

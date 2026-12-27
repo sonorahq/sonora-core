@@ -331,7 +331,7 @@ fn read_tags(
         let unread = remembered
             .files
             .get(&found.path)
-            .is_some_and(|known| !known.tagged.musicbrainz_read);
+            .is_some_and(|known| known.tagged.outdated());
         let mut reading = match found.known && !reread && !unread {
             true => remembered.files.get(&found.path).map(|known| Reading {
                 path: found.path.clone(),
@@ -1238,10 +1238,10 @@ mod tests {
         assert!(sidecar.exists());
     }
 
-    /// A file indexed before its MusicBrainz ids were read keeps its track while its folder is
-    /// away, and picks the ids up once the folder is back.
+    /// A file indexed before its MusicBrainz ids and ISRC were read keeps its track while its
+    /// folder is away, and picks them up once the folder is back.
     #[test]
-    fn a_file_indexed_without_musicbrainz_ids_survives_offline_and_is_read_again() {
+    fn a_file_indexed_without_its_codes_survives_offline_and_is_read_again() {
         const RELEASE: &str = "76df3287-6cda-33eb-8e9a-044b5e15ffdd";
         let _scanning = alone();
         let (root, dir, index) = scratch();
@@ -1249,7 +1249,11 @@ mod tests {
         let track = dir.join("track.flac");
         flac(
             &track,
-            &["TITLE=Track", &format!("MUSICBRAINZ_ALBUMID={RELEASE}")],
+            &[
+                "TITLE=Track",
+                "ISRC=GBAAP0300011",
+                &format!("MUSICBRAINZ_ALBUMID={RELEASE}"),
+            ],
         );
         let roots = std::slice::from_ref(&dir);
         scan(roots, &dir, &index);
@@ -1260,7 +1264,9 @@ mod tests {
             .unwrap();
         let mut row: serde_json::Value = serde_json::from_str(&row).unwrap();
         row.as_object_mut().unwrap().remove("musicbrainz_read");
+        row.as_object_mut().unwrap().remove("isrc_read");
         row["track"].as_object_mut().unwrap().remove("musicbrainz");
+        row["track"].as_object_mut().unwrap().remove("isrc");
         row["fingerprint"] = "whole".into();
         connection
             .execute("UPDATE local_files SET track = ?", [row.to_string()])
@@ -1276,8 +1282,9 @@ mod tests {
         let back = scan(roots, root.path(), &index);
         assert!(back.tracks[0].playable);
         assert_eq!(back.tracks[0].meta.musicbrainz.release, RELEASE);
+        assert_eq!(back.tracks[0].meta.isrc.as_deref(), Some("GBAAP0300011"));
         let tagged = &index.load().files[&track].tagged;
-        assert!(tagged.musicbrainz_read);
+        assert!(!tagged.outdated());
         assert_eq!(tagged.fingerprint.as_deref(), Some("whole"));
     }
 
@@ -1426,6 +1433,7 @@ mod tests {
             release: None,
             label: String::new(),
             musicbrainz_read: true,
+            isrc_read: true,
         };
         let parsed = [
             tagged("/music/2019 - Album/1.mp3", None),

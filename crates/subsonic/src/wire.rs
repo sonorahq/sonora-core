@@ -46,6 +46,12 @@ pub fn track(song: Child, cover: Option<String>) -> Track {
         genres: genres(song.genres.as_deref(), song.genre),
         meta: TrackMeta {
             playcount: song.play_count.map(|count| count as u64),
+            isrc: song
+                .isrc
+                .unwrap_or_default()
+                .into_iter()
+                .map(|isrc| isrc.trim().to_owned())
+                .find(|isrc| !isrc.is_empty()),
             tags: song.groupings.unwrap_or_default(),
             moods: song.moods.unwrap_or_default(),
             bpm: song.bpm.filter(|bpm| *bpm > 0).map(|bpm| bpm as f32),
@@ -269,6 +275,17 @@ mod tests {
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn a_song_carries_the_first_recording_code_the_server_lists() {
+        let coded = song(serde_json::json!({"isrc": ["", "GBAAP0300011", "GBAAP0300012"]}));
+        assert_eq!(
+            track(coded, None).meta.isrc.as_deref(),
+            Some("GBAAP0300011")
+        );
+        let bare = song(serde_json::json!({"isrc": []}));
+        assert_eq!(track(bare, None).meta.isrc, None);
     }
 
     #[test]

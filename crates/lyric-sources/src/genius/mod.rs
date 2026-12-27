@@ -236,6 +236,7 @@ fn hit(song: &Song, text: Option<&str>) -> Option<LyricsHit> {
         artist: song.artist().to_owned(),
         album: None,
         duration: None,
+        isrc: None,
         writers: Vec::new(),
         attribution: Some(LyricsAttribution {
             page: format!("{SITE}{}", song.path),
@@ -265,6 +266,7 @@ mod tests {
             artist: artist.into(),
             album: None,
             duration: Duration::ZERO,
+            isrc: None,
             track: None,
         }
     }

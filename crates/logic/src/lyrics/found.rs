@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use lyrics::LOCAL;
 use lyrics::romanize::{Romanizer, Scripts};
-use music::{LyricsHit, LyricsProvider, LyricsQuery, Track, TrackId, TrackKey};
+use music::{Isrc, LyricsHit, LyricsProvider, LyricsQuery, Track, TrackId, TrackKey};
 
 use crate::lyrics::ordered_with_romanizer;
 
@@ -155,8 +155,8 @@ pub struct Shown {
 }
 
 /// Whether `query` asks what [`query_for`] makes of `track` with the key of `provider` and `id`,
-/// compared field by field instead of built and with the length's slack of
-/// [`LyricsQuery::fits_length`].
+/// compared field by field instead of built and with the slack of
+/// [`LyricsQuery::asks_same`].
 pub fn asks(
     query: &LyricsQuery,
     track: &Track,
@@ -167,6 +167,7 @@ pub fn asks(
         && *query.artist == *track.artists
         && query.album.as_deref() == (!track.album.is_empty()).then_some(&*track.album)
         && query.fits_length(track.duration)
+        && query.fits_recording(track.meta.isrc.as_deref().and_then(Isrc::read).as_ref())
         && match (&query.track, provider) {
             (Some(key), Some(provider)) => key.provider == provider && *id == *key.id,
             (None, None) => true,
@@ -213,6 +214,7 @@ pub fn query_for(track: &Track, key: Option<TrackKey>) -> LyricsQuery {
         artist: track.artists.to_string(),
         album: (!track.album.is_empty()).then(|| track.album.to_string()),
         duration: track.duration,
+        isrc: track.meta.isrc.as_deref().and_then(Isrc::read),
         track: key,
     }
 }

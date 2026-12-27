@@ -157,6 +157,7 @@ fn hit(found: Found) -> Option<LyricsHit> {
         artist: found.artist_name.unwrap_or_default(),
         album: found.album_name.filter(|name| !name.is_empty()),
         duration,
+        isrc: None,
         writers: Vec::new(),
         attribution: None,
     })

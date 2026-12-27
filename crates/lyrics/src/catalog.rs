@@ -1,4 +1,4 @@
-use music::{Lyrics, LyricsHit, LyricsQuery, Track};
+use music::{Isrc, Lyrics, LyricsHit, LyricsQuery, Track};
 
 const TRUST: u32 = 25;
 const CANDIDATES: usize = 3;
@@ -13,6 +13,7 @@ pub fn hit(source: &'static str, query: &LyricsQuery, lyrics: Lyrics) -> LyricsH
         artist: query.artist.clone(),
         album: query.album.clone(),
         duration: (!query.duration.is_zero()).then_some(query.duration),
+        isrc: query.isrc.clone(),
         writers: Vec::new(),
         attribution: None,
     }
@@ -34,6 +35,7 @@ pub fn candidates(
                 artist: track.artists.to_string(),
                 album: (!track.album.is_empty()).then(|| track.album.to_string()),
                 duration: track.duration,
+                isrc: track.meta.isrc.as_deref().and_then(Isrc::read),
                 track: None,
             };
             let hit = hit(source, &candidate, crate::plain(String::new()));

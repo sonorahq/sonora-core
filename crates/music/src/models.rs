@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ItemId, ReleaseDate, TrackId};
+use crate::{Isrc, ItemId, ReleaseDate, TrackId};
 
 /// A size of the same cover that a provider can name without fetching anything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1400,6 +1400,8 @@ pub struct LyricsQuery {
     pub artist: String,
     pub album: Option<String>,
     pub duration: Duration,
+    /// The recording's code, which a source that knows it answers for whatever the song is called.
+    pub isrc: Option<Isrc>,
     pub track: Option<TrackKey>,
 }
 
@@ -1424,6 +1426,13 @@ impl LyricsQuery {
             && self.album == other.album
             && self.track == other.track
             && self.fits_length(other.duration)
+            && self.fits_recording(other.isrc.as_ref())
+    }
+
+    /// Whether a song listed with `isrc` is the recording asked about. A listing that leaves the
+    /// code out still is, while a code learned where none was known is a new question.
+    pub fn fits_recording(&self, isrc: Option<&Isrc>) -> bool {
+        isrc.is_none() || self.isrc.as_ref() == isrc
     }
 
     /// Whether a song of `duration` is as long as the one asked about, give or take the rounding
@@ -1448,6 +1457,8 @@ pub struct LyricsHit {
     pub artist: String,
     pub album: Option<String>,
     pub duration: Option<Duration>,
+    /// The recording the source keeps the sheet under, where it says.
+    pub isrc: Option<Isrc>,
     pub writers: Vec<String>,
     /// The page and submitter a community source asks to be credited with for this one sheet,
     /// on top of its own name.
@@ -1795,5 +1806,12 @@ mod tests {
             ..listed.clone()
         };
         assert!(!unlisted.asks_same(&listed));
+        // so is a recording code, while a listing that drops the code asks nothing new
+        let coded = LyricsQuery {
+            isrc: Isrc::read("GBAAP0300011"),
+            ..listed.clone()
+        };
+        assert!(!listed.asks_same(&coded));
+        assert!(coded.asks_same(&listed));
     }
 }

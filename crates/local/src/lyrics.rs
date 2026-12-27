@@ -49,6 +49,7 @@ impl LyricsProvider for LocalLyrics {
             artist: query.artist.clone(),
             album: query.album.clone(),
             duration: Some(query.duration),
+            isrc: None,
             writers: Vec::new(),
             attribution: None,
         }])
