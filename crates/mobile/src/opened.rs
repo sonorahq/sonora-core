@@ -122,6 +122,13 @@ impl<T> Recent<T> {
         self.held().forget(slug);
     }
 
+    /// Puts what `change` makes of the thing kept under `id`, if there is one, in its place.
+    pub fn change(&self, slug: &str, id: &str, change: impl FnOnce(Option<T>) -> T) {
+        let mut held = self.held();
+        let kept = held.take(slug, id);
+        held.put(slug, id, change(kept));
+    }
+
     /// What `look` finds in the thing kept under `id`.
     pub fn look<R>(&self, slug: &str, id: &str, look: impl FnOnce(&T) -> R) -> Option<R> {
         self.held().look(slug, id).map(look)

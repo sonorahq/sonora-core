@@ -300,6 +300,18 @@ impl Store {
             .context("cannot decode listening history")
     }
 
+    /// How often a song was played and in which second last.
+    fn plays_of(&self, scope: &str, track_id: &str) -> Result<(u32, Option<i64>)> {
+        self.open()?
+            .query_row(
+                "SELECT COUNT(*), MAX(played_at) / 1000 FROM plays
+                 WHERE scope = ?1 AND track_id = ?2",
+                params![scope, track_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .context("cannot count the plays of a song")
+    }
+
     /// Takes in the list an earlier version of the app kept in `file`, and deletes it.
     fn adopt(&self, file: &Path) -> Result<()> {
         #[derive(Deserialize)]
@@ -494,6 +506,13 @@ impl History {
         self.ask(move |store| store.load(&scope)).await
     }
 
+    /// How often a profile played a song and in which second last, as far as the log goes.
+    pub async fn plays_of(&self, scope: &str, track_id: &str) -> Result<(u32, Option<i64>)> {
+        let (scope, track_id) = (scope.to_owned(), track_id.to_owned());
+        self.ask(move |store| store.plays_of(&scope, &track_id))
+            .await
+    }
+
     /// The log with `newest`, the newest page of what the provider itself remembers, folded in. A
     /// provider that dates its plays has them kept in the log.
     pub async fn opened(&self, scope: &str, newest: Plays) -> Result<Log> {
@@ -625,6 +644,22 @@ mod tests {
             History::open(file.clone(), Arc::new(Covers::in_memory())),
             file,
         )
+    }
+
+    #[tokio::test]
+    async fn a_songs_plays_are_counted_with_the_last_of_them() {
+        let (history, _) = fresh("counts");
+        let heard = page(
+            vec![song("a", Some(9_000)), song("a", Some(5_000))],
+            None,
+            true,
+        );
+        history.opened("youtube", heard).await.unwrap();
+        history.note("youtube", song("b", None));
+        history.note("apple", song("a", None));
+        let plays = history.plays_of("youtube", "a").await.unwrap();
+        assert_eq!(plays, (2, Some(9_000)));
+        assert_eq!(history.plays_of("youtube", "c").await.unwrap(), (0, None));
     }
 
     #[tokio::test]

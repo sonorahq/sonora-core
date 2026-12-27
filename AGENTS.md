@@ -12,7 +12,8 @@ and Kotlin. The desktop pins one revision of this repository and the phones a co
 ```
 crates/
   logic/      the rules of listening: play order, stations, library shelves, search ranking, home,
-              releases, lyrics lookup, downloads, playback clocks, playback on other devices
+              releases, lyrics lookup, downloads, playback clocks, playback on other devices, song
+              pages and comments
   archive/    what is kept on disk: catalog pages, library snapshots, lyrics sheets, history,
               downloads, radio stations, equalizer profiles, mosaics, listens waiting to be sent
   rooms/      Sonora Sessions: the protocol, the link to the server and finding shared songs here

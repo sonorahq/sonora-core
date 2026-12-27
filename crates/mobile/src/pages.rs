@@ -1,5 +1,5 @@
 //! What the pages keep between two calls: the libraries, the playlists opened last, the feeds of
-//! new releases and what the last search knew. One field of the core holds it all, and a
+//! new releases, the song pages and what the last search knew. One field of the core holds it all, and a
 //! sign-out drops an account's share.
 
 #[cfg(test)]
@@ -15,6 +15,7 @@ use crate::library::Libraries;
 use crate::opened::Opened;
 use crate::releases::Feeds;
 use crate::search::Searches;
+use crate::song::seen::Songs;
 
 pub(crate) struct Pages {
     pub library: Arc<Libraries>,
@@ -23,6 +24,7 @@ pub(crate) struct Pages {
     pub searches: Arc<Searches>,
     pub browsed: Arc<Browsed>,
     pub opened: Arc<Opened>,
+    pub songs: Arc<Songs>,
 }
 
 impl Pages {
@@ -39,6 +41,7 @@ impl Pages {
             releases,
             browsed: Arc::default(),
             opened,
+            songs: Arc::default(),
         }
     }
 
@@ -50,5 +53,6 @@ impl Pages {
         self.searches.forget(slug);
         self.browsed.forget(slug);
         self.opened.forget(slug);
+        self.songs.forget(slug);
     }
 }
