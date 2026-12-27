@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
+use music::answer::Bounded as _;
 use music::features::Profiles;
 use music::{
     Album, Contributor, GenreItem, MusicApi as _, SHELF, Track, UserDetail, UserShelf,
@@ -202,7 +203,7 @@ impl SubsonicClient {
             .await?
             .error_for_status()
             .context("navidrome refused to list its users")?
-            .json()
+            .json_within()
             .await
             .context("navidrome listed its users with no json")?;
         Ok(users

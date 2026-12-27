@@ -126,7 +126,7 @@ pub async fn about(
         .context("cannot reach the plex community")?
         .error_for_status()
         .context("the plex community refused the profile")?
-        .json()
+        .json_within()
         .await
         .context("cannot read the plex profile")?;
     Ok(answer
