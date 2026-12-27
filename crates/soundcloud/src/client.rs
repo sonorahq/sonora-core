@@ -77,6 +77,9 @@ pub(crate) const PAGE: &str = "200";
 /// How many pages a listing is read to at most, so a runaway `next_href` chain ends.
 pub(crate) const PAGES: usize = 100;
 
+/// How many empty pages the first rows of a listing are looked for past.
+const BLANKS: usize = 2;
+
 /// How many pages a paged listing keeps ready ahead of its reader.
 const FAN: usize = 2;
 
@@ -277,6 +280,27 @@ impl SoundCloudClient {
             answer = self.get(&next, &[]).await?;
         }
         Ok(rows)
+    }
+
+    /// The first rows of a listing, at most `most` of them. SoundCloud cuts a page before it
+    /// takes out the rows it cannot show, so a page left with nothing is read past, `BLANKS`
+    /// times at most.
+    pub(crate) async fn first<T>(
+        &self,
+        path: &str,
+        most: usize,
+        read: impl Fn(&Value) -> Vec<T>,
+    ) -> Result<Vec<T>> {
+        let limit = most.to_string();
+        let mut answer = self.get(path, &listing(&[("limit", &limit)])).await?;
+        for _ in 0..BLANKS {
+            let rows = read(&answer);
+            let Some(next) = next_href(&answer).filter(|_| rows.is_empty()) else {
+                return Ok(rows);
+            };
+            answer = self.get(&next, &[]).await?;
+        }
+        Ok(read(&answer))
     }
 
     /// A listing handed out a page at a time on a channel that stays open until the last page.

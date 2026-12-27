@@ -9,7 +9,7 @@ use std::time::Duration;
 use music::features::BannerShape;
 use music::{
     Album, ArtistProfile, ArtistRef, Comment, Contributor, Credit, Engagement, Genre, GenreItem,
-    ItemId, Playlist, ReleaseDate, ReleaseType, SavedArtist, Track, TrackId, TrackMeta,
+    ItemId, Playlist, ReleaseDate, ReleaseType, SavedArtist, Track, TrackId, TrackMeta, UserDetail,
     UserProfile, calendar,
 };
 use serde_json::Value;
@@ -266,7 +266,7 @@ pub(crate) fn playlist(value: &Value, me: &str) -> Option<Playlist> {
 }
 
 /// A playlist SoundCloud makes itself, such as a station, a mix or a genre chart. It picks its
-/// own tracks, so nobody adds or moves any.
+/// own tracks, so nobody adds or moves any, and it belongs to no account.
 pub(crate) fn system_playlist(value: &Value) -> Option<Playlist> {
     let urn = text(value, "urn")
         .or_else(|| text(value, "id"))
@@ -289,7 +289,6 @@ pub(crate) fn system_playlist(value: &Value) -> Option<Playlist> {
             .or_else(|| text(maker, "username"))
             .unwrap_or_default()
             .to_owned(),
-        owner_id: id(&maker["id"]).unwrap_or_default(),
         public: value["is_public"].as_bool().unwrap_or(true),
         cover: artwork(value, LISTED).or_else(|| {
             text(value, "calculated_artwork_url")
@@ -418,6 +417,35 @@ pub(crate) fn artist_profile(user: &Value) -> ArtistProfile {
         cover_large: avatar(user, LARGE),
         biography: shown(user, "description").map(str::to_owned),
     }
+}
+
+/// A user's account page, without what the listener's own session adds to it.
+pub(crate) fn account(user: &Value) -> Option<UserDetail> {
+    let who = Contributor {
+        avatar: avatar(user, LISTED),
+        ..person(user)?
+    };
+    // the page of someone who uploaded nothing says no more than their profile
+    let uploads = user["track_count"].as_u64().unwrap_or_default();
+    Some(UserDetail {
+        handle: shown(user, "permalink")
+            .filter(|handle| !handle.eq_ignore_ascii_case(&who.name))
+            .map(str::to_owned),
+        about: shown(user, "description").map(str::to_owned),
+        banner: banner(user),
+        followers: user["followers_count"].as_u64(),
+        following: user["followings_count"].as_u64(),
+        artist: item(&user["id"]).filter(|_| uploads > 0),
+        who,
+        ..UserDetail::default()
+    })
+}
+
+/// What a row of a user's likes or reposts wraps: a track, a playlist or a release.
+pub(crate) fn wrapped(row: &Value, me: &str) -> Option<GenreItem> {
+    ["track", "playlist"]
+        .iter()
+        .find_map(|kind| genre_item(&row[*kind], me))
 }
 
 /// The wide picture a user put across the top of their profile.

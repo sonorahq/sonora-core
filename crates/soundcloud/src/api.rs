@@ -38,7 +38,7 @@ use crate::wire::{self, SYSTEM};
 const BATCH: usize = 50;
 
 /// How many requests a fan-out keeps in flight at once.
-const FAN: usize = 4;
+pub(crate) const FAN: usize = 4;
 
 /// How many rows a search asks for of each kind.
 const SEARCH: &str = "50";
@@ -585,25 +585,8 @@ impl MusicApi for SoundCloudClient {
         .context("cannot load the followed artists")
     }
 
-    /// Follows with the signature the web player puts on a follow. Unfollowing takes none.
     async fn set_artist_saved(&self, artist_id: &str, saved: bool) -> Result<()> {
-        let id = numeric(artist_id)?;
-        let path = format!("me/followings/{id}");
-        let done = match saved {
-            true => {
-                let signature = follow_signature(self.user(), id, &self.client_id().await);
-                self.send(
-                    Method::POST,
-                    &path,
-                    &[("signature", signature.as_str())],
-                    None,
-                )
-                .await
-            }
-            false => self.send(Method::DELETE, &path, &[], None).await,
-        };
-        done.context("cannot change the follow")?;
-        Ok(())
+        self.follow(artist_id, saved).await
     }
 
     async fn album(&self, album_id: &str) -> Result<AlbumDetail> {
@@ -1425,6 +1408,28 @@ impl SoundCloudClient {
         .await
     }
 
+    /// Follows a user, or stops following them. A follow carries the signature the web player
+    /// puts on it and an unfollow takes none.
+    pub(crate) async fn follow(&self, user_id: &str, followed: bool) -> Result<()> {
+        let id = numeric(user_id)?;
+        let path = format!("me/followings/{id}");
+        let done = match followed {
+            true => {
+                let signature = follow_signature(self.user(), id, &self.client_id().await);
+                self.send(
+                    Method::POST,
+                    &path,
+                    &[("signature", signature.as_str())],
+                    None,
+                )
+                .await
+            }
+            false => self.send(Method::DELETE, &path, &[], None).await,
+        };
+        done.context("cannot change the follow")?;
+        Ok(())
+    }
+
     /// Likes or unlikes on the listener's behalf. `kind` is the listing the like goes into:
     /// `track_likes`, `playlist_likes` or `system_playlist_likes`.
     async fn like(&self, kind: &str, id: &str, liked: bool) -> Result<()> {
@@ -1621,7 +1626,7 @@ fn card_id(item: &GenreItem) -> String {
 
 /// The numeric id of a track, user or playlist, also out of its urn, as in
 /// `soundcloud:tracks:1`. The urn of one of SoundCloud's own playlists names no such id.
-fn numeric(id: &str) -> Result<&str> {
+pub(crate) fn numeric(id: &str) -> Result<&str> {
     let tail = match id.strip_prefix("soundcloud:") {
         Some(urn) => urn.split_once(':').map_or(urn, |(_, tail)| tail),
         None => id,
