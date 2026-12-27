@@ -356,8 +356,9 @@ impl Opened {
 
     /// Drops the releases of an artist where a read broke off, for a page that is being opened.
     fn drop_broken(&self, slug: &str, id: &str) {
-        if self.releases.look(slug, id, |read| read.value.broke()) == Some(true) {
-            self.releases.take(slug, id);
+        let mut held = self.releases.held();
+        if held.look(slug, id).is_some_and(|read| read.value.broke()) {
+            held.take(slug, id);
         }
     }
 
