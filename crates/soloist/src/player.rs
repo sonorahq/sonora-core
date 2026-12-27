@@ -3,6 +3,7 @@
 //! connection and the Connect starts going.
 
 use std::ffi::OsStr;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -74,13 +75,15 @@ pub fn start(
                 }
                 let desk = Desk::new(events.clone(), bridge.clone(), volume);
                 let volume = volume.to_string();
+                let host = loopback();
+                let address = format!("{host}:0");
                 let flags = [
                     "--cache-size",
                     "512",
                     "--initial-volume",
                     &volume,
                     "--ws",
-                    "127.0.0.1:0",
+                    &address,
                 ]
                 .map(OsStr::new);
                 let mut child = None;
@@ -88,6 +91,7 @@ pub fn start(
                     Supervised {
                         key: &key,
                         data: &data,
+                        host,
                         flags: &flags,
                         child: &mut child,
                     },
@@ -120,6 +124,8 @@ pub fn start(
 struct Supervised<'a> {
     key: &'a str,
     data: &'a Path,
+    /// Where its WebSocket listens.
+    host: Ipv4Addr,
     flags: &'a [&'a OsStr],
     child: &'a mut Option<Daemon>,
 }
@@ -134,7 +140,7 @@ async fn drive(
     mut stopped: oneshot::Receiver<()>,
     interval: Duration,
 ) -> bool {
-    let data = supervised.data.to_owned();
+    let (data, host) = (supervised.data.to_owned(), supervised.host);
     let (launched, mut launches) = watch::channel(0u64);
     let (stalls, stalled) = mpsc::unbounded_channel();
     let supervision = supervise(supervised, &launched, stalled);
@@ -203,7 +209,7 @@ async fn drive(
         if let Some(delay) = reconnect {
             socket = None;
             desk.lost();
-            opening = Some(Box::pin(open(data.clone(), delay)));
+            opening = Some(Box::pin(open(data.clone(), host, delay)));
         }
     }
 }
@@ -248,6 +254,7 @@ async fn supervise(
         data,
         flags,
         child,
+        ..
     } = supervised;
     let mut delay = RETRY_FIRST;
     let mut refreshed = false;
@@ -320,14 +327,29 @@ async fn supervise(
     }
 }
 
+/// The address the daemon's WebSocket listens on. The daemon takes commands from whoever connects, a
+/// page in the browser included, so on Linux, where all of `127.0.0.0/8` is this computer, every run
+/// picks an address a page cannot guess.
+fn loopback() -> Ipv4Addr {
+    match cfg!(target_os = "linux") {
+        true => Ipv4Addr::new(
+            127,
+            fastrand::u8(1..255),
+            fastrand::u8(..),
+            fastrand::u8(1..255),
+        ),
+        false => Ipv4Addr::LOCALHOST,
+    }
+}
+
 /// Connects to the daemon's WebSocket once it has written its port, retrying until it answers.
-async fn open(data: PathBuf, delay: Duration) -> Socket {
+async fn open(data: PathBuf, host: Ipv4Addr, delay: Duration) -> Socket {
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }
     loop {
         if let Some(port) = port(&data) {
-            match tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}")).await {
+            match tokio_tungstenite::connect_async(format!("ws://{host}:{port}")).await {
                 Ok((socket, _)) => return socket,
                 Err(error) => log::debug!("soloist: cannot connect to the websocket: {error}"),
             }

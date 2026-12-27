@@ -336,8 +336,8 @@ fn grow(words: &mut [LyricsWord], text: &mut String, tail: &str) {
 fn pair_of(header: &str) -> Option<(Duration, Duration)> {
     let (start, span) = header.split_once(',')?;
     Some((
-        Duration::from_millis(start.trim().parse().ok()?),
-        Duration::from_millis(span.trim().parse().ok()?),
+        lyrics::stamp(start.trim().parse().ok()?)?,
+        lyrics::stamp(span.trim().parse().ok()?)?,
     ))
 }
 
@@ -346,7 +346,7 @@ fn stamp_of(stamp: &str) -> Option<(Duration, Duration)> {
     let start: u64 = parts.next()?.trim().parse().ok()?;
     let span: u64 = parts.next()?.trim().parse().ok()?;
     parts.next()?;
-    Some((Duration::from_millis(start), Duration::from_millis(span)))
+    Some((lyrics::stamp(start)?, lyrics::stamp(span)?))
 }
 
 #[cfg(test)]

@@ -21,6 +21,10 @@ const REDIRECTS: usize = 10;
 pub(crate) const LONGEST: usize = 2048;
 /// How long this machine may take to look a name up before the proxy is left to do it.
 const LOOKUP: Duration = Duration::from_secs(3);
+/// The most bytes a picture may take. The body can come from a stranger's server and never end.
+const LARGEST: usize = 32 * 1024 * 1024;
+/// How long the bytes of one picture may take to arrive.
+const PATIENCE: Duration = Duration::from_secs(5 * 60);
 /// The variables reqwest reads a proxy from.
 const PROXY_VARIABLES: [&str; 6] = [
     "HTTP_PROXY",
@@ -154,12 +158,32 @@ pub async fn get(address: &str, timeout: Duration) -> Result<Vec<u8>> {
             .await?
             .error_for_status()
             .map_err(reqwest::Error::without_url)?;
-        let bytes = answer.bytes().await.map_err(reqwest::Error::without_url)?;
-        Ok(bytes.to_vec())
+        read(answer).await
     };
     tokio::time::timeout(timeout, fetch)
         .await
         .context("the picture did not arrive in time")?
+}
+
+/// Reads the body of a picture's `answer`, giving up on one larger than [`LARGEST`] or slower than
+/// [`PATIENCE`]. A connection lost on the way is a `reqwest::Error` at the root of the error, without
+/// the address.
+pub async fn read(answer: Response) -> Result<Vec<u8>> {
+    tokio::time::timeout(PATIENCE, within(answer, LARGEST))
+        .await
+        .context("the picture did not arrive in time")?
+}
+
+/// The body of `answer` when it takes at most `most` bytes, whatever length it announces.
+async fn within(mut answer: Response, most: usize) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = answer.chunk().await.map_err(reqwest::Error::without_url)? {
+        if body.len() + chunk.len() > most {
+            bail!("the picture is too large");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// Sends `request`, checking every address on the way. Only a GET or HEAD follows redirects. A failed
@@ -202,9 +226,14 @@ pub(crate) async fn follow(
         let (Some(to), Some(mut next)) = (redirect(&from, &answer), again) else {
             return Ok(answer);
         };
+        let stays = on_web(&to) && to.host_str() == from.host_str();
+        let known = is_trusted(&origin(&to));
+        // only the listener asks their servers for a picture, never another host
+        if known && !stays {
+            bail!("the address redirects to a server of the listener's own");
+        }
         // a server moving a picture to another port or to https on its own host stays trusted
-        let own =
-            is_trusted(&origin(&to)) || trusted && on_web(&to) && to.host_str() == from.host_str();
+        let own = known || trusted && stays;
         // where a server of the listener's own sends a picture is the server's pick
         strict |= trusted && !own;
         trusted = own;
@@ -438,6 +467,31 @@ mod tests {
         let address = format!("http://127.0.0.1:{front}/cover");
         assert!(get(&address, TIMEOUT).await.is_err());
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn another_host_cannot_redirect_to_a_server_of_the_listeners_own() {
+        let (port, hits) = serve(picture()).await;
+        let (front, _) = serve(moved(&format!("http://127.0.0.1:{port}/rest/startScan"))).await;
+        trust(&format!("http://127.0.0.1:{port}"));
+        let request = Request::new(
+            Method::GET,
+            Url::parse(&format!("http://localhost:{front}/")).unwrap(),
+        );
+        trust(&format!("http://localhost:{front}"));
+        assert!(send(request).await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_picture_past_its_limit_is_given_up() {
+        let (port, _) = serve(picture()).await;
+        let ask = || async {
+            let url = format!("http://127.0.0.1:{port}/");
+            OPEN.as_ref().unwrap().get(url).send().await.unwrap()
+        };
+        assert_eq!(within(ask().await, 5).await.unwrap(), b"image");
+        assert!(within(ask().await, 4).await.is_err());
     }
 
     #[test]

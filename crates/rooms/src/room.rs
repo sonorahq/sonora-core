@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use logic::origin::Provenance;
 use logic::queue::Order;
-use music::{Track, TrackId, TrackMeta};
+use music::{Track, TrackId, TrackMeta, picture};
 
 use crate::wire::{Capability, Member};
 
@@ -128,7 +128,8 @@ pub fn shareable(track: &Track) -> bool {
 
 /// What the session is told of `track`: the fields that let the other members find and show it,
 /// so a field added to `Track` later never reaches the server unseen. The cover goes only when
-/// it is public, since a self-hosted server's carries the credentials that fetch it.
+/// it is public, since a self-hosted server's carries the credentials that fetch it. `public_art`
+/// speaks for the account that plays and not for a station, whose logo can be kept on a server.
 pub fn outgoing(track: &Track, public_art: bool) -> Track {
     Track {
         id: track.id.clone(),
@@ -139,7 +140,11 @@ pub fn outgoing(track: &Track, public_art: bool) -> Track {
         album: track.album.clone(),
         album_artist: track.album_artist.clone(),
         album_id: track.album_id.clone(),
-        cover: track.cover.clone().filter(|_| public_art),
+        cover: track
+            .cover
+            .clone()
+            .filter(|cover| public_art && !(is_station(track) && cover.contains('?')))
+            .filter(|cover| picture::accepts(cover)),
         duration: track.duration,
         explicit: track.explicit,
         meta: TrackMeta {
@@ -149,6 +154,10 @@ pub fn outgoing(track: &Track, public_art: bool) -> Track {
         .into(),
         ..Track::default()
     }
+}
+
+fn is_station(track: &Track) -> bool {
+    track.id.as_ref().is_some_and(TrackId::is_station)
 }
 
 /// The upcoming tracks of `queue` a session sees: those queued by hand and the next `WINDOW` of

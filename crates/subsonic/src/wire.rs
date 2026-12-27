@@ -37,7 +37,7 @@ pub fn track(song: Child, cover: Option<String>) -> Track {
             .filter(|id| !id.is_empty())
             .map(ItemId::provider),
         cover: cover.map(Into::into),
-        duration: Duration::from_secs(song.duration.unwrap_or(0).max(0) as u64),
+        duration: music::length(Duration::from_secs(song.duration.unwrap_or(0).max(0) as u64)),
         added_at: iso_8601_to_epoch(song.created.as_deref()),
         release_date: music::ReleaseDate::from_parts(song.year.unwrap_or_default(), 0, 0),
         explicit: song.explicit_status.as_deref() == Some("explicit"),

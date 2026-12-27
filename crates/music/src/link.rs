@@ -124,6 +124,21 @@ fn follow_address(mut url: Url) -> Option<Url> {
     Some(url)
 }
 
+/// Follows a redirect only while it stays on the host first asked, for a client whose requests carry
+/// credentials reqwest does not know to leave out.
+pub fn same_host() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let asked = attempt.previous().first().and_then(Url::host_str);
+        if attempt.url().host_str() != asked {
+            attempt.error("redirect leaves the server")
+        } else if attempt.previous().len() > REDIRECTS {
+            attempt.error("too many redirects")
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
 /// Follows a redirect only to another https address and only within `REDIRECTS` hops.
 fn https_only(attempt: reqwest::redirect::Attempt) -> reqwest::redirect::Action {
     if attempt.url().scheme() != "https" {

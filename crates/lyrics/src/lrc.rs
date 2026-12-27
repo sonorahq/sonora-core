@@ -158,6 +158,9 @@ fn offset_of(line: &str) -> Option<i64> {
 }
 
 fn apply_shift(lines: &mut [LyricsLine], ms: i64) {
+    if Duration::from_millis(ms.unsigned_abs()) > crate::LAST_STAMP {
+        return;
+    }
     let shift = |at: Duration| match ms >= 0 {
         true => at.saturating_add(Duration::from_millis(ms as u64)),
         false => at.saturating_sub(Duration::from_millis(ms.unsigned_abs())),
@@ -795,7 +798,7 @@ pub fn stamp_of(stamp: &str) -> Option<Duration> {
                 }
                 let fraction: f64 = format!("0.{third}").parse().ok()?;
                 let seconds = seconds as f64 + fraction;
-                return Duration::try_from_secs_f64(minutes as f64 * 60. + seconds).ok();
+                return within_reach(minutes as f64 * 60. + seconds);
             }
         }
         None => (0, first.parse::<u64>().ok()?, second.parse::<f64>().ok()?),
@@ -803,7 +806,14 @@ pub fn stamp_of(stamp: &str) -> Option<Duration> {
     if !seconds.is_finite() || seconds < 0. {
         return None;
     }
-    Duration::try_from_secs_f64(hours as f64 * 3_600. + minutes as f64 * 60. + seconds).ok()
+    within_reach(hours as f64 * 3_600. + minutes as f64 * 60. + seconds)
+}
+
+/// A stamp of `seconds`, or `None` for one no song reaches.
+pub(crate) fn within_reach(seconds: f64) -> Option<Duration> {
+    Duration::try_from_secs_f64(seconds)
+        .ok()
+        .filter(|at| *at <= crate::LAST_STAMP)
 }
 
 struct Segment {
@@ -1241,6 +1251,7 @@ mod tests {
     fn a_stamp_past_the_longest_duration_is_not_a_stamp() {
         assert_eq!(stamp_of("00:1e30"), None);
         assert_eq!(stamp_of("18446744073709551615:00"), None);
+        assert_eq!(stamp_of("307445734561825000:00"), None);
         assert_eq!(parse("[00:1e30]lost\n[00:01.00]kept").len(), 1);
     }
 }

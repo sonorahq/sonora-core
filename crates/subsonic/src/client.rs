@@ -123,6 +123,9 @@ pub struct SubsonicClient {
     /// The server address with no trailing slash.
     server: String,
     pub(super) http: reqwest::Client,
+    /// The client Navidrome's own API is asked through, with the password and the token it gave.
+    /// It never follows a redirect off the server.
+    native: reqwest::Client,
     /// The cover art endpoint with the fixed signature already on it. The library client signs
     /// every url afresh, which would give one cover a new url on every conversion and defeat
     /// every image cache between here and the screen.
@@ -245,7 +248,8 @@ impl SubsonicClient {
             password,
             signed,
             server,
-            http: reqwest::Client::new(),
+            http: unreferred(),
+            native: at_home(),
             covers,
             extensions: Arc::default(),
             folders: libraries.iter().map(i64::to_string).collect(),
@@ -540,7 +544,7 @@ impl SubsonicClient {
     ) -> Result<reqwest::Response> {
         let build = |token: &str| {
             prepare(
-                self.http
+                self.native
                     .request(method.clone(), format!("{}{path}", self.server))
                     .header("X-ND-Authorization", format!("Bearer {token}")),
             )
@@ -2392,7 +2396,7 @@ impl SubsonicClient {
         };
         let duration = song
             .duration
-            .map(|seconds| Duration::from_secs(u64::try_from(seconds).unwrap_or(0)));
+            .map(|seconds| music::length(Duration::from_secs(u64::try_from(seconds).unwrap_or(0))));
         let loudness = song.replay_gain.and_then(|gain| {
             let (gain, peak) = match gain.track_gain {
                 Some(track) => (track, gain.track_peak),
@@ -2508,6 +2512,24 @@ fn release(version: &str) -> Option<(u32, u32)> {
 
 /// Drops the request url from a transport error. Every Subsonic url carries the user name and a
 /// token and salt that sign in to the server for as long as the password stands.
+/// A client that never names the page it came from, since a signed address would hand the account to
+/// wherever the server redirects.
+fn unreferred() -> reqwest::Client {
+    reqwest::Client::builder()
+        .referer(false)
+        .build()
+        .unwrap_or_default()
+}
+
+/// A client that stays on the server it asks.
+fn at_home() -> reqwest::Client {
+    reqwest::Client::builder()
+        .referer(false)
+        .redirect(music::link::same_host())
+        .build()
+        .unwrap_or_default()
+}
+
 fn bare(error: opensubsonic::Error) -> opensubsonic::Error {
     match error {
         opensubsonic::Error::Http(error) => opensubsonic::Error::Http(error.without_url()),

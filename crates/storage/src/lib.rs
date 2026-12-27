@@ -249,6 +249,7 @@ impl File {
     }
 
     fn open(&self) -> Result<Connection> {
+        keep_private(&self.path);
         let connection =
             Connection::open(&self.path).with_context(|| format!("cannot open {}", self.what))?;
         connection
@@ -257,6 +258,27 @@ impl File {
         Ok(connection)
     }
 }
+
+/// Keeps other accounts of this computer out of the database at `path`, which holds addresses that
+/// sign in to the listener's servers. It is made empty here when there is none yet, and sqlite gives
+/// its log the same permissions.
+#[cfg(unix)]
+fn keep_private(path: &std::path::Path) {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    let kept = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|file| file.set_permissions(std::fs::Permissions::from_mode(0o600)));
+    if let Err(error) = kept {
+        log::warn!("storage: cannot keep a database private: {error}");
+    }
+}
+
+#[cfg(not(unix))]
+fn keep_private(_: &std::path::Path) {}
 
 /// A borrowed connection that sheds cached SQLite pages before returning to the pool.
 /// A connection left inside a transaction is closed.

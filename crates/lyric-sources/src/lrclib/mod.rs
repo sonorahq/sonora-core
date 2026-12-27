@@ -171,14 +171,16 @@ fn filed(text: &str) -> Option<Vec<LyricsLine>> {
         .lines
         .unwrap_or_default()
         .into_iter()
-        .map(|line| LyricsLine {
-            start: Duration::from_millis(line.start_ms),
-            end: line.end_ms.map(Duration::from_millis),
-            words: line.words.and_then(worded),
-            text: line.text,
-            romanized: None,
-            secondary: Vec::new(),
-            voice: Voice::Lead,
+        .filter_map(|line| {
+            Some(LyricsLine {
+                start: lyrics::stamp(line.start_ms)?,
+                end: line.end_ms.and_then(lyrics::stamp),
+                words: line.words.and_then(worded),
+                text: line.text,
+                romanized: None,
+                secondary: Vec::new(),
+                voice: Voice::Lead,
+            })
         })
         .collect();
     lrc::normalize(&mut lines);
@@ -224,13 +226,13 @@ fn folded(text: &str) -> String {
 fn worded(words: Vec<FileWord>) -> Option<Vec<LyricsWord>> {
     let words: Vec<LyricsWord> = words
         .into_iter()
-        .map(|word| {
-            let start = Duration::from_millis(word.start_ms);
-            LyricsWord {
+        .filter_map(|word| {
+            let start = lyrics::stamp(word.start_ms)?;
+            Some(LyricsWord {
                 start,
-                end: word.end_ms.map(Duration::from_millis).unwrap_or(start),
+                end: word.end_ms.and_then(lyrics::stamp).unwrap_or(start),
                 text: word.text,
-            }
+            })
         })
         .collect();
     (!words.is_empty()).then_some(words)

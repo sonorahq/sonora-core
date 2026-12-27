@@ -96,6 +96,7 @@ impl PlexClient {
             .connect_timeout(CONNECT)
             .read_timeout(STALL)
             .https_only(true)
+            .redirect(music::link::same_host())
             .build()
             .context("cannot build the plex http client")?;
         let tv = reqwest::Client::builder()
@@ -402,7 +403,7 @@ impl PlexClient {
                 .filter(|id| !id.is_empty())
                 .map(ItemId::provider),
             cover: cover.map(Into::into),
-            duration: Duration::from_millis(item.duration.unwrap_or(0)),
+            duration: music::length(Duration::from_millis(item.duration.unwrap_or(0))),
             added_at: item.added_at,
             popularity: 0,
             explicit: false,

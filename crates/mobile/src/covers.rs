@@ -5,11 +5,16 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use music::credentials;
 use spotify::SpotifyProvider;
 
+use crate::{CoreError, Sonora};
+
 const FILE: &str = "covers.json";
+/// How long a picture on screen may take to arrive.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// The query parameters that sign a cover's address, by the text that tells such an address.
 const SIGNED: [(&str, &[&str]); 2] = [
@@ -153,6 +158,17 @@ pub fn cover_key(address: String) -> String {
 #[uniffi::export]
 pub fn picture_may_redirect(from: String, to: String) -> bool {
     music::picture::may_redirect(&from, &to)
+}
+
+#[uniffi::export]
+impl Sonora {
+    /// The picture at `address` as the server sent it, for the app to decode. It comes through the
+    /// checks the desktop's pictures go through, which a system's own loader cannot make: the address
+    /// a name resolves to, every redirect and how large the answer grows.
+    pub async fn picture(&self, address: String) -> Result<Vec<u8>, CoreError> {
+        self.run(async move { music::picture::get(&address, PATIENCE).await })
+            .await
+    }
 }
 
 /// `cover` with each signing parameter's value replaced in its place, since the providers compare

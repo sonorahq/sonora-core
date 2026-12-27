@@ -446,7 +446,7 @@ pub fn is_various(name: &str) -> bool {
 
 /// A span of ticks as a duration.
 pub fn ticks(ticks: u64) -> Duration {
-    Duration::from_micros(ticks / TICKS_PER_MICRO)
+    music::length(Duration::from_micros(ticks / TICKS_PER_MICRO))
 }
 
 /// A duration as ticks, the unit every position sent to the server is in.

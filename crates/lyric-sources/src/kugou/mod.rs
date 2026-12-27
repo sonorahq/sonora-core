@@ -342,8 +342,8 @@ fn read(line: &str) -> Option<LyricsLine> {
 fn pair_of(header: &str) -> Option<(Duration, Duration)> {
     let (start, span) = header.split_once(',')?;
     Some((
-        Duration::from_millis(start.trim().parse().ok()?),
-        Duration::from_millis(span.trim().parse().ok()?),
+        lyrics::stamp(start.trim().parse().ok()?)?,
+        lyrics::stamp(span.trim().parse().ok()?)?,
     ))
 }
 
@@ -351,5 +351,5 @@ fn stamp_of(stamp: &str) -> Option<(Duration, Duration)> {
     let mut parts = stamp.split(',');
     let at = parts.next()?.trim().parse().ok()?;
     let length = parts.next()?.trim().parse().ok()?;
-    Some((Duration::from_millis(at), Duration::from_millis(length)))
+    Some((lyrics::stamp(at)?, lyrics::stamp(length)?))
 }

@@ -325,7 +325,9 @@ fn hydrate(stub: Stub) -> Track {
         album_artist: stub.album_artist,
         album_id: stub.album_id,
         cover: stub.cover,
-        duration: Duration::from_secs_f32(stub.seconds.max(0.)),
+        duration: Duration::try_from_secs_f32(stub.seconds.max(0.))
+            .map(music::length)
+            .unwrap_or_default(),
         release_date: stub.released,
         explicit: stub.explicit,
         meta: TrackMeta {

@@ -510,6 +510,15 @@ fn share<T: Eq + Hash + ?Sized>(seen: &mut HashSet<Arc<T>>, value: &mut Arc<T>) 
     }
 }
 
+/// The longest a track may claim to be, 30 days. A server or another listener can name any length, and
+/// adding or converting a few absurd ones overflows.
+pub const LONGEST_TRACK: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// `claimed` as the length of a track, held to [`LONGEST_TRACK`].
+pub fn length(claimed: Duration) -> Duration {
+    claimed.min(LONGEST_TRACK)
+}
+
 /// An internet radio station: a name and the address of a stream that never ends. Sonora keeps
 /// stations of its own, and a server such as Navidrome can list more.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -2,12 +2,10 @@
 //! asks before it sends them a listen. How a service is spoken to is the desktop's own crate.
 
 use std::collections::{HashMap, HashSet};
-use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use scrobble::{CALLBACK_PORT, KeyRefused, Link, Secret, Service, Threshold};
-use tokio::net::TcpStream;
+use scrobble::{KeyRefused, Link, Secret, Service, Threshold};
 use tokio::sync::Notify;
 
 use crate::player::Command;
@@ -191,10 +189,7 @@ impl Scrobbling {
         let approval = service.approval(&secret);
         let approve = async {
             if let Some(url) = approval {
-                while TcpStream::connect((Ipv4Addr::LOCALHOST, CALLBACK_PORT))
-                    .await
-                    .is_err()
-                {
+                while !scrobble::is_listening() {
                     tokio::time::sleep(KNOCK).await;
                 }
                 page.approve(url);

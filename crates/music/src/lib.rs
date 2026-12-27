@@ -50,12 +50,13 @@ pub use models::{
     Album, AlbumCatalogue, AlbumDetail, Arrival, Artist, ArtistCatalogue, ArtistProfile, ArtistRef,
     Comment, Contributor, CoverOrigin, CoverSize, Credit, CreditSection, Engagement, Fan, Fans,
     Featured, Filed, Found, Genre, GenreDetail, GenreItem, GenreSection, HomeFeed,
-    ImportedPlaylist, Lyrics, LyricsAttribution, LyricsHit, LyricsLane, LyricsLine, LyricsQuery,
-    LyricsSubmitter, LyricsWord, Meta, Mixed, MusicBrainzRelease, OutlineEntry, PinOutcome,
-    PinTarget, PinTargetKind, Playlist, PlaylistDetail, PlaylistFolder, Plays, RadioStation,
-    ReleaseType, RomanizedText, SavedArtist, ScanDepth, ScanReport, SectionLink, SkipSegment,
-    Station, StationDraft, Track, TrackKey, TrackMeta, TrackNotes, TrackTags, UpcomingRelease,
-    UserDetail, UserProfile, Voice, WritingSystem, newest_first, share_text,
+    ImportedPlaylist, LONGEST_TRACK, Lyrics, LyricsAttribution, LyricsHit, LyricsLane, LyricsLine,
+    LyricsQuery, LyricsSubmitter, LyricsWord, Meta, Mixed, MusicBrainzRelease, OutlineEntry,
+    PinOutcome, PinTarget, PinTargetKind, Playlist, PlaylistDetail, PlaylistFolder, Plays,
+    RadioStation, ReleaseType, RomanizedText, SavedArtist, ScanDepth, ScanReport, SectionLink,
+    SkipSegment, Station, StationDraft, Track, TrackKey, TrackMeta, TrackNotes, TrackTags,
+    UpcomingRelease, UserDetail, UserProfile, Voice, WritingSystem, length, newest_first,
+    share_text,
 };
 pub use redact::redact;
 pub use smart::{
