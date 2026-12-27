@@ -230,15 +230,21 @@ impl MusicApi for YouTubeClient {
     }
 
     /// The whole discography, since the artist page `artist` reads holds only ten albums and
-    /// ten singles.
+    /// ten singles, and the releases of that page the discography leaves out.
     async fn artist_catalogue(&self, artist_id: &str, _known: &[Track]) -> Result<ArtistCatalogue> {
-        let albums = self
-            .api
-            .discography(artist_id)
-            .await
+        let (artist, discography) =
+            tokio::join!(self.api.artist(artist_id), self.api.discography(artist_id));
+        let discography = discography
             .with_context(|| format!("cannot load the discography of artist {artist_id}"))?;
+        let (albums, singles) = match artist {
+            Ok(artist) => (artist.albums, artist.singles),
+            Err(error) => {
+                log::warn!("youtube: cannot read the releases on a page: {error:#}");
+                Default::default()
+            }
+        };
         Ok(ArtistCatalogue {
-            albums: music::newest_first(albums.into_iter().map(wire::album).collect()),
+            albums: releases::all(discography, albums, singles),
             ..ArtistCatalogue::default()
         })
     }
