@@ -1,4 +1,5 @@
 use std::borrow::Borrow;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -10,10 +11,10 @@ use async_trait::async_trait;
 use music::cover::{self, CoverLimits};
 use music::features::{FileDeletion, PlaylistCovers, PlaylistFiles, PlaylistOrder, TagEditing};
 use music::{
-    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, CoverOrigin, Genre,
-    GenreDetail, GenreItem, GenreSection, HomeFeed, ImportedPlaylist, ItemId, LOCAL_GENRE_PREFIX,
-    MediaKind, MusicApi, Playlist, PlaylistDetail, SavedArtist, ScanReport, Track, TrackId,
-    TrackTags, UserProfile, distinct_covers,
+    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, ArtistRef,
+    CoverOrigin, Genre, GenreDetail, GenreItem, GenreSection, HomeFeed, ImportedPlaylist, ItemId,
+    LOCAL_GENRE_PREFIX, MediaKind, MusicApi, Playlist, PlaylistDetail, SavedArtist, ScanReport,
+    Track, TrackId, TrackTags, UserProfile, distinct_covers,
 };
 use music::{editions, order};
 use storage::Database;
@@ -416,13 +417,48 @@ impl LocalClient {
     /// folders were walked, which is not the order an album is meant to be heard in.
     fn album_songs(&self, album_id: &str) -> Vec<Track> {
         let mut tracks: Vec<Track> = self.tracks_of(album_id).cloned().collect();
-        tracks.sort_by(|a, b| {
-            (a.disc_number, a.track_number)
-                .cmp(&(b.disc_number, b.track_number))
-                .then_with(|| a.name.cmp(&b.name))
-        });
+        tracks.sort_by(in_album);
         tracks
     }
+
+    /// Every song on the artist's own albums, whoever the song itself credits, then their songs on
+    /// other albums. Both parts go from the newest album to the undated ones, each in playing
+    /// order. A song kept in several files is listed once for each.
+    fn songs_by(&self, artist_id: &str) -> Vec<Track> {
+        let mut songs: Vec<_> = self
+            .scanned
+            .tracks
+            .iter()
+            .filter_map(|track| {
+                let at = track
+                    .album_id
+                    .as_ref()
+                    .and_then(|id| self.lookup.albums.get(id.as_str()).copied());
+                let album = at.map(|at| &self.scanned.albums[at]);
+                let own = album.is_some_and(|album| credits(&album.artist_refs, artist_id));
+                if !own && !credits(&track.artist_refs, artist_id) {
+                    return None;
+                }
+                let date = album.and_then(|album| album.release_date);
+                // the album's place keeps two albums of one day apart
+                Some(((!own, Reverse(date), at), track))
+            })
+            .collect();
+        songs.sort_by(|(one, a), (other, b)| one.cmp(other).then_with(|| in_album(a, b)));
+        songs.into_iter().map(|(_, track)| track.clone()).collect()
+    }
+}
+
+/// Whether `artists` name the artist `id`.
+fn credits(artists: &[ArtistRef], id: &str) -> bool {
+    artists
+        .iter()
+        .any(|artist| artist.id.as_ref().map(ItemId::as_str) == Some(id))
+}
+
+/// The playing order of two songs of one album.
+fn in_album(a: &Track, b: &Track) -> Ordering {
+    (a.disc_number, a.track_number, &a.name).cmp(&(b.disc_number, b.track_number, &b.name))
 }
 
 /// A stored playlist as the app shows it. Its cover is the picture the listener gave it, or
@@ -485,7 +521,8 @@ impl MusicApi for LocalClient {
         })
     }
 
-    /// The artist's songs and their own albums, newest album first.
+    /// The artist's songs as [`LocalClient::songs_by`] orders them, since no file tells how popular
+    /// it is, and their own albums, newest first.
     async fn artist(&self, artist_id: &str) -> Result<Artist> {
         let scanned = &self.scanned;
         let artist = self
@@ -495,12 +532,7 @@ impl MusicApi for LocalClient {
         let albums: Vec<Album> = scanned
             .albums
             .iter()
-            .filter(|album| {
-                album
-                    .artist_refs
-                    .iter()
-                    .any(|artist_ref| artist_ref.id.as_ref().map(ItemId::as_str) == Some(artist_id))
-            })
+            .filter(|album| credits(&album.artist_refs, artist_id))
             .cloned()
             .collect();
         Ok(Artist {
@@ -511,16 +543,7 @@ impl MusicApi for LocalClient {
             biography: None,
             monthly_listeners: None,
             followers: None,
-            top_tracks: scanned
-                .tracks
-                .iter()
-                .filter(|track| {
-                    track.artist_refs.iter().any(|artist_ref| {
-                        artist_ref.id.as_ref().map(ItemId::as_str) == Some(artist_id)
-                    })
-                })
-                .cloned()
-                .collect(),
+            top_tracks: self.songs_by(artist_id),
             albums: music::newest_first(albums),
         })
     }
@@ -529,20 +552,18 @@ impl MusicApi for LocalClient {
     /// credited to someone else. Newest first.
     async fn artist_catalogue(&self, artist_id: &str, _known: &[Track]) -> Result<ArtistCatalogue> {
         let scanned = &self.scanned;
-        let credits = |refs: &[music::ArtistRef]| {
-            refs.iter()
-                .any(|artist_ref| artist_ref.id.as_ref().map(ItemId::as_str) == Some(artist_id))
-        };
         let guested: HashSet<&str> = scanned
             .tracks
             .iter()
-            .filter(|track| credits(&track.artist_refs))
+            .filter(|track| credits(&track.artist_refs, artist_id))
             .filter_map(|track| track.album_id.as_ref().map(ItemId::as_str))
             .collect();
         let appears_on: Vec<Album> = scanned
             .albums
             .iter()
-            .filter(|album| guested.contains(album.id.as_str()) && !credits(&album.artist_refs))
+            .filter(|album| {
+                guested.contains(album.id.as_str()) && !credits(&album.artist_refs, artist_id)
+            })
             .cloned()
             .collect();
         Ok(ArtistCatalogue {
@@ -767,12 +788,6 @@ impl MusicApi for LocalClient {
         let Some(page) = self.album_by_id(&album_id) else {
             return Ok(AlbumCatalogue::default());
         };
-        let credits = |album: &Album, artist: &str| {
-            album
-                .artist_refs
-                .iter()
-                .any(|credit| credit.id.as_ref().map(ItemId::as_str) == Some(artist))
-        };
         let artists: Vec<&str> = page
             .artist_refs
             .iter()
@@ -782,7 +797,11 @@ impl MusicApi for LocalClient {
             .scanned
             .albums
             .iter()
-            .filter(|album| artists.iter().any(|artist| credits(album, artist)))
+            .filter(|album| {
+                artists
+                    .iter()
+                    .any(|artist| credits(&album.artist_refs, artist))
+            })
             .cloned()
             .collect();
         // Names tie albums of these artists alone, while a release group reaches past them.
@@ -815,7 +834,9 @@ impl MusicApi for LocalClient {
         });
         let mut also_like = Vec::new();
         for artist in artists {
-            let (theirs, rest) = others.into_iter().partition(|album| credits(album, artist));
+            let (theirs, rest) = others
+                .into_iter()
+                .partition(|album| credits(&album.artist_refs, artist));
             also_like.extend(music::newest_first(theirs));
             others = rest;
         }
@@ -1369,8 +1390,6 @@ fn holds(text: &str, query: &str, folded: &mut String) -> bool {
 mod tests {
     use std::time::Duration;
 
-    use music::ArtistRef;
-
     use super::*;
 
     #[cfg(windows)]
@@ -1783,5 +1802,63 @@ mod tests {
             assert_eq!(opened.album, *version);
             assert_eq!(opened.tracks.len(), 1);
         }
+    }
+
+    /// A song of an artist's own album stays with them when its file credits "Artist feat. Guest"
+    /// as one name, and a second take of a title is not left out.
+    #[tokio::test]
+    async fn an_artist_has_every_song_of_their_albums_then_the_guest_songs() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("music");
+        std::fs::create_dir_all(&dir).unwrap();
+        let song = |file_name: &str, title: &str, artist: &str, album: &str, date: &str| {
+            let (album, owner) = album.split_once('/').unwrap();
+            let number = file_name.trim_start_matches(char::is_alphabetic);
+            tags::tests::flac(
+                &dir.join(format!("{file_name}.flac")),
+                &[
+                    &format!("TITLE={title}"),
+                    &format!("ARTIST={artist}"),
+                    &format!("ALBUM={album}"),
+                    &format!("ALBUMARTIST={owner}"),
+                    &format!("DATE={date}"),
+                    &format!("TRACKNUMBER={number}"),
+                ],
+            );
+        };
+        song("a2", "Second", "Artist", "Old/Artist", "2001");
+        song("a10", "Tenth", "ARTIST", "Old/Artist", "2001");
+        song("b1", "Second", "artist", "Stage/Artist", "2019-03-01");
+        song(
+            "b2",
+            "Duet",
+            "Artist feat. Guest",
+            "Stage/Artist",
+            "2019-03-01",
+        );
+        song("c1", "Same Day", "Artist", "Annex/Artist", "2019-03-01");
+        song("d1", "Undated", "Artist", "Lost/Artist", "");
+        song("e7", "Visit", "Artist", "Mix/Various Artists", "2024");
+        song("e8", "Stranger", "Guest", "Mix/Various Artists", "2024");
+
+        let index = Index::new(storage::Cache::at(root.path().join("cache.sqlite")));
+        let scanned = {
+            let _scanning = scan::tests::alone();
+            scan::scan(std::slice::from_ref(&dir), root.path(), &index)
+        };
+        let db = Database::at(root.path().join("state.sqlite"));
+        let client = LocalClient::new(scanned, db, index);
+
+        let songs = client
+            .all_artist_tracks(&wire::artist_id("Artist"))
+            .await
+            .unwrap();
+        let titles: Vec<&str> = songs.iter().map(|song| song.name.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Second", "Duet", "Same Day", "Second", "Tenth", "Undated", "Visit"
+            ]
+        );
     }
 }
