@@ -4,14 +4,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use music::features::AccountPages;
 use music::{ArtistCatalogue, Plays};
 
 use crate::history::Log;
 use crate::home::HomeSink;
 use crate::models::{
-    AlbumDetail, AlbumMore, ArtistCard, ArtistDetail, ArtistMore, KeptAlbum, KeptArtist, OwnPage,
-    PlayLog, Played, PlaylistDetail, UserDetail,
+    AlbumDetail, AlbumMore, ArtistCard, ArtistDetail, ArtistMore, KeptAlbum, KeptArtist, PlayLog,
+    Played, PlaylistDetail,
 };
 use crate::session::{Accounts, Signed};
 use crate::{CoreError, Sonora};
@@ -59,7 +58,6 @@ fn artist_detail(
 
         biography: artist.biography.clone(),
         monthly_listeners: artist.monthly_listeners,
-        followers: artist.followers,
         top_tracks: copier.tracks(&popular),
         albums: copier.albums(&artist.albums),
     }
@@ -82,17 +80,6 @@ fn artist_more(
         playlists: copier.playlists(&own.playlists),
         similar,
     }
-}
-
-fn own_page(signed: &Signed) -> Option<OwnPage> {
-    let kept = signed.features.get::<AccountPages>()?;
-    let id = signed.account.profile.clone().filter(|id| !id.is_empty())?;
-    signed.account.authenticated.then(|| OwnPage {
-        id,
-        name: signed.person.clone(),
-        cover: signed.account.avatar.clone(),
-        artist: *kept == AccountPages::Artists,
-    })
 }
 
 /// An artist's picture as a square, which the phone draws it in. YouTube hands out a wide header
@@ -321,31 +308,6 @@ impl Sonora {
             let signed = accounts.arrived(&provider).await?;
             let artist = opened.catalog(&provider, &signed).pages.artist(&id).await?;
             Ok(artist_detail(&accounts, &provider, &id, &artist))
-        })
-        .await
-    }
-
-    /// The page of the account signed in to `provider`. A guest has none, nor does an account of a
-    /// service that keeps no such pages or one that is still being opened.
-    pub fn own_page(&self, provider: String) -> Option<OwnPage> {
-        own_page(&*self.accounts.signed(&provider).ok()?)
-    }
-
-    pub async fn user(&self, provider: String, id: String) -> Result<UserDetail, CoreError> {
-        let accounts = self.accounts.clone();
-        self.run(async move {
-            let signed = accounts.arrived(&provider).await?;
-            let user = signed.api.user(&id).await?;
-            let playlists = accounts.copier(&provider).playlists(&user.playlists);
-            Ok(UserDetail {
-                playlists,
-                provider,
-                id: user.id,
-                name: user.name,
-                cover: user.avatar,
-                followers: user.followers,
-                following: user.following,
-            })
         })
         .await
     }

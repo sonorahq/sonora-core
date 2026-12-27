@@ -19,7 +19,7 @@ use logic::description::{Pressed, pressable};
 use logic::tally::Tally;
 use logic::{credits, song, waveform};
 use music::features::{
-    AccountPages, AiMarks, CommentLikes, CommentWriting, Comments, Playcounts, Radio, Reposts,
+    AiMarks, CommentLikes, CommentWriting, Comments, Playcounts, Profiles, Radio, Reposts,
     TrackOpensDetails, Waveforms,
 };
 use music::{CoverSize, Features, TrackId};
@@ -62,8 +62,8 @@ pub struct Person {
     pub id: String,
     pub name: String,
     pub avatar: Option<String>,
-    /// The artist page that opens for them, on a service where every account has one.
-    pub artist_id: Option<String>,
+    /// The profile that opens for them, on a service where accounts have a page.
+    pub profile_id: Option<String>,
 }
 
 /// A day as far as the service knows it.
@@ -253,12 +253,9 @@ pub(crate) fn features_of(signed: &Signed, id: &str) -> SongFeatures {
     }
 }
 
-/// Whether every account of the service has an artist page.
+/// Whether the accounts of the service have a page.
 pub(crate) fn opens_people(signed: &Signed) -> bool {
-    matches!(
-        signed.features.get::<AccountPages>().as_deref(),
-        Some(AccountPages::Artists)
-    )
+    signed.features.has::<dyn Profiles>()
 }
 
 pub(crate) fn person(who: &music::Contributor, opens: bool) -> Person {
@@ -266,7 +263,7 @@ pub(crate) fn person(who: &music::Contributor, opens: bool) -> Person {
         id: who.id.clone(),
         name: who.name.clone(),
         avatar: who.avatar.clone(),
-        artist_id: (opens && !who.id.is_empty()).then(|| who.id.clone()),
+        profile_id: (opens && !who.id.is_empty()).then(|| who.id.clone()),
     }
 }
 
@@ -722,17 +719,6 @@ impl Sonora {
                 .reposts
                 .read(&provider, &signed, &track_id)
                 .await
-        })
-        .await
-    }
-
-    /// The songs the listener reposted last, for their own page.
-    pub async fn reposts(&self, provider: String) -> Result<Vec<Track>, CoreError> {
-        let (accounts, pages) = (self.accounts.clone(), self.pages.clone());
-        self.run(async move {
-            let signed = accounts.arrived(&provider).await?;
-            let songs = pages.songs.reposts.songs(&signed).await?;
-            Ok(accounts.copier(&provider).tracks(&songs))
         })
         .await
     }
