@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use tokio::sync::RwLock;
 use tokio::time::Instant;
 
-use crate::{auth, decrypt, plays, wire};
+use crate::{auth, decrypt, discography, plays, wire};
 
 const GATEWAY: &str = "https://www.deezer.com/ajax/gw-light.php";
 const PUBLIC: &str = "https://api.deezer.com";
@@ -107,14 +107,14 @@ const LIBRARY_PAGE: u32 = 2000;
 /// How many plays one page of the listening history reads.
 const HISTORY_PAGE: u32 = 200;
 
-/// How many releases an artist page asks for. Deezer answers this many in one page, and even
-/// Bach comes to fewer than five hundred.
-const DISCOGRAPHY: u32 = 1000;
+/// How many releases an artist page asks for. Deezer lists five hundred of an artist at most, so
+/// one page holds all it lists.
+pub(crate) const DISCOGRAPHY: u32 = 1000;
 /// How many releases of a similar artist are read to find a couple of albums for a rail, which
 /// leaves room for several versions of one.
 const SIMILAR_LISTING: u32 = 25;
 /// How many top tracks playing an artist starts with, which is all the public api ranks.
-const TOP_SONGS: u32 = 100;
+pub(crate) const TOP_SONGS: u32 = 100;
 /// The page sizes for releases and their embedded songs while building an artist's queue.
 const WHOLE_RELEASES: u32 = 100;
 const RELEASE_SONGS: u32 = 1000;
@@ -503,7 +503,7 @@ impl DeezerClient {
 
     /// A bearer token for `auth.deezer.com`'s newer hosts, minted from the `arl`. It lives a
     /// few minutes, so each use asks for a fresh one.
-    async fn jwt(&self) -> Result<String> {
+    pub(crate) async fn jwt(&self) -> Result<String> {
         let arl = self.arl().await;
         let answer: Value = self
             .inner
@@ -580,7 +580,12 @@ impl DeezerClient {
 
     /// Sends one GraphQL request to `pipe.deezer.com` and answers the whole reply, errors
     /// included, since a query over many albums still answers for the ones Deezer knows.
-    async fn pipe_answer(&self, jwt: &str, query: &str, variables: Value) -> Result<Value> {
+    pub(crate) async fn pipe_answer(
+        &self,
+        jwt: &str,
+        query: &str,
+        variables: Value,
+    ) -> Result<Value> {
         self.inner
             .http
             .post(PIPE)
@@ -1462,6 +1467,10 @@ impl MusicApi for DeezerClient {
         ranked.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
         tracks.extend(ranked.into_iter().map(|(_, track)| track));
         Ok(music::artist_songs(tracks, artist_id))
+    }
+
+    async fn all_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
+        discography::every_song(self, artist_id).await
     }
 
     async fn artist_profile(&self, artist_id: &str) -> Result<ArtistProfile> {

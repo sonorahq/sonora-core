@@ -6,6 +6,7 @@ mod auth;
 mod client;
 mod ddex;
 mod decrypt;
+mod discography;
 mod links;
 mod playback;
 mod plays;
