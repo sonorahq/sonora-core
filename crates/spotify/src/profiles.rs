@@ -159,6 +159,7 @@ pub async fn own(session: &Session) -> UserProfile {
         display_name,
         avatar,
         id: id.to_owned(),
+        page: Some(id.to_owned()),
     }
 }
 

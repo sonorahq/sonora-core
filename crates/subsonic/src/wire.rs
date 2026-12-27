@@ -219,6 +219,7 @@ pub fn saved_artist(source: &ArtistId3, cover: Option<String>) -> SavedArtist {
 pub fn profile(username: String) -> UserProfile {
     UserProfile {
         id: username.clone(),
+        page: Some(username.clone()),
         display_name: username,
         avatar: None,
     }

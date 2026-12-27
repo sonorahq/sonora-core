@@ -434,6 +434,7 @@ impl Covers {
 pub fn profile(user_id: &str, username: &str, avatar: Option<String>) -> UserProfile {
     UserProfile {
         id: user_id.to_owned(),
+        page: Some(user_id.to_owned()),
         display_name: username.to_owned(),
         avatar,
     }

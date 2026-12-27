@@ -104,8 +104,10 @@ fn when(value: &Value, keys: &[&str]) -> Option<i64> {
 /// The signed-in account from the `USER` of `deezer.getUserData`. A refused arl answers user
 /// id 0, which comes back as an empty id.
 pub fn profile(user: &Value) -> UserProfile {
+    let id = id(&user["USER_ID"]).unwrap_or_default();
     UserProfile {
-        id: id(&user["USER_ID"]).unwrap_or_default(),
+        page: Some(id.clone()).filter(|id| !id.is_empty()),
+        id,
         display_name: plain(user, &["BLOG_NAME"]).unwrap_or_else(|| "Deezer".to_owned()),
         avatar: image("user", text(user, &["USER_PICTURE"]), 300),
     }

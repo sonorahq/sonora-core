@@ -1328,6 +1328,7 @@ impl MusicApi for TidalClient {
             }
         };
         Ok(UserProfile {
+            page: Some(user_id.clone()),
             id: user_id,
             display_name,
             avatar: wire::avatar(&public, wire::PORTRAIT),

@@ -320,11 +320,7 @@ impl DeezerClient {
                     arl: arl.to_owned(),
                     sid: String::new(),
                     jar: BTreeMap::new(),
-                    profile: UserProfile {
-                        id: String::new(),
-                        display_name: String::new(),
-                        avatar: None,
-                    },
+                    profile: UserProfile::default(),
                     api_token: String::new(),
                     license_token: String::new(),
                     plan: 0,

@@ -70,6 +70,7 @@ pub(crate) fn profile(me: &Value) -> UserProfile {
         .unwrap_or_default()
         .to_owned();
     UserProfile {
+        page: Some(id.clone()).filter(|id| !id.is_empty()),
         id,
         display_name: name,
         avatar: text(me, "avatar_url").map(str::to_owned),

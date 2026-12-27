@@ -97,7 +97,7 @@ impl LocalProvider {
             profile: UserProfile {
                 id: "local".to_owned(),
                 display_name: "Local Files".to_owned(),
-                avatar: None,
+                ..UserProfile::default()
             },
             // Files on disk: favorites are kept here, but nothing suggests a station and
             // nothing counts a play. A song's date is its file's, which says nothing about when

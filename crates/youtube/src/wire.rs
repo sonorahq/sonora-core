@@ -172,15 +172,16 @@ pub fn artist_profile(source: &ytmusic::Artist) -> ArtistProfile {
     }
 }
 
-/// The account under its channel, which its page and its playlists go by. An account that never
-/// made a channel has no id, so nothing leads to a page it does not have.
+/// The account, whose page and playlists go by its channel. An account that never made a channel
+/// has no page.
 pub fn profile(source: ytmusic::Profile) -> UserProfile {
     UserProfile {
         avatar: source
             .thumbnails
             .last()
             .map(|thumbnail| thumbnail.url.clone()),
-        id: source.channel.unwrap_or_default(),
+        id: source.email.unwrap_or_else(|| source.name.clone()),
+        page: source.channel,
         display_name: source.name,
     }
 }

@@ -471,7 +471,7 @@ impl MusicApi for LocalClient {
         Ok(UserProfile {
             id: "local".to_owned(),
             display_name: "Local Files".to_owned(),
-            avatar: None,
+            ..UserProfile::default()
         })
     }
 

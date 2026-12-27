@@ -23,6 +23,7 @@ use crate::{comments, genres, subscriptions, wire};
 const SONGS_ON_REPEAT: &str = "Songs on repeat";
 const VIDEOS_ON_REPEAT: &str = "Videos on repeat";
 const ARTISTS_ON_REPEAT: &str = "Artists on repeat";
+const PLAYLISTS_ON_REPEAT: &str = "Playlists on repeat";
 const VIDEOS: &str = "Videos";
 const PLAYLISTS: &str = "Playlists";
 /// What the title of the playlists starts with on the page of an artist, whose name follows.
@@ -63,12 +64,25 @@ impl Profiles for YouTubeClient {
             .into_iter()
             .map(|playlist| credit(wire::playlist(playlist, own, true), &user.who))
             .collect();
+        let top_playlists: Vec<Playlist> =
+            cards(shelf(&page, PLAYLISTS_ON_REPEAT), parse::two_row_playlist)
+                .into_iter()
+                .map(|playlist| {
+                    let owned = playlist.owned;
+                    wire::playlist(playlist, owned, true)
+                })
+                .collect();
         let shelves = [
             UserShelf::of(UserShelfKind::TopTracks, top, GenreItem::Track),
             UserShelf::of(
                 UserShelfKind::TopArtists,
                 cards(shelf(&page, ARTISTS_ON_REPEAT), genres::artist),
                 GenreItem::Artist,
+            ),
+            UserShelf::of(
+                UserShelfKind::TopPlaylists,
+                top_playlists,
+                GenreItem::Playlist,
             ),
             UserShelf::of(UserShelfKind::Uploads, uploads, GenreItem::Track),
             UserShelf::of(UserShelfKind::Playlists, playlists, GenreItem::Playlist),

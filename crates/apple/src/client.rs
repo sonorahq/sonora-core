@@ -1798,7 +1798,7 @@ impl MusicApi for AppleClient {
     }
 
     /// The account, named and pictured from the listener's social profile when they have one,
-    /// with its handle for an id. Otherwise the service name with no picture and no id. A
+    /// which its handle opens. Otherwise the service name with no picture and no page. A
     /// missing profile never fails sign-in.
     async fn profile(&self) -> Result<UserProfile> {
         let body = match self.get("/me/social-profile", &[]).await {
@@ -1819,7 +1819,8 @@ impl MusicApi for AppleClient {
         }
         let listener = found.unwrap_or_default();
         Ok(UserProfile {
-            id: listener.id,
+            id: self.storefront.to_string(),
+            page: Some(listener.id).filter(|id| !id.is_empty()),
             display_name: match listener.name.is_empty() {
                 true => "Apple Music".to_owned(),
                 false => listener.name,

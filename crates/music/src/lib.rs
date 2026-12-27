@@ -243,8 +243,6 @@ pub trait MusicApi: Send + Sync {
         true
     }
 
-    /// The signed-in account. On a provider with [`features::Profiles`] its id opens the
-    /// account's own page there.
     async fn profile(&self) -> Result<UserProfile>;
 
     /// How listeners took to the track `track_id`. A provider that counts nothing answers

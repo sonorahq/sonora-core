@@ -31,6 +31,7 @@ struct Listening {
     top_tracks: Vec<Track>,
     recent_tracks: Vec<Track>,
     top_albums: Vec<Album>,
+    recent_albums: Vec<Album>,
     starred: Starred,
 }
 
@@ -84,6 +85,11 @@ impl Profiles for SubsonicClient {
             UserShelf::of(
                 UserShelfKind::TopAlbums,
                 listening.top_albums,
+                GenreItem::Album,
+            ),
+            UserShelf::of(
+                UserShelfKind::RecentAlbums,
+                listening.recent_albums,
                 GenreItem::Album,
             ),
             UserShelf::of(
@@ -163,6 +169,7 @@ impl SubsonicClient {
             top_tracks,
             recent_tracks,
             top_albums,
+            recent_albums,
             starred,
         }
     }

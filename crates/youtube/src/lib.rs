@@ -222,7 +222,7 @@ impl YouTubeProvider {
             profile: UserProfile {
                 id: GUEST_ID.to_string(),
                 display_name: "YouTube Music".to_string(),
-                avatar: None,
+                ..UserProfile::default()
             },
             features: features(&client),
             api: client,

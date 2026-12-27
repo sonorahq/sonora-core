@@ -823,6 +823,7 @@ impl MusicApi for PlexClient {
         let user = &self.inner.stored.user;
         Ok(UserProfile {
             id: user.id.clone(),
+            page: Some(user.id.clone()),
             display_name: user.name.clone(),
             avatar: user.avatar.clone(),
         })

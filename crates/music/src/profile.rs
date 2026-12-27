@@ -11,7 +11,7 @@ pub const SHELF: usize = 30;
 /// An account's page, holding only what the account shows to the listener.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UserDetail {
-    /// Its id is the one the page was asked for, in the form `UserProfile::id`,
+    /// Its id is the one the page was asked for, in the form `UserProfile::page`,
     /// `Playlist::owner_id` and a comment's author carry it.
     pub who: Contributor,
     /// The unique name others find the account by, without a leading `@`. `None` when the
@@ -71,8 +71,11 @@ pub enum UserShelfKind {
     Playlists,
     /// Playlists of others the account saved.
     SavedPlaylists,
+    /// Playlists the account plays the most, whoever made them.
+    TopPlaylists,
     Albums,
     TopAlbums,
+    RecentAlbums,
     TopArtists,
     RecentArtists,
     /// Artists the account follows or marked as favorites.

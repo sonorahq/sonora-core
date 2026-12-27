@@ -76,7 +76,7 @@ impl YouTubeClient {
     /// Names the account whose session this client serves.
     pub fn owned_by(mut self, account: &UserProfile) -> Self {
         self.account = Contributor {
-            id: account.id.clone(),
+            id: account.page.clone().unwrap_or_default(),
             name: account.display_name.clone(),
             avatar: account.avatar.clone(),
         };
