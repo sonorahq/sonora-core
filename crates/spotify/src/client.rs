@@ -96,6 +96,10 @@ impl MusicApi for SpotifyClient {
         artists::tracks(&self.session, artist_id).await
     }
 
+    async fn all_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
+        artists::all_tracks(&self.session, artist_id).await
+    }
+
     async fn artist_profile(&self, artist_id: &str) -> Result<ArtistProfile> {
         artists::profile(&self.session, artist_id).await
     }

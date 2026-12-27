@@ -287,8 +287,31 @@ fn catalogue_from(
     }
 }
 
-/// Keeps Spotify's ranked tracks first, then adds the artist's playable discography.
+/// The songs Play on an artist starts with. When the releases cannot be read, Spotify's ranked
+/// tracks alone are enough.
 pub async fn tracks(session: &Session, artist_id: &str) -> Result<Vec<Track>> {
+    let (tracks, release_error) = songs(session, artist_id).await?;
+    if let Some(error) = release_error {
+        if tracks.is_empty() {
+            return Err(error);
+        }
+        log::warn!("artists: cannot read releases for {artist_id}: {error:#}");
+    }
+    Ok(tracks)
+}
+
+/// Every song of the artist, or an error when the releases cannot be read, so a page never takes
+/// the ranked tracks for all of them.
+pub async fn all_tracks(session: &Session, artist_id: &str) -> Result<Vec<Track>> {
+    match songs(session, artist_id).await? {
+        (tracks, None) => Ok(tracks),
+        (_, Some(error)) => Err(error),
+    }
+}
+
+/// Keeps Spotify's ranked tracks first, then adds the artist's playable discography. An error
+/// beside the tracks says that the releases are missing from them.
+async fn songs(session: &Session, artist_id: &str) -> Result<(Vec<Track>, Option<anyhow::Error>)> {
     let artist = metadata(session, artist_id).await?;
     let mut ranked = ranked_tracks(session, &artist).await;
     let uris = release_uris(&artist);
@@ -333,14 +356,7 @@ pub async fn tracks(session: &Session, artist_id: &str) -> Result<Vec<Track>> {
         .collect();
     other.sort_by_key(|track| std::cmp::Reverse(track.popularity));
     ranked.extend(other);
-    let tracks = music::artist_songs(ranked, artist_id);
-    if let Some(error) = release_error {
-        if tracks.is_empty() {
-            return Err(error);
-        }
-        log::warn!("artists: cannot read releases for {artist_id}: {error:#}");
-    }
-    Ok(tracks)
+    Ok((music::artist_songs(ranked, artist_id), release_error))
 }
 
 pub async fn profile(session: &Session, artist_id: &str) -> Result<ArtistProfile> {
