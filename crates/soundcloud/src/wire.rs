@@ -677,6 +677,59 @@ fn credits(credited: &str, user: &Value) -> Vec<ArtistRef> {
     }
 }
 
+/// The song `value` of one of the sets of `artist`, or `None` when it is a song of other artists:
+/// somebody else uploaded it and its release does not credit the artist. Its credits link to the
+/// artist's page, as they do on their own uploads.
+pub(crate) fn set_song(value: &Value, artist: &Value) -> Option<Track> {
+    let mut track = track(value)?;
+    if id(&value["user"]["id"]) != id(&artist["id"]) {
+        let credited = shown(&value["publisher_metadata"], "artist")?;
+        let named = ["username", "permalink"]
+            .iter()
+            .any(|key| text(artist, key).is_some_and(|name| names(credited, name)));
+        if !named {
+            return None;
+        }
+        track.artist_refs = credits(credited, artist).into();
+    }
+    Some(track)
+}
+
+/// Whether the credit line `credited` names `artist`, alone or among others, as in "Flume & Chet
+/// Faker". A name that joins others itself, as "Above & Beyond" does, has to be there whole.
+fn names(credited: &str, artist: &str) -> bool {
+    if same_name(credited, artist) {
+        return true;
+    }
+    let (line, name) = (name_parts(credited), name_parts(artist));
+    !name.is_empty()
+        && line.windows(name.len()).any(|run| {
+            run.iter()
+                .zip(&name)
+                .all(|(left, right)| same_name(left, right))
+        })
+}
+
+/// What stands between the marks and words that join artists in a credit line.
+fn name_parts(line: &str) -> Vec<String> {
+    const MARKS: [char; 12] = [',', '&', '/', ';', '+', '|', '×', '(', ')', '[', ']', '、'];
+    const JOINS: [&str; 7] = ["x", "and", "vs", "with", "feat", "ft", "featuring"];
+    let joins = |word: &&str| {
+        let word = word.trim_end_matches('.').to_lowercase();
+        JOINS.contains(&word.as_str())
+    };
+    line.split(MARKS)
+        .flat_map(|piece| {
+            let words: Vec<&str> = piece.split_whitespace().collect();
+            words
+                .split(joins)
+                .map(|words| words.join(" "))
+                .collect::<Vec<_>>()
+        })
+        .filter(|part| part.chars().any(char::is_alphanumeric))
+        .collect()
+}
+
 /// The names in a credit line. A comma lists artists, and so does an ampersand before the last
 /// of them, while one without a comma belongs to a single name, as in "Chase & Status".
 /// "feat." and "ft." bring in another.
@@ -734,4 +787,53 @@ fn same_name(left: &str, right: &str) -> bool {
     };
     let (left, right) = (plain(left), plain(right));
     !left.is_empty() && left == right
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_song_of_a_set_is_the_artists_when_they_uploaded_it_or_it_credits_them() {
+        let user = |id: u64, name: &str| json!({ "id": id, "username": name });
+        let kept = |uploader: Value, credited: Option<&str>, artist: &Value| {
+            let song = json!({
+                "id": 1, "title": "Song", "user": uploader, "streamable": true,
+                "publisher_metadata": { "artist": credited },
+            });
+            let page = id(&artist["id"]).unwrap();
+            // the credits have to let the song past the rule every provider shares
+            set_song(&song, artist)
+                .is_some_and(|track| music::artist_songs(vec![track], &page).len() == 1)
+        };
+        let flume = user(7, "Flume");
+        let label = user(8, "future classic");
+
+        for credited in [
+            "Flume",
+            "Flume & Chet Faker",
+            "Vera Blue feat. Flume",
+            "Skrillex x Flume",
+        ] {
+            assert!(kept(label.clone(), Some(credited), &flume), "{credited}");
+        }
+        assert!(kept(
+            flume.clone(),
+            Some("What So Not, Emoh Instead"),
+            &flume
+        ));
+
+        assert!(!kept(label.clone(), Some("Flumes, Chet Faker"), &flume));
+        assert!(!kept(label.clone(), None, &flume));
+
+        let duo = user(9, "Above & Beyond");
+        let guest = user(10, "Zoë Johnston");
+        assert!(kept(guest, Some("Zoë Johnston, Above & Beyond"), &duo));
+        assert!(!kept(label.clone(), Some("Above, Zoë Johnston"), &duo));
+
+        assert!(kept(label.clone(), Some("AC/DC"), &user(11, "ACDC")));
+        assert!(kept(label, Some("X"), &user(12, "X")));
+    }
 }
