@@ -129,6 +129,8 @@ pub(crate) struct NoCatalogue {
     pub reports: Calls,
     /// The answers to a playlist that is opened, in the order it is asked for.
     pub lists: Lists,
+    /// The songs that are liked, by their ids.
+    pub favorites: Arc<Mutex<Vec<&'static str>>>,
 }
 
 /// Answers a test sends when it wants to.
@@ -186,7 +188,7 @@ impl MusicApi for NoCatalogue {
         unreachable!()
     }
     async fn saved_tracks(&self) -> Result<Vec<music::Track>> {
-        unreachable!()
+        Ok(songs(&self.favorites.lock().unwrap()))
     }
     async fn set_track_saved(&self, _: &str, _: bool) -> Result<()> {
         unreachable!()

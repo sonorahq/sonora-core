@@ -75,6 +75,8 @@ const KEEPS_PLAYED: &str = "keeps_played";
 pub enum CollectionKind {
     Album,
     Playlist,
+    /// The favorite songs of the account. There is one such collection, so its id says nothing.
+    Favorites,
 }
 
 impl CollectionKind {
@@ -82,13 +84,28 @@ impl CollectionKind {
         match self {
             Self::Album => "album",
             Self::Playlist => "playlist",
+            Self::Favorites => "favorites",
         }
     }
 
     fn named(name: &str) -> Option<Self> {
-        [Self::Album, Self::Playlist]
+        [Self::Album, Self::Playlist, Self::Favorites]
             .into_iter()
             .find(|kind| kind.name() == name)
+    }
+
+    /// What a collection of this kind is found under.
+    fn key(self, id: &str) -> Key {
+        let id = match self {
+            Self::Album | Self::Playlist => id,
+            Self::Favorites => "",
+        };
+        (self, id.to_owned())
+    }
+
+    /// Whether songs come and go, so that it is listed again now and then.
+    fn changes(self) -> bool {
+        self != Self::Album
     }
 }
 
@@ -136,10 +153,13 @@ pub struct DownloadsLeft {
     pub pause: Option<DownloadPause>,
 }
 
-/// Where a whole album or playlist stands.
+/// Where a whole collection stands.
 #[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
 pub struct CollectionDownload {
     pub state: DownloadState,
+    /// How many of its songs are in, and how many there are to download.
+    pub done: u32,
+    pub total: u32,
     /// How much of it is in, from 0 to 1.
     pub share: f32,
 }
@@ -147,7 +167,8 @@ pub struct CollectionDownload {
 /// What was downloaded from one account.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct DownloadList {
-    /// The albums and playlists that are in, the latest first.
+    /// The albums and playlists that are in, the latest first. The favorites are not among them, and
+    /// `collection_download` tells where they stand.
     pub collections: Vec<Downloaded>,
     /// Every song that is in, the latest request first and its songs in their own order.
     pub songs: Vec<Track>,
@@ -156,7 +177,8 @@ pub struct DownloadList {
 /// What one account is still fetching.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct DownloadsUnderway {
-    /// The albums, playlists and single songs on their way, with those songs that failed.
+    /// The albums, playlists and single songs on their way, with those songs that failed. The
+    /// favorites are not among them, as in [`DownloadList`].
     pub active: Vec<Downloaded>,
     pub left: Option<DownloadsLeft>,
 }
@@ -191,6 +213,7 @@ pub trait DownloadsListener: Send + Sync {
 enum Head {
     Album(music::Album),
     Playlist(music::Playlist),
+    Favorites,
 }
 
 impl Head {
@@ -198,12 +221,12 @@ impl Head {
         match self {
             Self::Album(album) => album.cover.as_deref(),
             Self::Playlist(playlist) => playlist.cover.as_deref(),
+            Self::Favorites => None,
         }
     }
 }
 
-/// An album or a playlist that was downloaded whole, with its songs, so its page opens without a
-/// network.
+/// A collection that was downloaded whole, with its songs, so its page opens without a network.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Set {
     head: Head,
@@ -244,6 +267,14 @@ impl Set {
         }
     }
 
+    fn favorites(tracks: Vec<music::Track>) -> Self {
+        Self {
+            head: Head::Favorites,
+            tracks,
+            newest_first: None,
+        }
+    }
+
     /// The songs that can be downloaded, which are the only ones its progress counts.
     fn ids(&self) -> impl Iterator<Item = &str> + Clone {
         self.tracks
@@ -263,6 +294,7 @@ impl Set {
             Head::Playlist(playlist) => {
                 playlist.cover = playlist.cover.take().and_then(|cover| change(&cover))
             }
+            Head::Favorites => {}
         }
         for track in &mut self.tracks {
             recover(track, &change);
@@ -489,6 +521,17 @@ impl Line {
             .into_iter()
             .find(|state| states.contains(state))
             .unwrap_or(DownloadState::Failed)
+    }
+
+    /// Where a collection stands and how much of it is in.
+    fn standing(&self, set: &Set) -> CollectionDownload {
+        let ids = self.counted(set);
+        CollectionDownload {
+            state: self.set_state(set),
+            done: ids.clone().filter(|id| self.has(id)).count() as u32,
+            total: ids.clone().count() as u32,
+            share: self.share(ids),
+        }
     }
 
     /// How much of `ids` has arrived, from 0 to 1.
@@ -888,7 +931,7 @@ impl Downloads {
         self.store.keep_set(place, *kind, id.clone(), set);
     }
 
-    /// Downloads a whole album or playlist. The pages of a long playlist join as they come.
+    /// Downloads a whole collection. The pages of a long playlist join as they come.
     pub async fn download_set(
         self: &Arc<Self>,
         slug: &str,
@@ -897,7 +940,7 @@ impl Downloads {
     ) -> Result<()> {
         let signed = self.accounts.arrived(slug).await?;
         anyhow::ensure!(offers(&signed), "the service offers no downloads");
-        let key = (kind, id.to_owned());
+        let key = kind.key(id);
         let run = {
             let mut state = self.state();
             let State { lines, serial, .. } = &mut *state;
@@ -933,6 +976,7 @@ impl Downloads {
                 let next = detail.continuation.take();
                 (Set::playlist(signed, detail), next)
             }
+            CollectionKind::Favorites => (Set::favorites(signed.api.saved_tracks().await?), None),
         };
         self.put(slug, key, set, Some(run));
         while let Some(continuation) = next {
@@ -1015,9 +1059,9 @@ impl Downloads {
         self.changed();
     }
 
-    /// Removes an album or a playlist and every song of it that nothing else keeps.
+    /// Removes a collection and every song of it that nothing else keeps.
     pub fn remove_set(self: &Arc<Self>, slug: &str, kind: CollectionKind, id: &str) {
-        let key = (kind, id.to_owned());
+        let key = kind.key(id);
         let gone = {
             let mut state = self.state();
             let Some(line) = state.lines.get_mut(slug) else {
@@ -1392,8 +1436,8 @@ impl Downloads {
         self.wake(slug, line, at);
     }
 
-    /// Lists the downloaded playlists of an account again and takes in what changed, once an hour
-    /// or when `now` says so.
+    /// Lists the downloaded playlists and favorites of an account again and takes in what changed,
+    /// once an hour or when `now` says so.
     fn sync(self: &Arc<Self>, slug: &str, now: bool) {
         let Ok(signed) = self.accounts.signed(slug) else {
             return;
@@ -1415,7 +1459,7 @@ impl Downloads {
             let owed = line
                 .sets
                 .keys()
-                .filter(|(kind, _)| *kind == CollectionKind::Playlist)
+                .filter(|(kind, _)| kind.changes())
                 .cloned()
                 .collect();
             line.syncing = true;
@@ -1424,10 +1468,14 @@ impl Downloads {
         let (this, slug) = (self.clone(), slug.to_owned());
         self.runtime.spawn(async move {
             for key in owed {
-                match caught(whole(&signed, &key.1)).await {
+                match caught(whole(&signed, &key)).await {
                     Ok(fresh) => this.catch_up(&slug, &key, fresh),
                     Err(error) => {
-                        log::warn!("downloads: cannot list playlist {} again: {error:#}", key.1);
+                        log::warn!(
+                            "downloads: cannot list {} {} again: {error:#}",
+                            key.0.name(),
+                            key.1
+                        );
                         if music::trouble::offline(&format!("{error:#}"))
                             && let Some(line) = this.state().lines.get_mut(&slug)
                         {
@@ -1447,8 +1495,8 @@ impl Downloads {
         });
     }
 
-    /// Brings a downloaded playlist in line with a fresh listing. An empty one changes nothing,
-    /// since it is more likely a failure than a playlist that was emptied.
+    /// Brings a downloaded playlist or the favorites in line with a fresh listing. An empty one
+    /// changes nothing, since it is more likely a failure than a playlist that was emptied.
     fn catch_up(self: &Arc<Self>, slug: &str, key: &Key, fresh: Set) {
         let old = match self.state().lines.get(slug) {
             Some(line) if !line.listing.contains_key(key) => {
@@ -1472,7 +1520,8 @@ impl Downloads {
         }
     }
 
-    /// Lists the playlists again soon, since a like or an edit may have changed one of them.
+    /// Lists the playlists and favorites again soon, since a like or an edit may have changed one
+    /// of them.
     pub fn touched(self: &Arc<Self>, slug: &str) {
         let (this, slug) = (self.clone(), slug.to_owned());
         self.runtime.spawn(async move {
@@ -1526,7 +1575,7 @@ impl Downloads {
                         .filter(|cover| !self.art.has(cover) && !tried(cover))?;
                     let large = match &set.head {
                         Head::Album(album) => album.cover_large.clone(),
-                        Head::Playlist(_) => None,
+                        Head::Playlist(_) | Head::Favorites => None,
                     };
                     Some((None, Some((cover.to_owned(), large))))
                 });
@@ -1662,7 +1711,7 @@ impl Downloads {
             .lines
             .get(slug)?
             .sets
-            .get(&(kind, id.to_owned()))
+            .get(&kind.key(id))
             .map(|(set, _)| set.clone())
     }
 
@@ -1684,7 +1733,8 @@ impl Downloads {
         })
     }
 
-    /// The collections of a line that are `underway` or those that are not, the latest first.
+    /// The albums and playlists of a line that are `underway` or those that are not, the latest
+    /// first.
     fn sets_of(&self, slug: &str, line: &Line, underway: bool) -> Vec<Downloaded> {
         let copier = self.accounts.copier(slug);
         let mut sets: Vec<_> = line
@@ -1696,22 +1746,29 @@ impl Downloads {
             matches!(state, DownloadState::Waiting | DownloadState::Running) == underway
         });
         sets.sort_by_key(|(_, order, _)| std::cmp::Reverse(*order));
-        let told = sets.into_iter().map(|(set, _, state)| {
-            let ids = line.counted(set);
-            Downloaded {
-                item: match &set.head {
-                    Head::Album(album) => Item::Album {
-                        album: copier.album(album),
-                    },
-                    Head::Playlist(playlist) => Item::Playlist {
-                        playlist: copier.playlist(playlist),
-                    },
+        let told = sets.into_iter().filter_map(|(set, ..)| {
+            let item = match &set.head {
+                Head::Album(album) => Item::Album {
+                    album: copier.album(album),
                 },
+                Head::Playlist(playlist) => Item::Playlist {
+                    playlist: copier.playlist(playlist),
+                },
+                Head::Favorites => return None,
+            };
+            let CollectionDownload {
                 state,
-                done: ids.clone().filter(|id| line.has(id)).count() as u32,
-                total: ids.clone().count() as u32,
-                share: line.share(ids),
-            }
+                done,
+                total,
+                share,
+            } = line.standing(set);
+            Some(Downloaded {
+                item,
+                state,
+                done,
+                total,
+                share,
+            })
         });
         told.collect()
     }
@@ -1816,8 +1873,11 @@ impl Undressed {
     }
 }
 
-/// A playlist with every page of its songs.
-async fn whole(signed: &Signed, id: &str) -> Result<Set> {
+/// A playlist with every page of its songs, or the favorites.
+async fn whole(signed: &Signed, (kind, id): &Key) -> Result<Set> {
+    if *kind == CollectionKind::Favorites {
+        return Ok(Set::favorites(signed.api.saved_tracks().await?));
+    }
     let mut detail = signed.api.playlist(id).await?;
     while let Some(continuation) = detail.continuation.take() {
         let (tracks, more) = signed.api.playlist_continuation(&continuation).await?;
@@ -1864,8 +1924,8 @@ impl Sonora {
         self.downloads.download_tracks(&provider, tracks) as u32
     }
 
-    /// Downloads a whole album or playlist. Returns once its songs are listed, not when they are
-    /// there.
+    /// Downloads a whole collection. Returns once its songs are listed, not when they are there.
+    /// Songs that join a playlist or the favorites later are downloaded too.
     pub async fn download_collection(
         &self,
         provider: String,
@@ -1882,7 +1942,7 @@ impl Sonora {
         self.downloads.remove_tracks(&provider, &track_ids);
     }
 
-    /// Removes an album or a playlist, or cancels it while it is on its way. A song stays that was
+    /// Removes a collection, or cancels it while it is on its way. A song stays that was
     /// also picked by itself or is part of another collection.
     pub fn remove_downloaded_collection(&self, provider: String, kind: CollectionKind, id: String) {
         self.downloads.remove_set(&provider, kind, &id);
@@ -1924,8 +1984,7 @@ impl Sonora {
             .state(&track_id)
     }
 
-    /// Where an album or a playlist stands that was downloaded as a whole, and how much of it is
-    /// in, from 0 to 1.
+    /// Where a collection stands that was downloaded as a whole, or nothing when it was not.
     pub fn collection_download(
         &self,
         provider: String,
@@ -1934,17 +1993,16 @@ impl Sonora {
     ) -> Option<CollectionDownload> {
         let state = self.downloads.state();
         let line = state.lines.get(&provider)?;
-        let key = (kind, id);
+        let key = kind.key(&id);
         match line.sets.get(&key) {
-            Some((set, _)) => Some(CollectionDownload {
-                state: line.set_state(set),
-                share: line.share(line.counted(set)),
-            }),
+            Some((set, _)) => Some(line.standing(set)),
             None => line
                 .listing
                 .contains_key(&key)
                 .then_some(CollectionDownload {
                     state: DownloadState::Waiting,
+                    done: 0,
+                    total: 0,
                     share: 0.,
                 }),
         }
