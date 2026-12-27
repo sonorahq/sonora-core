@@ -14,7 +14,7 @@ use music::{
     GenreDetail, GenreItem, GenreSection, HomeFeed, ItemId, MediaKind, MusicApi, Page, Pages,
     Playlist, PlaylistDetail, RadioSeed, ReleaseType, Report, Rule, RuleVocabulary, SUGGESTIONS,
     SavedArtist, SignInFailure, SignInProblem, SmartPlaylist, SmartPlaylistUpdate, SmartRules,
-    Track, TrackId, TrackMeta, UserProfile, distinct_covers, escape,
+    Track, TrackId, TrackMeta, UserProfile, distinct_covers, editions, escape,
 };
 use reqwest::Method;
 use reqwest::header::{ACCEPT, HeaderMap, HeaderValue};
@@ -444,19 +444,12 @@ impl PlexClient {
                 channel: false,
             }],
         };
-        let formats: Vec<&str> = item.format.iter().map(|tag| tag.tag.as_str()).collect();
-        let compilation = formats
-            .iter()
-            .any(|format| format.eq_ignore_ascii_case("compilation"));
         let year = item.year.unwrap_or(0);
         Album {
             explicit: false,
             cover: self.image(item.thumb.as_deref(), 300),
             cover_large: self.image(item.thumb.as_deref(), 600),
-            release_type: match formats.is_empty() {
-                true => ReleaseType::Album,
-                false => ReleaseType::from_musicbrainz(formats, compilation),
-            },
+            release_type: release_type(&item),
             release_date: item
                 .originally_available_at
                 .as_deref()
@@ -550,9 +543,9 @@ impl PlexClient {
         Ok(tracks)
     }
 
-    /// The releases of an artist.
+    /// The releases of an artist, with the kind and the number of tracks of each.
     async fn artist_albums(&self, artist_id: &str) -> Result<Vec<Album>> {
-        Ok(self
+        let mut items = self
             .listing(
                 &format!(
                     "/library/metadata/{}/children",
@@ -560,10 +553,36 @@ impl PlexClient {
                 ),
                 &[],
             )
+            .await?;
+        if let Err(error) = self.complete(&mut items).await {
+            log::warn!("plex: cannot read the kinds of the artist's releases: {error:#}");
+        }
+        Ok(items.into_iter().map(|item| self.album(item)).collect())
+    }
+
+    /// Puts everything the server knows of `items` in their place. A listing leaves out how many
+    /// tracks an album has and whether it is a single, which Plex only says of items asked for by
+    /// their ids. It takes any number of ids at once.
+    async fn complete(&self, items: &mut [Item]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<_> = items
+            .iter()
+            .map(|item| escape::component(&item.rating_key))
+            .collect();
+        let mut whole: HashMap<String, Item> = self
+            .items(&format!("/library/metadata/{}", ids.join(",")), &[])
             .await?
             .into_iter()
-            .map(|item| self.album(item))
-            .collect())
+            .map(|item| (item.rating_key.clone(), item))
+            .collect();
+        for item in items {
+            if let Some(found) = whole.remove(&item.rating_key) {
+                *item = found;
+            }
+        }
+        Ok(())
     }
 
     /// The tracks of an artist that have been played the most.
@@ -585,15 +604,21 @@ impl PlexClient {
             .collect())
     }
 
-    /// Up to `SUGGESTIONS` of the artist's own releases other than the one the page is on.
-    async fn more_from_artist(&self, album_id: &str, artist_id: &str) -> Result<Vec<Album>> {
-        Ok(self
-            .artist_albums(artist_id)
-            .await?
-            .into_iter()
-            .filter(|album| album.id.as_str() != album_id)
-            .take(SUGGESTIONS)
-            .collect())
+    /// The other versions of the album the page is on, then up to `SUGGESTIONS` of the artist's
+    /// other releases, each album once.
+    async fn more_from_artist(
+        &self,
+        album_id: &str,
+        artist_id: &str,
+    ) -> Result<(Vec<Album>, Vec<Album>)> {
+        let mut releases = self.artist_albums(artist_id).await?;
+        let shown = ItemId::provider(album_id);
+        let versions = editions::versions(&releases, &shown);
+        releases
+            .retain(|album| album.id != shown && !versions.iter().any(|held| held.id == album.id));
+        let mut more = editions::distinct(releases);
+        more.truncate(SUGGESTIONS);
+        Ok((versions, more))
     }
 
     /// Artists the server lists as similar, when it has analysed the library.
@@ -1228,14 +1253,9 @@ impl MusicApi for PlexClient {
         if let Err(error) = &similar {
             log::debug!("plex: no similar artists: {error:#}");
         }
-        let mut seen = HashSet::new();
-        let also_like = more_by
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|album| seen.insert(album.id.clone()))
-            .collect();
+        let (versions, also_like) = more_by.unwrap_or_default();
         Ok(AlbumCatalogue {
-            versions: Vec::new(),
+            versions,
             also_like,
             similar: similar.unwrap_or_default(),
         })
@@ -1751,6 +1771,13 @@ impl PlexClient {
     }
 }
 
+/// The kind of an album. Plex tells an EP or a single by the format and a compilation by the
+/// subformat, and says neither of an album nobody gave a kind.
+fn release_type(item: &Item) -> ReleaseType {
+    let kinds = item.format.iter().chain(&item.subformat);
+    ReleaseType::from_musicbrainz(kinds.map(|kind| kind.tag.as_str()), false)
+}
+
 /// The length, loudness, file and label of a track, from what the server says about it.
 fn details_of(item: &Item) -> Details {
     let part = item.media.iter().flat_map(|media| &media.part).next();
@@ -1835,4 +1862,27 @@ pub fn thumbnail_at(url: &str, edge: u32) -> Option<String> {
     Some(format!(
         "{server}{TRANSCODE}{side}&height={side}{FILLED}{rest}"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_albums_kind_comes_from_its_format_and_its_subformat() {
+        let kind = |format: &str, subformat: &str| {
+            let item = serde_json::json!({
+                "ratingKey": "50",
+                "title": "MTV Unplugged in New York",
+                "leafCount": 14,
+                "Format": [{ "id": 52, "filter": "format=52", "tag": format }],
+                "Subformat": [{ "id": 53, "filter": "subformat=53", "tag": subformat }],
+            });
+            release_type(&serde_json::from_value(item).unwrap())
+        };
+        assert_eq!(kind("Album", "Live"), ReleaseType::Album);
+        assert_eq!(kind("Album", "Compilation"), ReleaseType::Compilation);
+        assert_eq!(kind("EP", "Live"), ReleaseType::Ep);
+        assert_eq!(release_type(&Item::default()), ReleaseType::Album);
+    }
 }
