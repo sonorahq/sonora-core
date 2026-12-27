@@ -5,11 +5,13 @@
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 use std::{fs, io};
 
 use anyhow::{Context as _, Result, bail};
+use futures::{StreamExt as _, stream};
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use music::ItemId;
@@ -212,12 +214,19 @@ where
         return Ok(located(&path));
     }
 
-    let mut found: Vec<(String, RgbaImage)> = Vec::new();
-    for url in covers.into_iter().take(TRIED) {
-        if found.len() == TILES {
-            break;
-        }
-        let bytes = match fetch(url.clone()).await {
+    let mut covers = pin!(
+        stream::iter(covers.into_iter().take(TRIED))
+            .map(|url| {
+                let read = fetch(url.clone());
+                async move { (url, read.await) }
+            })
+            .buffered(TILES)
+    );
+    let mut found: Vec<Tried> = Vec::new();
+    while found.len() < TILES
+        && let Some((url, read)) = covers.next().await
+    {
+        let bytes = match read {
             Ok(bytes) => bytes,
             Err(error) => {
                 log::debug!("mosaic: passing over a cover: {error:#}");
@@ -225,23 +234,22 @@ where
             }
         };
         let _turn = BUILDS.acquire().await.context("cannot queue a mosaic")?;
-        let read = tokio::task::spawn_blocking(move || {
-            let cover = image::load_from_memory(&bytes).context("cannot decode a cover")?;
-            anyhow::Ok(fill(&cover, SIDE, SIDE))
-        });
-        match read.await? {
-            Ok(cover) if !found.iter().any(|(_, held)| alike(held, &cover)) => {
-                found.push((url, cover));
-            }
+        match tokio::task::spawn_blocking(move || Tried::read(url, &bytes)).await? {
+            Ok(cover) if !found.iter().any(|held| held.alike(&cover)) => found.push(cover),
             Ok(_) => {}
             Err(error) => log::debug!("mosaic: passing over a cover: {error:#}"),
         }
     }
-    let (mut urls, tiles): (Vec<String>, Vec<RgbaImage>) = found.into_iter().unzip();
-    match tiles.len() {
+    match found.len() {
         0 => bail!("cannot read any of the covers"),
-        1 => Ok(urls.remove(0)),
-        _ => tokio::task::spawn_blocking(move || keep(&compose(&tiles), &path)).await?,
+        1 => Ok(found.remove(0).url),
+        _ => {
+            tokio::task::spawn_blocking(move || {
+                let tiles: Vec<RgbaImage> = found.into_iter().map(|cover| cover.picture).collect();
+                keep(&compose(&tiles), &path)
+            })
+            .await?
+        }
     }
 }
 
@@ -263,17 +271,41 @@ fn keep(canvas: &RgbaImage, path: &Path) -> Result<String> {
     Ok(located(path))
 }
 
-/// Whether two covers show the same picture, whatever their encoding.
-fn alike(a: &RgbaImage, b: &RgbaImage) -> bool {
-    let glance = |cover| image::imageops::resize(cover, GLANCE, GLANCE, FilterType::Triangle);
-    let (a, b) = (glance(a), glance(b));
-    let apart: u32 = a
-        .iter()
-        .zip(b.iter())
-        .map(|(a, b)| u32::from(a.abs_diff(*b)))
-        .sum();
-    // the alpha channel of a cover never differs, so three of four values count
-    apart < ALIKE * GLANCE * GLANCE * 3
+/// A cover read for a [`collage`].
+struct Tried {
+    url: String,
+    picture: RgbaImage,
+    /// The picture scaled down to [`GLANCE`].
+    glance: RgbaImage,
+}
+
+impl Tried {
+    fn read(url: String, bytes: &[u8]) -> Result<Self> {
+        let cover = image::load_from_memory(bytes).context("cannot decode a cover")?;
+        Ok(Self::of(url, &cover))
+    }
+
+    fn of(url: String, cover: &DynamicImage) -> Self {
+        let picture = fill(cover, SIDE, SIDE);
+        let glance = image::imageops::resize(&picture, GLANCE, GLANCE, FilterType::Triangle);
+        Self {
+            url,
+            picture,
+            glance,
+        }
+    }
+
+    /// Whether two covers show the same picture, whatever their encoding.
+    fn alike(&self, other: &Self) -> bool {
+        let apart: u32 = self
+            .glance
+            .iter()
+            .zip(other.glance.iter())
+            .map(|(a, b)| u32::from(a.abs_diff(*b)))
+            .sum();
+        // the alpha channel of a cover never differs, so three of four values count
+        apart < ALIKE * GLANCE * GLANCE * 3
+    }
 }
 
 /// Decodes a cover and cuts it down to one tile, so the full-size frame is gone before the
@@ -451,9 +483,9 @@ mod tests {
 
     #[test]
     fn a_cover_encoded_again_is_the_same_picture() {
-        let cover = |red| fill(&solid(red, 90, 40), SIDE, SIDE);
+        let cover = |red| Tried::of(String::new(), &solid(red, 90, 40));
 
-        assert!(alike(&cover(120), &cover(123)));
-        assert!(!alike(&cover(120), &cover(200)));
+        assert!(cover(120).alike(&cover(123)));
+        assert!(!cover(120).alike(&cover(200)));
     }
 }
