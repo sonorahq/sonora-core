@@ -39,6 +39,8 @@ impl Sonora {
                 }
             };
             let liked = library.known_likes(&provider, &signed).await;
+            // a guest has no favorites to narrow the list down to
+            let likes_songs = signed.account.authenticated;
             let arranged = tokio::task::spawn_blocking(move || {
                 let (songs, whole) = known;
                 let songs = music::with_favorites(songs, favorites(&liked, &id));
@@ -47,7 +49,7 @@ impl Sonora {
                     .collect();
                 let context = SongContext {
                     arrival: None,
-                    likes: Some(&likes),
+                    likes: likes_songs.then_some(&likes),
                 };
                 let state = ListState {
                     total: songs.len() as u32,
