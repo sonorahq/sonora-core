@@ -220,7 +220,7 @@ symphonia-format-riff = { git = "https://github.com/sonorahq/Symphonia", rev = "
 # order and to end the track when a seek lands past what the demuxer can reach, the cpal stream
 # under a device sink handed out so the PulseAudio stream can be renamed, and a decoder's codec
 # parameters handed out so the signal path can name the codec.
-rodio = { git = "https://github.com/sonorahq/rodio", rev = "848090ade045ac8603a16aff289344e07276a7a3" }
+rodio = { git = "https://github.com/sonorahq/rodio", rev = "5c27c839ddc4eb779536c072a54da579aa7d9755" }
 # cpal 0.18.2 plus RustAudio/cpal#1409, which lets the PulseAudio host name the application and
 # its streams instead of `cpal-pulseaudio-<pid>`, so Discord's screen share and volume mixers see
 # Sonora, a rename of a PulseAudio stream while it plays, and an AVFoundation output on macOS,
