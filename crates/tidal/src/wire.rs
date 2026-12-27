@@ -32,6 +32,8 @@ const TIDAL_IMAGES: &str = "https://resources.tidal.com/images/";
 const GENRE: &str = "640x426";
 /// The media tag of an album whose master Tidal serves in hi-res.
 const HIRES: &str = "HIRES_LOSSLESS";
+/// The fewest tracks a release Tidal calls a single has to hold to be read as an EP.
+const EP_TRACKS: u32 = 4;
 
 /// An album as a catalogue listing reads it, before [`distinct`] folds the masters of one
 /// release into one.
@@ -284,12 +286,7 @@ pub fn album(wrapper: &Value) -> Option<Album> {
         artist_refs,
         cover: image(cover, COVER),
         cover_large: image(cover, COVER_LARGE),
-        release_type: match text(value, "type") {
-            Some("SINGLE") => ReleaseType::Single,
-            Some("EP") => ReleaseType::Ep,
-            Some("COMPILATION") => ReleaseType::Compilation,
-            _ => ReleaseType::Album,
-        },
+        release_type: release_type(value),
         year: release_date
             .get(..4)
             .and_then(|year| year.parse().ok())
@@ -302,6 +299,20 @@ pub fn album(wrapper: &Value) -> Option<Album> {
             .unwrap_or_default(),
         added_at: added(wrapper),
     })
+}
+
+/// What kind of release an album object is. Tidal files many EPs as singles, so a single of
+/// `EP_TRACKS` or more is read as an EP. A single with that many B-sides becomes one too.
+fn release_type(value: &Value) -> ReleaseType {
+    match text(value, "type") {
+        Some("SINGLE") if count(value, "numberOfTracks").unwrap_or(0) >= EP_TRACKS => {
+            ReleaseType::Ep
+        }
+        Some("SINGLE") => ReleaseType::Single,
+        Some("EP") => ReleaseType::Ep,
+        Some("COMPILATION") => ReleaseType::Compilation,
+        _ => ReleaseType::Album,
+    }
 }
 
 pub fn album_list(page: &Value) -> Vec<Album> {
@@ -852,12 +863,12 @@ fn atmos_only(value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use jiff::civil::date;
-    use music::GenreItem;
+    use music::{GenreItem, ReleaseType};
     use serde_json::json;
 
     use super::{
-        PORTRAIT, PORTRAIT_LARGE, account, artist, explore_links, genre, members, page_sections,
-        playlist, portrait, release_list, released_since, with_explore,
+        PORTRAIT, PORTRAIT_LARGE, account, album, artist, explore_links, genre, members,
+        page_sections, playlist, portrait, release_list, released_since, with_explore,
     };
 
     #[test]
@@ -874,6 +885,18 @@ mod tests {
         };
         assert_eq!(kept(date(2026, 6, 23)), (2, true));
         assert_eq!(kept(date(2020, 1, 1)), (4, false));
+    }
+
+    #[test]
+    fn a_single_as_long_as_an_ep_is_one() {
+        let kind = |kind: &str, tracks: u32| {
+            let value = json!({"id": 1, "title": "A", "type": kind, "numberOfTracks": tracks});
+            album(&value).unwrap().release_type
+        };
+        assert_eq!(kind("SINGLE", 3), ReleaseType::Single);
+        assert_eq!(kind("SINGLE", 4), ReleaseType::Ep);
+        assert_eq!(kind("EP", 2), ReleaseType::Ep);
+        assert_eq!(kind("ALBUM", 6), ReleaseType::Album);
     }
 
     #[test]
