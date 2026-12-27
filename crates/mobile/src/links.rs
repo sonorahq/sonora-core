@@ -33,6 +33,8 @@ impl From<ItemKind> for MediaKind {
 }
 
 /// Where a link led.
+// Only one is ever held at a time, and it is handed over right away.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, uniffi::Enum)]
 pub enum LinkAnswer {
     Item {
