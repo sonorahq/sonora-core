@@ -40,8 +40,16 @@ seen on files an old `ffmpeg`/`libavformat` (`Lavf54.20.4`) remuxed from a DASH/
 which never goes back to patch the real count into a non-seekable pipe output. `symphonia` trusts
 that count for gapless trimming: a declared `0` trims every packet in the track down to nothing, so
 the file loads with no error and then plays silence end to end even though the MPEG frames that
-follow decode fine. `playback::load` checks for this specific lie and turns gapless off only for a
-file that has it, so a well-formed file keeps its LAME encoder delay/padding trim.
+follow decode fine, and every seek lands at the start. `wire::decodable_from` starts the decoder past
+the header of that one frame, so it syncs to the next frame and never reads the count.
+
+## A length nobody wrote down (`wire::counted_length`)
+
+An mp3 without a Xing or VBRI header and a raw AAC file never say how long they are. `symphonia` then
+guesses from the bitrate of the first frames and trims an mp3 to that guess, so a song that starts
+louder than it goes on is cut off early. Playback counts the frames instead, which reads the whole
+file once, and opens the decoder without the file's size so it has nothing to guess from. The scan
+does not count, since it would read every such file on a network share in full.
 
 ## Local lyrics (`lyrics.rs`)
 
