@@ -10,6 +10,9 @@ use crate::{Album, ItemId, ReleaseDate, ReleaseType, Track, TrackId, editions};
 /// The duration tolerance for recognizing the same recording across releases.
 const SAME_SONG: Duration = Duration::from_secs(5);
 
+/// The words that name and join guests in a title.
+const JOINS: &[&str] = &["and", "feat", "featuring", "ft", "with", "x"];
+
 /// Which kind of release keeps a song that several of them hold, first choice first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Standing {
@@ -44,7 +47,8 @@ struct Shelf {
 }
 
 /// Every song among `tracks` once, newest release first and each release in disc and track order.
-/// `releases` are the artist's own, in the order those of one day should have. A song on several of
+/// `releases` are the artist's own. Of those that came out on one day albums go first, and then the
+/// order they are given in decides. A song on several of
 /// them stays on its album, so albums are whole and a single or a deluxe edition lists only what the
 /// album lacks. Every song is dated by its release, since services date some by an earlier single.
 /// Pass every copy of a song, since the one that comes first is not the one to keep.
@@ -179,9 +183,13 @@ impl Kept {
 
     /// Whether this copy names all artists the `other` does, those its title alone names included.
     fn credits(&self, other: &Self) -> bool {
-        let guests = &other.title[without_guests(&other.title).len()..];
-        let mut artists = self.artists.iter();
-        (guests.is_empty() || artists.any(|name| guests.contains(name.as_str())))
+        let mut guests = other.title[without_guests(&other.title).len()..].to_owned();
+        for name in self.artists.iter().filter(|name| !name.is_empty()) {
+            guests = guests.replace(name, " ");
+        }
+        // what is left is a guest this copy does not credit, or a word such as "remix"
+        let mut left = guests.split(|letter: char| !letter.is_alphanumeric());
+        left.all(|word| word.is_empty() || JOINS.contains(&word))
             && other
                 .artists
                 .iter()
@@ -472,9 +480,20 @@ mod tests {
                 &["Act"],
                 song("take", "Levitating (feat. Bea)", 203, ("Z", 1)),
             ),
+            credit(
+                &["Act"],
+                song("more", "Judgement (feat. Bea & Cee)", 200, ("W", 1)),
+            ),
+            credit(
+                &["Act", "Bea"],
+                song("remix", "Judgement (feat. Bea) [Remix]", 200, ("W", 2)),
+            ),
         ];
 
-        assert_eq!(ids(&artist_songs(tracks, "")), ["plain", "first", "take"]);
+        assert_eq!(
+            ids(&artist_songs(tracks, "")),
+            ["plain", "first", "take", "more", "remix"]
+        );
     }
 
     #[test]

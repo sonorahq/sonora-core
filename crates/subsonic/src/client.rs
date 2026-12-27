@@ -1375,6 +1375,10 @@ impl MusicApi for SubsonicClient {
             .map(|(album, mut songs)| async move {
                 if album.track_count == 0 || songs.len() < album.track_count as usize {
                     songs = self.read_album(album.id.as_str()).await?.tracks;
+                    for song in &mut songs {
+                        // a server may leave the album out of the songs it lists on it
+                        song.album_id.get_or_insert_with(|| album.id.clone());
+                    }
                 }
                 // a server may list the albums an artist only guests on as well
                 if !album.artist_refs.iter().all(|artist| artist.id.is_none())
@@ -3286,7 +3290,7 @@ mod tests {
         let songs = stub.client(None).all_artist_tracks("ar-2").await.unwrap();
 
         let ids: Vec<_> = songs.iter().filter_map(Track::provider_id).collect();
-        assert_eq!(ids, ["w-1", "w-2", "g-1", "p-1", "p-2", "c-2"]);
+        assert_eq!(ids, ["p-1", "p-2", "w-1", "w-2", "c-2", "g-1"]);
         let asked = stub.asked();
         let albums: Vec<_> = asked
             .iter()

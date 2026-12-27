@@ -10,8 +10,8 @@ use anyhow::{Context as _, Result};
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use jiff::civil::Date;
 use music::{
-    Album, AlbumCatalogue, ArtistCatalogue, ItemId, MusicApi as _, ReleaseDate, SUGGESTIONS,
-    SavedArtist, Track, editions, escape,
+    Album, AlbumCatalogue, AlbumDetail, ArtistCatalogue, ItemId, MusicApi as _, ReleaseDate,
+    SUGGESTIONS, SavedArtist, Track, editions, escape,
 };
 
 use crate::client::{ALBUM_ARTISTS, AppleClient, Missing};
@@ -286,7 +286,12 @@ async fn releases(client: &AppleClient, artist_id: &str) -> Result<Vec<Release>>
 /// One row of an artist's albums with the songs that came along.
 fn release(row: &wire::Resource<'_>, root: &str) -> Option<Release> {
     let tracks = &row.relationships.tracks;
-    let album = wire::album(row)?;
+    // a release Apple tells nothing else about still has its songs
+    let id = ItemId::provider(row.id.as_str()?);
+    let album = wire::album(row).unwrap_or_else(|| Album {
+        id,
+        ..Album::default()
+    });
     let mut songs: Vec<Track> = tracks
         .rows()
         .iter()
@@ -377,20 +382,23 @@ fn credit(song: &mut Track, artist_id: &str) {
 async fn library_tracks(client: &AppleClient, artist_id: &str) -> Result<Vec<Track>> {
     let artist = escape::component(artist_id);
     let path = format!("/me/library/artists/{artist}/albums");
+    // the listing leaves out what is on some albums, so each is read by its id
+    let id = |row: &wire::Resource<'_>| row.id.as_str().map(str::to_owned);
     let pages = (ALBUM_PAGE, ALBUM_PAGES);
-    let (albums, read) = paged(client, &path, &[], 0, pages, wire::library_album).await;
+    let (listed, read) = paged(client, &path, &[], 0, pages, id).await;
     read.context("cannot read the artist's library albums")?;
-    let ids: Vec<ItemId> = albums.iter().map(|album| album.id.clone()).collect();
-    let lists: Vec<Vec<Track>> = stream::iter(ids)
-        .map(|id| async move {
-            let mut songs = client.album_tracks(id.as_str()).await?;
-            file(&mut songs, &id);
-            anyhow::Ok(songs)
-        })
+    let details: Vec<AlbumDetail> = stream::iter(listed)
+        .map(|id| async move { client.album(&id).await })
         .buffered(AT_ONCE)
         .try_collect()
         .await?;
-    Ok(music::discography(lists.concat(), &albums))
+    let (mut tracks, mut albums) = (Vec::new(), Vec::new());
+    for mut detail in details {
+        file(&mut detail.tracks, &detail.album.id);
+        tracks.extend(detail.tracks);
+        albums.push(detail.album);
+    }
+    Ok(music::discography(tracks, &albums))
 }
 
 /// Reads a listing from the row `from` on, `size` rows to a page and at most `most` pages. The rows
