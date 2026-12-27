@@ -46,10 +46,14 @@ pub const CLIENT_ID_ENV: &str = "SONORA_SOUNDCLOUD_CLIENT_ID";
 
 /// What Safari 17.5 says about itself on this system. The sign-in and check windows present it,
 /// and so do the api calls, so DataDome sees one browser behind all of them. A Mac names its own
-/// platform, since the page reads it back off the engine.
+/// platform, since the page reads it back off the engine. An iPhone names a Mac as well, as
+/// WebKit does there for a desktop site. SoundCloud's mobile site signs in under a `client_id` of
+/// its own, not the one the api calls and renewals here belong to.
 #[cfg(target_os = "macos")]
 pub(crate) const AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15";
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "ios")]
+pub(crate) const AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub(crate) const AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15";
 
 /// The `Accept-Language` a browser on this system sends: its locale, then English.
