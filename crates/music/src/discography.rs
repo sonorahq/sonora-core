@@ -56,9 +56,7 @@ pub fn discography(tracks: Vec<Track>, releases: &[Album]) -> Vec<Track> {
             standing: album.release_type.into(),
             repeat: repeats.contains(&album.id),
             explicit: album.explicit,
-            date: album
-                .release_date
-                .or_else(|| ReleaseDate::from_parts(album.year, 0, 0)),
+            date: released(album),
         })
         .collect();
     let mut places: HashMap<ItemId, usize> = HashMap::new();
@@ -120,6 +118,12 @@ pub fn discography(tracks: Vec<Track>, releases: &[Album]) -> Vec<Track> {
             track
         })
         .collect()
+}
+
+fn released(album: &Album) -> Option<ReleaseDate> {
+    album
+        .release_date
+        .or_else(|| ReleaseDate::from_parts(album.year, 0, 0))
 }
 
 /// Where a song stands on its release. One without a number goes to the end of its disc.
@@ -216,12 +220,18 @@ fn distinct<T>(items: Vec<T>, of: impl Fn(&T) -> &Track) -> Vec<T> {
 /// Puts the listener's favorites by an artist among all of the artist's `songs`, so a list of these
 /// narrowed down to the favorites holds every one of them. `songs` are in the order [`discography`]
 /// gives and stay in it. A favorite from another release stands for the same song and goes where its
-/// own release belongs.
+/// own release belongs. The `releases` known of the artist date the favorites, since some services
+/// list those without a date.
 pub fn with_favorites<'a>(
     mut songs: Vec<Track>,
     favorites: impl IntoIterator<Item = &'a Track>,
+    releases: &[Album],
 ) -> Vec<Track> {
     let favorites: Vec<&Track> = favorites.into_iter().collect();
+    let dates: HashMap<&ItemId, ReleaseDate> = releases
+        .iter()
+        .filter_map(|album| Some((&album.id, released(album)?)))
+        .collect();
     let liked: HashSet<&TrackId> = favorites
         .iter()
         .filter_map(|track| track.id.as_ref())
@@ -243,6 +253,8 @@ pub fn with_favorites<'a>(
             continue;
         }
         let mut track = favorite.clone();
+        let dated = track.album_id.as_ref().and_then(|id| dates.get(id));
+        track.release_date = dated.copied().or(track.release_date);
         let copies = titled.get_mut(&song_title(&favorite.name));
         let copy = copies.and_then(|copies| {
             let place = copies
@@ -483,10 +495,11 @@ mod tests {
             dated("2013", song("held", "All I Want", 203, ("Courage", 1))),
             dated("2009", song("twin", "Mr. Highway", 230, ("Homesick", 3))),
             dated("2009", song("fourth", "NJ Legion", 200, ("Homesick", 4))),
-            dated("2011", song("between", "Between", 200, ("Between", 1))),
+            song("between", "Between", 200, ("Between", 1)),
         ];
+        let releases = [release("Between", ReleaseType::Single, "2011")];
 
-        let listed = with_favorites(songs, &favorites);
+        let listed = with_favorites(songs, &favorites, &releases);
 
         assert_eq!(
             ids(&listed),
@@ -494,7 +507,7 @@ mod tests {
         );
         assert_eq!(listed[0].meta.playcount, Some(7));
         assert_eq!(
-            ids(&with_favorites(Vec::new(), &favorites)),
+            ids(&with_favorites(Vec::new(), &favorites, &releases)),
             ["again", "held", "between", "twin", "fourth"]
         );
     }

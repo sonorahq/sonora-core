@@ -392,6 +392,15 @@ impl CatalogSource {
         self.artist_songs.invalidate(id).await;
     }
 
+    /// The releases of the artist as far as their page has read them.
+    pub fn peek_artist_releases(&self, id: &str) -> Vec<Album> {
+        let whole = self.catalogues.peek(id).map(|whole| whole.albums.clone());
+        whole
+            .filter(|albums| !albums.is_empty())
+            .or_else(|| Some(self.artists.peek(id)?.albums.clone()))
+            .unwrap_or_default()
+    }
+
     /// Every song of the artist once [`Self::artist_songs`] has read them.
     pub fn peek_artist_songs(&self, id: &str) -> Option<Arc<Vec<Track>>> {
         self.artist_songs.peek(id)

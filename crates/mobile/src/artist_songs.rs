@@ -32,6 +32,7 @@ impl Sonora {
             let signed = accounts.arrived(&provider).await?;
             let catalog = opened.catalog(&provider, &signed);
             let known = catalog.pages.peek_artist_songs(&id);
+            let releases = catalog.pages.peek_artist_releases(&id);
             let liked = library.known_likes(&provider, &signed).await;
             // a guest has no favorites to narrow the list down to
             let likes_songs = signed.account.authenticated;
@@ -40,7 +41,7 @@ impl Sonora {
                 let songs = match whole || (wanted.sieve.favorites && likes_songs) {
                     true => {
                         let songs = known.map_or_else(Vec::new, |songs| songs.as_ref().clone());
-                        music::with_favorites(songs, favorites(&liked, &id))
+                        music::with_favorites(songs, favorites(&liked, &id), &releases)
                     }
                     false => Vec::new(),
                 };
