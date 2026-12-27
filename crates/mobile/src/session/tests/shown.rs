@@ -48,6 +48,7 @@ fn signed(slug: &str, profile: &str) -> Signed {
             name: profile.into(),
             avatar: None,
             profile: Some(profile.into()),
+            page: None,
             authenticated: true,
             away: false,
             opening: false,

@@ -129,6 +129,13 @@ impl<T> Recent<T> {
         held.put(slug, id, change(kept));
     }
 
+    /// Runs `change` over everything kept of an account.
+    pub fn each(&self, slug: &str, change: impl FnMut(&mut T)) {
+        let mut held = self.held();
+        let own = held.0.iter_mut().filter(|(owner, _, _)| owner == slug);
+        own.map(|(_, _, kept)| kept).for_each(change);
+    }
+
     /// What `look` finds in the thing kept under `id`.
     pub fn look<R>(&self, slug: &str, id: &str, look: impl FnOnce(&T) -> R) -> Option<R> {
         self.held().look(slug, id).map(look)

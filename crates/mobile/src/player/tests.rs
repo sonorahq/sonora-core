@@ -532,6 +532,7 @@ impl Rig {
                     name: slug.into(),
                     avatar: None,
                     profile: Some("ada".into()),
+                    page: None,
                     authenticated: true,
                     away: false,
                     opening: false,

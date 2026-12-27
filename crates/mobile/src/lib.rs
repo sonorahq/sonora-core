@@ -35,6 +35,7 @@ mod opened;
 mod pages;
 mod player;
 mod playlists;
+mod profile;
 mod ranking;
 mod releases;
 mod reports;
@@ -88,6 +89,7 @@ pub use player::{
     SleepTimer, Status, Together,
 };
 pub use playlists::{CoverChange, EditedPlaylist, PlaylistError, PlaylistRights};
+pub use profile::{PeoplePage, ProfileCircle, ProfileDetail, ProfileSink};
 pub use releases::{
     ReleaseFeed, ReleaseFilter, ReleaseGroup, ReleaseListener, ReleasePeriod, ReleaseStep,
 };

@@ -134,6 +134,7 @@ impl Rig {
                     name: "one".into(),
                     avatar: None,
                     profile: Some("ada".into()),
+                    page: None,
                     authenticated: true,
                     away: false,
                     opening: false,

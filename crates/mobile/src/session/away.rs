@@ -322,6 +322,7 @@ impl Accounts {
                 .unwrap_or_else(|| provider.name().to_owned()),
             avatar: None,
             profile: None,
+            page: None,
             authenticated: provider.stored(),
             away: true,
             opening: false,

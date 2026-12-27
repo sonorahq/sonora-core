@@ -254,7 +254,7 @@ fn results(copier: &Copier<'_>, hits: &[Hit]) -> SearchResults {
             Item::Album { album } => results.albums.push(album),
             Item::Playlist { playlist } => results.playlists.push(playlist),
             Item::Artist { artist } => results.artists.push(artist),
-            Item::Genre { .. } | Item::Station { .. } => {}
+            Item::Genre { .. } | Item::Station { .. } | Item::Account { .. } => {}
         }
     }
     results

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use logic::links;
-use music::features::{PublicService, ServerShares, Stations};
+use music::features::{Profiles, PublicService, ServerShares, Stations};
 use music::link::{self, Linked};
 use music::universal::{self, Lookup};
 use music::{GenreItem, ItemId, MediaKind, MusicProvider, SavedArtist, SongRef};
@@ -106,7 +106,7 @@ async fn follow(providers: &[Arc<dyn MusicProvider>], slug: &str, short: &str) -
         })
 }
 
-/// Reads the item a link points at, or nothing for a kind the phone has no page for.
+/// Reads the item a link points at, or nothing for what the phone has no page for.
 async fn item(
     accounts: &Accounts,
     slug: &str,
@@ -114,49 +114,56 @@ async fn item(
     linked: Linked,
 ) -> Result<Option<Item>> {
     let api = &*signed.api;
-    Ok(Some(
-        match links::as_music(linked, &signed.features).await? {
-            Linked::Track(id) => {
-                let track = api.track(&id).await?;
-                Item::Track {
-                    track: accounts.copier(slug).track(&track),
-                }
+    Ok(Some(match linked {
+        Linked::Track(id) => {
+            let track = api.track(&id).await?;
+            Item::Track {
+                track: accounts.copier(slug).track(&track),
             }
-            Linked::Album(id) => {
-                let detail = api.album(&id).await?;
-                Item::Album {
-                    album: accounts.copier(slug).album(&detail.album),
-                }
+        }
+        Linked::Album(id) => {
+            let detail = api.album(&id).await?;
+            Item::Album {
+                album: accounts.copier(slug).album(&detail.album),
             }
-            Linked::Playlist(id) => {
-                let detail = api.playlist(&id).await?;
-                Item::Playlist {
-                    playlist: accounts.copier(slug).playlist(&detail.playlist),
-                }
+        }
+        Linked::Playlist(id) => {
+            let detail = api.playlist(&id).await?;
+            Item::Playlist {
+                playlist: accounts.copier(slug).playlist(&detail.playlist),
             }
-            Linked::Artist(id) => {
-                let artist = api.artist(&id).await?;
-                let card = SavedArtist {
-                    id: ItemId::provider(&id),
-                    name: artist.name,
-                    cover: artist.cover_large,
-                    ..SavedArtist::default()
-                };
-                Item::Artist {
-                    artist: accounts.copier(slug).artist(&card),
-                }
+        }
+        Linked::Artist(id) => {
+            let artist = api.artist(&id).await?;
+            let card = SavedArtist {
+                id: ItemId::provider(&id),
+                name: artist.name,
+                cover: artist.cover_large,
+                ..SavedArtist::default()
+            };
+            Item::Artist {
+                artist: accounts.copier(slug).artist(&card),
             }
-            Linked::Station(id) => {
-                let stations = signed
-                    .features
-                    .get::<dyn Stations>()
-                    .context("the provider plays no stations")?;
-                let station = stations.station(&id).await?;
-                return Ok(accounts.copier(slug).item(&GenreItem::Station(station)));
+        }
+        Linked::Station(id) => {
+            let stations = signed
+                .features
+                .get::<dyn Stations>()
+                .context("the provider plays no stations")?;
+            let station = stations.station(&id).await?;
+            return Ok(accounts.copier(slug).item(&GenreItem::Station(station)));
+        }
+        Linked::User(id) => {
+            let Some(profiles) = signed.features.get::<dyn Profiles>() else {
+                return Ok(None);
+            };
+            let account = profiles.account(&id).await?;
+            Item::Account {
+                account: accounts.copier(slug).account(&account),
             }
-            Linked::User(_) | Linked::Jam(_) | Linked::Short => return Ok(None),
-        },
-    ))
+        }
+        Linked::Jam(_) | Linked::Short => return Ok(None),
+    }))
 }
 
 /// What sono.rs is asked for the universal link of an item by. An album or an artist with an
@@ -220,8 +227,13 @@ pub(crate) async fn searched(
         Linked::Short => follow(&accounts.providers(), slug, text.trim()).await?,
         linked => linked,
     };
-    let found = item(accounts, slug, &signed, linked).await;
+    let found = async {
+        // A search lists music, so an account that puts some out is found as the artist it is.
+        let linked = links::as_music(linked, &signed.features).await?;
+        item(accounts, slug, &signed, linked).await
+    };
     let found = found
+        .await
         .inspect_err(|error| log::warn!("links: a searched link failed: {error:#}"))
         .ok()??;
     let name = match &found {
@@ -231,6 +243,7 @@ pub(crate) async fn searched(
         Item::Artist { artist } => artist.name.clone(),
         Item::Genre { genre } => genre.name.clone(),
         Item::Station { station } => station.name.clone(),
+        Item::Account { account } => account.name.clone(),
     };
     Some((found, name))
 }
