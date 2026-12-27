@@ -1,7 +1,7 @@
 //! Tidal data access over `api.tidal.com`, the api the official players use. It reads `v1`
-//! for nearly everything and `v2` for the home feed and a playlist's visibility. Every call
-//! carries the account's country, which decides what the catalog holds, and a bearer token
-//! renewed in place before it runs out.
+//! for nearly everything and `v2` for the home feed, account pages and a playlist's visibility.
+//! Every call carries the account's country, which decides what the catalog holds, and a bearer
+//! token renewed in place before it runs out.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -20,7 +20,7 @@ use md5::{Digest as _, Md5};
 use music::cover::{self, CoverLimits};
 use music::features::{
     CollectionRadio, FolderEdits, IsrcLookup, NewReleases, PlaylistCovers, PlaylistFolders,
-    PlaylistOrder, PlaylistVisibility, Radio,
+    PlaylistOrder, PlaylistVisibility, Profiles as _, Radio,
 };
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Encoding, Filed,
@@ -40,7 +40,7 @@ use crate::{lock, plays, wire};
 const V1: &str = "https://api.tidal.com/v1";
 const V2: &str = "https://api.tidal.com/v2";
 /// Tidal's published api, which removes a playlist row by its id rather than its position.
-const OPENAPI: &str = "https://openapi.tidal.com/v2";
+pub(crate) const OPENAPI: &str = "https://openapi.tidal.com/v2";
 /// How many releases one request for the new ones of an artist reads. Few artists put out more in
 /// the months the feed covers.
 const RELEASES_PAGE: usize = 25;
@@ -55,6 +55,12 @@ const ISRC_TRACKS: usize = 5;
 /// When Tidal retires it the home feed stops loading, and the current one is in the
 /// `x-tidal-client-version` header the web player at listen.tidal.com sends.
 const CLIENT_VERSION: &str = "2025.7.16";
+/// The parameters the web player sends when it asks for a page to draw.
+pub(crate) const WEB: [(&str, &str); 3] = [
+    ("deviceType", "BROWSER"),
+    ("locale", "en_US"),
+    ("platform", "WEB"),
+];
 /// Where an account without a subscription gets a plan Tidal streams full tracks to.
 const PLANS: &str = "https://tidal.com/pricing";
 
@@ -100,7 +106,7 @@ const FAVORITES_PAGE: usize = 1000;
 /// The listing of the listener's own and followed playlists refuses more than fifty.
 const PLAYLIST_PAGE: usize = 50;
 /// The most pages one listing is read to, so an enormous library cannot run away.
-const PAGES: usize = 200;
+pub(crate) const PAGES: usize = 200;
 /// How many pages a library listing buffers ahead of the page reading them.
 const FAN: usize = 4;
 
@@ -290,7 +296,7 @@ impl TidalClient {
         &self.inner.http
     }
 
-    async fn user_id(&self) -> String {
+    pub(crate) async fn user_id(&self) -> String {
         self.inner.credentials.read().await.user_id.clone()
     }
 
@@ -459,11 +465,16 @@ impl TidalClient {
         self.read(V1, path, query).await
     }
 
-    async fn get_v2(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+    pub(crate) async fn get_v2(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
         self.read(V2, path, query).await
     }
 
-    async fn read(&self, base: &str, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+    pub(crate) async fn read(
+        &self,
+        base: &str,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Value> {
         self.call(
             Method::GET,
             &format!("{base}{path}"),
@@ -862,7 +873,13 @@ impl TidalClient {
     }
 
     /// Stars or unstars something. `field` is the form field Tidal reads the id from.
-    async fn favorite(&self, kind: &str, field: &str, id: &str, saved: bool) -> Result<()> {
+    pub(crate) async fn favorite(
+        &self,
+        kind: &str,
+        field: &str,
+        id: &str,
+        saved: bool,
+    ) -> Result<()> {
         let path = self.favorites_path(kind).await;
         match saved {
             true => {
@@ -992,18 +1009,8 @@ impl TidalClient {
     /// How many accounts follow the artist, which the web player shows as fans. The v1 artist
     /// detail leaves it out, so it comes from the openapi artist. A failed read or a zero is no count.
     async fn followers(&self, artist_id: &str) -> Option<u64> {
-        let artist = self
-            .read(
-                OPENAPI,
-                &format!("/artists/{}", escape::component(artist_id)),
-                &[],
-            )
-            .await
-            .ok()?;
-        artist
-            .pointer("/data/attributes/numberOfFollowers")
-            .and_then(Value::as_u64)
-            .filter(|count| *count > 0)
+        let standing = self.standing(artist_id).await.ok()?;
+        standing.followers.filter(|count| *count > 0)
     }
 
     /// Up to `SUGGESTIONS` artists Tidal lists as similar.
@@ -1070,7 +1077,7 @@ impl TidalClient {
 
     /// The listener's name as their profile shows it, which owns their playlists. It is empty
     /// when the profile cannot be read.
-    async fn listener_name(&self) -> String {
+    pub(crate) async fn listener_name(&self) -> String {
         self.profile()
             .await
             .map(|profile| profile.display_name)
@@ -1154,16 +1161,7 @@ impl TidalClient {
     /// The home feed as the web player draws it, in rows of cards that each hold one kind or a
     /// mix of kinds.
     async fn home_feed(&self) -> Result<HomeFeed> {
-        let answer = self
-            .get_v2(
-                "/home/feed/static",
-                &[
-                    ("deviceType", "BROWSER"),
-                    ("locale", "en_US"),
-                    ("platform", "WEB"),
-                ],
-            )
-            .await?;
+        let answer = self.get_v2("/home/feed/static", &WEB).await?;
         let user_id = self.user_id().await;
         let sections = wire::items(&answer)
             .iter()
@@ -1310,22 +1308,18 @@ impl MusicApi for TidalClient {
     /// no name. Tidal's `username` is the account's email, so it is never what the app shows.
     async fn profile(&self) -> Result<UserProfile> {
         let user_id = self.user_id().await;
-        let user = escape::component(&user_id);
         let public = self
-            .get_v2(&format!("/profiles/{user}"), &[])
+            .public_profile(&user_id)
             .await
             .inspect_err(|error| {
                 log::debug!("tidal: no public profile, reading the account instead: {error:#}");
             })
             .unwrap_or_default();
-        let named = wire::text(&public, "name")
-            .map(str::to_owned)
-            .or_else(|| wire::text(&public, "handle").map(|handle| format!("@{handle}")));
-        let display_name = match named {
+        let display_name = match wire::account_name(&public) {
             Some(name) => name,
             None => {
                 let account = self
-                    .get(&format!("/users/{user}"), &[])
+                    .get(&format!("/users/{}", escape::component(&user_id)), &[])
                     .await
                     .context("cannot load the tidal profile")?;
                 wire::text(&account, "profileName")
@@ -1336,7 +1330,7 @@ impl MusicApi for TidalClient {
         Ok(UserProfile {
             id: user_id,
             display_name,
-            avatar: wire::image(wire::text(&public, "picture"), wire::AVATAR),
+            avatar: wire::avatar(&public, wire::PORTRAIT),
         })
     }
 
@@ -1735,6 +1729,12 @@ impl MusicApi for TidalClient {
         let mut playlist = wire::playlist(&detail, &user_id)
             .with_context(|| format!("cannot read the playlist {playlist_id}"))?;
         wire::credit(&mut playlist, &listener);
+        if playlist.owner.is_empty() && !playlist.owner_id.is_empty() {
+            match self.account(&playlist.owner_id).await {
+                Ok(owner) => playlist.owner = owner.name,
+                Err(error) => log::warn!("tidal: cannot name a playlist's owner: {error:#}"),
+            }
+        }
         if playlist.cover.is_none() {
             playlist.cover = tracks
                 .iter()

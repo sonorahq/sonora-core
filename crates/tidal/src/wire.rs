@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use jiff::civil::Date;
 use music::{
-    Album, ArtistRef, Credit, Genre, GenreItem, GenreSection, ItemId, Playlist, ReleaseType,
-    SavedArtist, Track, TrackId, calendar,
+    Album, ArtistRef, Contributor, Credit, Follower, Genre, GenreItem, GenreSection, ItemId,
+    Playlist, ReleaseType, SavedArtist, Track, TrackId, calendar,
 };
 use serde_json::Value;
 
@@ -20,11 +20,12 @@ pub const PORTRAIT: u32 = 320;
 pub const PORTRAIT_LARGE: u32 = 750;
 /// The square sizes Tidal serves playlist images at.
 pub const SQUARE: u32 = 320;
-/// The square size Tidal serves profile pictures at.
-pub const AVATAR: u32 = 210;
 
 /// What a mix id carries in front, to tell it from a playlist uuid.
 pub const MIX: &str = "mix:";
+/// What the id of an account carries in front when it is the id of the account's artist page
+/// rather than its user id.
+pub const ACCOUNT: &str = "artist:";
 /// Where Tidal serves every picture, by its uuid with each `-` turned into a `/`.
 const TIDAL_IMAGES: &str = "https://resources.tidal.com/images/";
 /// The size a genre image is asked for at. Tidal cuts genre art at 3:2 and has no square cut.
@@ -52,6 +53,15 @@ struct Twin {
     main_artist: String,
     release_date: String,
     tracks: u64,
+}
+
+/// Who is around an artist page, with the wide picture on top of it. A count Tidal keeps to
+/// itself is left out.
+#[derive(Default)]
+pub struct Standing {
+    pub followers: Option<u64>,
+    pub following: Option<u64>,
+    pub banner: Option<String>,
 }
 
 /// An id, spelled as a number or as a string.
@@ -547,14 +557,20 @@ fn page_link(item: &Value) -> Option<Genre> {
 
 /// A playlist out of a bare or wrapped playlist object. `user_id` decides whether the
 /// listener owns it. One of the listener's comes with no owner name, which [`credit`] fills.
+/// Only an account's playlist gets an owner id. The creator of an artist's is an artist, and
+/// Tidal's own have none.
 pub fn playlist(wrapper: &Value, user_id: &str) -> Option<Playlist> {
     let value = unwrap(wrapper);
     let id = text(value, "uuid")?.to_owned();
     let creator = value.get("creator").unwrap_or(&Value::Null);
-    let owner_id = creator.get("id").and_then(self::id).unwrap_or_default();
+    let creator_id = creator.get("id").and_then(self::id).unwrap_or_default();
     // Tidal's own playlists name no creator, and a listener's often do not either.
     // `id` reads Tidal's editorial creator id, zero, as no id at all.
-    let editorial = owner_id.is_empty();
+    let editorial = creator_id.is_empty();
+    let owner_id = match text(value, "type") {
+        Some("ARTIST") => String::new(),
+        _ => creator_id,
+    };
     let owner = text(creator, "name")
         .or_else(|| editorial.then_some("TIDAL"))
         .unwrap_or_default()
@@ -573,7 +589,7 @@ pub fn playlist(wrapper: &Value, user_id: &str) -> Option<Playlist> {
         public: value
             .get("publicPlaylist")
             .and_then(Value::as_bool)
-            .unwrap_or(false),
+            .unwrap_or_else(|| text(value, "sharingLevel") == Some("PUBLIC")),
         cover: image(text(value, "squareImage"), SQUARE)
             .or_else(|| image(text(value, "image"), SQUARE)),
         cover_origin: music::CoverOrigin::Unknown,
@@ -633,6 +649,117 @@ pub fn mix(value: &Value) -> Option<Playlist> {
         modified_at: None,
         read_only: false,
     })
+}
+
+/// What an account is called: its name, or its `@handle` when it gave none.
+pub fn account_name(value: &Value) -> Option<String> {
+    text(value, "name")
+        .map(str::to_owned)
+        .or_else(|| text(value, "handle").map(|handle| format!("@{handle}")))
+}
+
+/// An account's picture, which a profile wraps in an object and an artist page does not.
+pub fn avatar(value: &Value, size: u32) -> Option<String> {
+    let picture = value.get("picture")?;
+    image(
+        text(picture, "url").or_else(|| text(value, "picture")),
+        size,
+    )
+}
+
+/// An account out of its profile or its artist page, under the `id` it was asked for by. One
+/// without any name shows that id.
+pub fn account(value: &Value, id: &str, size: u32) -> Contributor {
+    Contributor {
+        name: account_name(value).unwrap_or_else(|| id.to_owned()),
+        avatar: avatar(value, size),
+        id: id.to_owned(),
+    }
+}
+
+/// The songs an account uploaded itself, from its artist page.
+pub fn uploads(page: &Value) -> Vec<Track> {
+    items(page)
+        .iter()
+        .filter(|module| text(module, "moduleId") == Some("ARTIST_TRACK_UPLOADS"))
+        .flat_map(items)
+        .filter_map(|card| track(card.get("data")?))
+        .collect()
+}
+
+/// Whether an artist page holds music of its own, rather than only what an account shows.
+pub fn puts_out_music(page: &Value) -> bool {
+    items(page)
+        .iter()
+        .flat_map(items)
+        .any(|card| matches!(text(card, "type"), Some("ALBUM" | "TRACK")))
+}
+
+/// Reads an artist of Tidal's published api that came with its `bannerArt`.
+pub fn standing(answer: &Value) -> Standing {
+    let artist = &answer["data"];
+    Standing {
+        followers: number(&artist["attributes"], "numberOfFollowers"),
+        following: number(&artist["attributes"], "numberOfFollowing"),
+        banner: artwork(answer, artist, "bannerArt", |width, height| width > height),
+    }
+}
+
+/// The accounts and artists on one page of a followers or following listing, in its order. All
+/// of them are artist pages to Tidal. Only an account follows others, so one that has a count of
+/// those is an account, unless Tidal says that it stands for an artist too.
+pub fn members(answer: &Value) -> Vec<Follower> {
+    let listed = answer["data"].as_array().into_iter().flatten();
+    listed
+        .filter_map(|row| {
+            let id = text(row, "id")?;
+            let artist = included(answer, "artists", id)?;
+            let about = &artist["attributes"];
+            let account = match text(about, "ownerType") {
+                Some(owner) => owner == "USER",
+                None => about.get("numberOfFollowing").is_some(),
+            };
+            Some(Follower {
+                who: Contributor {
+                    id: format!("{ACCOUNT}{id}"),
+                    name: account_name(about)?,
+                    avatar: artwork(answer, artist, "profileArt", |width, height| {
+                        width == height && width <= u64::from(PORTRAIT)
+                    }),
+                },
+                artist: (!account).then(|| ItemId::provider(id)),
+            })
+        })
+        .collect()
+}
+
+/// The object an answer of Tidal's published api carries beside its data.
+fn included<'a>(answer: &'a Value, kind: &str, id: &str) -> Option<&'a Value> {
+    answer["included"]
+        .as_array()?
+        .iter()
+        .find(|object| text(object, "id") == Some(id) && text(object, "type") == Some(kind))
+}
+
+/// The largest file that `fits` of the picture `owner` links to as `relation`. Tidal lists the
+/// files from the largest down.
+fn artwork(
+    answer: &Value,
+    owner: &Value,
+    relation: &str,
+    fits: impl Fn(u64, u64) -> bool,
+) -> Option<String> {
+    let id = text(&owner["relationships"][relation]["data"][0], "id")?;
+    let files = &included(answer, "artworks", id)?["attributes"]["files"];
+    files
+        .as_array()?
+        .iter()
+        .find(|file| {
+            let side = |key| number(&file["meta"], key).unwrap_or(0);
+            fits(side("width"), side("height"))
+        })
+        .and_then(|file| text(file, "href"))
+        .map(str::to_owned)
 }
 
 /// An artist biography without Tidal's link markup. A `[wimpLink artistId="…"]Name[/wimpLink]`
@@ -729,8 +856,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        PORTRAIT, PORTRAIT_LARGE, artist, explore_links, genre, page_sections, portrait,
-        release_list, released_since, with_explore,
+        PORTRAIT, PORTRAIT_LARGE, account, artist, explore_links, genre, members, page_sections,
+        playlist, portrait, release_list, released_since, with_explore,
     };
 
     #[test]
@@ -837,5 +964,85 @@ mod tests {
             Some("https://resources.tidal.com/images/cc/dd/320x320.jpg")
         );
         assert_eq!(portrait(&json!({"id": 1, "picture": ""}), PORTRAIT), None);
+    }
+
+    #[test]
+    fn only_an_accounts_playlist_names_an_owner_to_open() {
+        let read = |kind: &str, creator| {
+            let row = json!({ "uuid": "p", "title": "Mix", "type": kind, "creator": creator });
+            let playlist = playlist(&row, "42").unwrap();
+            (playlist.owner, playlist.owner_id, playlist.owned)
+        };
+        let owned = |owner: &str, id: &str, owned| (owner.to_owned(), id.to_owned(), owned);
+
+        assert_eq!(read("USER", json!({ "id": 42 })), owned("", "42", true));
+        assert_eq!(
+            read("USER", json!({ "id": 7, "name": "Someone" })),
+            owned("Someone", "7", false)
+        );
+        assert_eq!(
+            read("ARTIST", json!({ "id": 42, "name": "A Band" })),
+            owned("A Band", "", false)
+        );
+        assert_eq!(
+            read("EDITORIAL", json!({ "id": 0 })),
+            owned("TIDAL", "", false)
+        );
+    }
+
+    #[test]
+    fn a_picture_is_read_bare_and_out_of_its_object() {
+        let bare = json!({ "handle": "someone", "picture": "a-b" });
+        let wrapped = json!({ "handle": "someone", "picture": { "url": "a-b" } });
+        let read = account(&bare, "7", PORTRAIT);
+
+        assert_eq!(read, account(&wrapped, "7", PORTRAIT));
+        assert_eq!(read.name, "@someone");
+        assert_eq!(
+            read.avatar.as_deref(),
+            Some("https://resources.tidal.com/images/a/b/320x320.jpg")
+        );
+        assert_eq!(account(&json!({}), "7", PORTRAIT).name, "7");
+    }
+
+    #[test]
+    fn a_circle_tells_accounts_from_artists_and_keeps_its_order() {
+        let artist = |id: &str, about| json!({ "id": id, "type": "artists", "attributes": about });
+        let mut pictured = artist("1", json!({ "name": "Fan", "ownerType": "USER" }));
+        pictured["relationships"] = json!({ "profileArt": { "data": [{ "id": "art" }] } });
+        let answer = json!({
+            "data": [{ "id": "1" }, { "id": "2" }, { "id": "3" }, { "id": "4" }, { "id": "5" }],
+            "included": [
+                artist("5", json!({ "name": "Fan with songs", "ownerType": "MIXED", "numberOfFollowing": 3 })),
+                artist("4", json!({ "name": "Unclaimed" })),
+                artist("3", json!({ "handle": "quiet", "numberOfFollowing": 0 })),
+                artist("2", json!({ "name": "Band", "ownerType": "LABEL" })),
+                pictured,
+                { "id": "art", "type": "artworks", "attributes": { "files": [
+                    { "href": "750", "meta": { "width": 750, "height": 750 } },
+                    { "href": "320", "meta": { "width": 320, "height": 320 } },
+                ] } },
+            ],
+        });
+        let read = members(&answer);
+        let shown: Vec<_> = read
+            .iter()
+            .map(|member| {
+                let artist = member.artist.as_ref().map(|id| id.as_str());
+                (member.who.id.as_str(), member.who.name.as_str(), artist)
+            })
+            .collect();
+
+        assert_eq!(
+            shown,
+            [
+                ("artist:1", "Fan", None),
+                ("artist:2", "Band", Some("2")),
+                ("artist:3", "@quiet", None),
+                ("artist:4", "Unclaimed", Some("4")),
+                ("artist:5", "Fan with songs", Some("5")),
+            ]
+        );
+        assert_eq!(read[0].who.avatar.as_deref(), Some("320"));
     }
 }
