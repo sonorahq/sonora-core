@@ -1371,6 +1371,11 @@ impl MusicApi for SubsonicClient {
                 None => {}
             }
         }
+        // a server may list the albums an artist only guests on as well
+        let own = |album: &Album| {
+            album.artist_refs.iter().all(|artist| artist.id.is_none())
+                || names(&album.artist_refs, artist_id)
+        };
         let songs: Vec<Vec<Track>> = stream::iter(releases.clone().into_iter().zip(found))
             .map(|(album, mut songs)| async move {
                 if album.track_count == 0 || songs.len() < album.track_count as usize {
@@ -1380,10 +1385,8 @@ impl MusicApi for SubsonicClient {
                         song.album_id.get_or_insert_with(|| album.id.clone());
                     }
                 }
-                // a server may list the albums an artist only guests on as well
-                if !album.artist_refs.iter().all(|artist| artist.id.is_none())
-                    && !names(&album.artist_refs, artist_id)
-                {
+                if !own(&album) {
+                    album.date_tracks(&mut songs);
                     songs.retain(|song| names(&song.artist_refs, artist_id));
                 }
                 anyhow::Ok(songs)
@@ -1392,6 +1395,7 @@ impl MusicApi for SubsonicClient {
             .try_collect()
             .await?;
         guested.extend(songs.into_iter().flatten());
+        let releases: Vec<Album> = releases.into_iter().filter(own).collect();
         let mut tracks = music::discography(guested, &releases);
         self.mark_subtitles(&mut tracks).await;
         Ok(tracks)

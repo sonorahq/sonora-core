@@ -49,7 +49,7 @@ use async_trait::async_trait;
 use jiff::fmt::temporal::DateTimeParser;
 
 pub use calendar::ReleaseDate;
-pub use discography::{artist_songs, credited, discography, with_favorites};
+pub use discography::{artist_songs, credited, discography, same_song, with_favorites};
 pub use features::{Feature, Features};
 pub use models::SearchPart;
 pub use models::{

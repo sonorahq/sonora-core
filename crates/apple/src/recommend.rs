@@ -353,6 +353,7 @@ async fn uploads(client: &AppleClient, artist_id: &str) -> Result<Vec<Release>> 
             for song in &mut songs {
                 credit(song, artist_id);
             }
+            file(&mut songs, &album.id);
             Ok(Release {
                 album,
                 songs,

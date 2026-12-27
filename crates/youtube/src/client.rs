@@ -200,7 +200,7 @@ impl YouTubeClient {
     }
 
     /// The songs of a release by an artist whose `known` songs are read already. Its music videos
-    /// are swapped for songs only when one of them is not among those, which saves a request.
+    /// play as those, and only when one is not among them are they swapped by a request.
     async fn release_songs(
         &self,
         release: &ItemId,
@@ -215,13 +215,19 @@ impl YouTubeClient {
             Err(error) if !is_block(&error) => self.api.album(release.as_str()).await?,
             answered => answered?,
         };
-        let videos = detail
-            .tracks
-            .iter()
-            .filter(|track| songs::plays_as_video(track));
-        let mut with = known.to_vec();
-        with.extend(videos.cloned().map(wire::track));
-        if music::artist_songs(with, artist_id).len() > known.len() {
+        let mut recordings: Vec<(usize, &Track)> = Vec::new();
+        let mut unknown = false;
+        for (place, track) in detail.tracks.iter().enumerate() {
+            if !songs::plays_as_video(track) {
+                continue;
+            }
+            let video = wire::track(track.clone());
+            match known.iter().find(|song| music::same_song(song, &video)) {
+                Some(song) => recordings.push((place, song)),
+                None => unknown |= !music::artist_songs(vec![video], artist_id).is_empty(),
+            }
+        }
+        if unknown {
             match self.take_audio(&mut detail).await {
                 Err(error) if is_block(&error) => return Err(error),
                 Err(error) => {
@@ -231,7 +237,13 @@ impl YouTubeClient {
                 Ok(()) => {}
             }
         }
-        let songs = wire::album_detail(detail).tracks;
+        let mut songs = wire::album_detail(detail).tracks;
+        for (place, recording) in recordings {
+            let song = &mut songs[place];
+            song.id = recording.id.clone();
+            song.duration = recording.duration;
+            song.playable = recording.playable;
+        }
         self.read_releases(artist_id)
             .songs
             .insert(release.clone(), songs.clone());

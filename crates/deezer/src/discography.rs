@@ -57,13 +57,15 @@ pub async fn every_song(client: &DeezerClient, artist_id: &str) -> Result<Vec<Tr
             album.release_type = kind;
         }
     }
-    let left_out: Vec<String> = kinds.keys().cloned().collect();
+    let mut left_out: Vec<String> = kinds.keys().cloned().collect();
+    left_out.sort();
 
     let (listed, others) = tokio::try_join!(
         listed_songs(client, artist_id, releases),
         songs_of(client, &left_out),
     )?;
-    for (id, release_type) in kinds {
+    for id in left_out {
+        let release_type = kinds[&id];
         let id = ItemId::provider(id);
         if let Some(song) = others
             .iter()
@@ -73,6 +75,7 @@ pub async fn every_song(client: &DeezerClient, artist_id: &str) -> Result<Vec<Tr
                 name: song.album.to_string(),
                 id,
                 release_type,
+                release_date: song.release_date,
                 ..Album::default()
             });
         }

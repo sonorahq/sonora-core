@@ -197,6 +197,12 @@ impl Kept {
     }
 }
 
+/// Whether two tracks are one song, by title, guests and length. Remaster labels make no other song.
+pub fn same_song(a: &Track, b: &Track) -> bool {
+    let (one, other) = (song_title(&a.name), song_title(&b.name));
+    without_guests(&one) == without_guests(&other) && Kept::of(a, one).is(&Kept::of(b, other))
+}
+
 /// The playable songs of `items`, each where it comes first.
 fn distinct<T>(items: Vec<T>, of: impl Fn(&T) -> &Track) -> Vec<T> {
     let mut kept: HashMap<String, Vec<Kept>> = HashMap::new();
