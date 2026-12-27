@@ -76,7 +76,7 @@ pub struct JellyfinClient {
     username: String,
     /// The whole `Authorization` header, token included.
     pub(crate) header: String,
-    covers: Covers,
+    pub(crate) covers: Covers,
     /// What this device last told the server it plays, shared by every clone.
     session: Session,
     /// The id this install signed in under, which names its session on the server.
@@ -101,7 +101,7 @@ pub(crate) struct Query(Vec<(&'static str, String)>);
 
 impl Query {
     /// Items of one kind, from anywhere in the user's libraries.
-    fn kind(kind: &str) -> Self {
+    pub(crate) fn kind(kind: &str) -> Self {
         Self(vec![
             ("IncludeItemTypes", kind.to_owned()),
             ("Recursive", "true".to_owned()),
@@ -122,7 +122,7 @@ impl Query {
         Self(vec![("Ids", ids.to_owned()), ("Fields", FIELDS.to_owned())])
     }
 
-    fn with(mut self, key: &'static str, value: impl Into<String>) -> Self {
+    pub(crate) fn with(mut self, key: &'static str, value: impl Into<String>) -> Self {
         self.0.retain(|(kept, _)| *kept != key);
         self.0.push((key, value.into()));
         self
@@ -132,15 +132,15 @@ impl Query {
         self.with("SortBy", by).with("SortOrder", "Ascending")
     }
 
-    fn newest(self, by: &str) -> Self {
+    pub(crate) fn newest(self, by: &str) -> Self {
         self.with("SortBy", by).with("SortOrder", "Descending")
     }
 
-    fn favorites(self) -> Self {
+    pub(crate) fn favorites(self) -> Self {
         self.with("Filters", "IsFavorite")
     }
 
-    fn limit(self, limit: usize) -> Self {
+    pub(crate) fn limit(self, limit: usize) -> Self {
         self.with("Limit", limit.to_string())
     }
 
@@ -442,7 +442,7 @@ impl JellyfinClient {
     }
 
     /// Sends a `GET` with the token and reads the json it answers with.
-    async fn get<T: DeserializeOwned>(&self, path: &str, query: &Query) -> Result<T> {
+    pub(crate) async fn get<T: DeserializeOwned>(&self, path: &str, query: &Query) -> Result<T> {
         let response = self
             .http
             .get(format!("{}{path}", self.server))
@@ -627,9 +627,10 @@ impl JellyfinClient {
         playlist.public = info.open_access;
         playlist.owned = editable && !shared;
         playlist.collaborative = editable && shared;
-        // Jellyfin has no user pages to link an owner to, so the owner is a name alone.
+        // Jellyfin names the owner of a playlist nowhere, so only the listener's own are credited.
         if playlist.owned {
             playlist.owner = self.username.clone();
+            playlist.owner_id = self.user_id.clone();
         }
         playlist
     }
@@ -722,7 +723,7 @@ impl JellyfinClient {
     /// The albums of `tracks`, once each and in the order their tracks come. Jellyfin marks an
     /// album played only once every track of it is, so the albums of the most played songs are
     /// what the user plays most.
-    async fn albums_of(&self, tracks: &[Track]) -> Vec<GenreItem> {
+    pub(crate) async fn albums_of(&self, tracks: &[Track]) -> Vec<Album> {
         let mut ids: Vec<&str> = Vec::new();
         for id in tracks
             .iter()
@@ -743,10 +744,21 @@ impl JellyfinClient {
             .into_iter()
             .map(|item| (item.id.clone(), self.covers.album(item)))
             .collect();
-        ids.into_iter()
-            .filter_map(|id| albums.remove(id))
-            .map(GenreItem::Album)
-            .collect()
+        ids.into_iter().filter_map(|id| albums.remove(id)).collect()
+    }
+
+    /// The songs the listener has played, `limit` of them from the top of the order `by`.
+    pub(crate) async fn heard(&self, by: &str, limit: usize) -> Result<Vec<Track>> {
+        let query = Query::kind("Audio")
+            .with("Filters", "IsPlayed")
+            .newest(by)
+            .limit(limit);
+        Ok(self
+            .list(query)
+            .await?
+            .into_iter()
+            .map(|item| self.covers.track(item))
+            .collect())
     }
 
     /// The newest albums in the library, by `GET /Items/Latest`.
@@ -962,19 +974,9 @@ impl MusicApi for JellyfinClient {
     }
 
     async fn recently_played(&self) -> Result<Vec<Track>> {
-        let found = self
-            .list(
-                Query::kind("Audio")
-                    .with("Filters", "IsPlayed")
-                    .newest("DatePlayed")
-                    .limit(RECENT),
-            )
+        self.heard("DatePlayed", RECENT)
             .await
-            .context("cannot load the recently played songs")?;
-        Ok(found
-            .into_iter()
-            .map(|item| self.covers.track(item))
-            .collect())
+            .context("cannot load the recently played songs")
     }
 
     async fn playlists(&self) -> Result<Vec<Playlist>> {
@@ -1315,18 +1317,8 @@ impl MusicApi for JellyfinClient {
                 .unwrap_or_default()
         };
         let (recent, frequent, random, latest, newest, favorites, playlists) = tokio::join!(
-            songs(
-                Query::kind("Audio")
-                    .with("Filters", "IsPlayed")
-                    .newest("DatePlayed")
-                    .limit(HOME_SHELF)
-            ),
-            songs(
-                Query::kind("Audio")
-                    .with("Filters", "IsPlayed")
-                    .newest("PlayCount")
-                    .limit(HOME_SONGS)
-            ),
+            self.heard("DatePlayed", HOME_SHELF),
+            self.heard("PlayCount", HOME_SONGS),
             songs(
                 Query::kind("Audio")
                     .with("SortBy", "Random")
@@ -1346,7 +1338,13 @@ impl MusicApi for JellyfinClient {
             ),
             self.playlists(),
         );
-        let most_played = self.albums_of(&frequent).await;
+        let (recent, frequent) = (recent.unwrap_or_default(), frequent.unwrap_or_default());
+        let most_played = self
+            .albums_of(&frequent)
+            .await
+            .into_iter()
+            .map(GenreItem::Album)
+            .collect();
         let mut picks: Vec<Track> = frequent.into_iter().take(HOME_SONGS / 2).collect();
         let mut seen: HashSet<Option<TrackId>> =
             picks.iter().map(|track| track.id.clone()).collect();
