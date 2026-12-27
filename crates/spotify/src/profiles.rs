@@ -2,9 +2,14 @@ use std::collections::{HashMap, HashSet};
 
 use crate::session::Session;
 use anyhow::{Context as _, Result};
+use async_trait::async_trait;
 
-use crate::{auth::sign_in_error, collection, wire};
-use music::{Contributor, ItemId, Playlist, UserDetail, UserProfile};
+use crate::{SpotifyClient, auth::sign_in_error, collection, wire};
+use music::features::Profiles;
+use music::{
+    Contributor, GenreItem, ItemId, Playlist, UserDetail, UserProfile, UserShelf, UserShelfKind,
+    escape,
+};
 use spotiffi::proto::extended_metadata::{ExtensionKind, IdentityProfile};
 use spotiffi::proto::user_profile_view::PublicPlaylist;
 
@@ -17,7 +22,27 @@ pub(super) fn username(uri: &str) -> &str {
     uri.strip_prefix(USER_PREFIX).unwrap_or(uri)
 }
 
-pub async fn profile(session: &Session, user_id: &str) -> Result<UserDetail> {
+#[async_trait]
+impl Profiles for SpotifyClient {
+    async fn user(&self, user_id: &str) -> Result<UserDetail> {
+        read(&self.session, user_id).await
+    }
+
+    async fn account(&self, user_id: &str) -> Result<Contributor> {
+        let id = username(user_id);
+        contributors(&self.session, HashSet::from([id.to_owned()]))
+            .await
+            .remove(id)
+            .with_context(|| format!("cannot read who {id} is"))
+    }
+
+    fn user_url(&self, user_id: &str) -> Option<String> {
+        let id = escape::component(username(user_id));
+        Some(format!("https://open.spotify.com/user/{id}"))
+    }
+}
+
+async fn read(session: &Session, user_id: &str) -> Result<UserDetail> {
     let id = username(user_id);
     let found = session
         .api()
@@ -32,16 +57,20 @@ pub async fn profile(session: &Session, user_id: &str) -> Result<UserDetail> {
         .collect();
 
     Ok(UserDetail {
-        name: if found.name.is_empty() {
-            id.to_owned()
-        } else {
-            found.name
+        who: Contributor {
+            name: match found.name.is_empty() {
+                true => id.to_owned(),
+                false => found.name,
+            },
+            avatar: (!found.image_url.is_empty()).then_some(found.image_url),
+            id: id.to_owned(),
         },
-        avatar: (!found.image_url.is_empty()).then_some(found.image_url),
         followers: found.followers_count,
         following: found.following_count,
-        playlists,
-        id: id.to_owned(),
+        shelves: UserShelf::of(UserShelfKind::Playlists, playlists, GenreItem::Playlist)
+            .into_iter()
+            .collect(),
+        ..UserDetail::default()
     })
 }
 

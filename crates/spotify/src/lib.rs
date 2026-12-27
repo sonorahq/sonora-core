@@ -27,9 +27,10 @@ use async_trait::async_trait;
 
 use crate::playback::Factory;
 use music::features::{
-    AccountPages, AiMarks, ArtistBios, CollectionRadio, DownloadGap, Downloads, EditorsPicks,
-    FolderEdits, IsrcLookup, Keeps, NewReleases, Pins, Playcounts, PlaylistCovers, PlaylistFolders,
-    PlaylistOrder, PlaylistVisibility, PublicService, Qualities, Radio, ServiceIds, SmartShuffle,
+    AiMarks, ArtistBios, CollectionRadio, DownloadGap, Downloads, EditorsPicks, FolderEdits,
+    IsrcLookup, Keeps, NewReleases, Pins, Playcounts, PlaylistCovers, PlaylistFolders,
+    PlaylistOrder, PlaylistVisibility, Profiles, PublicService, Qualities, Radio, ServiceIds,
+    SmartShuffle,
 };
 use music::{Features, MusicApi as _, MusicProvider, PlaybackFactory, ProviderSession, Shape};
 
@@ -106,7 +107,7 @@ impl SpotifyProvider {
             .with::<dyn FolderEdits>(client.clone())
             .with::<dyn IsrcLookup>(client.clone())
             .with::<dyn AiMarks>(marks)
-            .fact(AccountPages::Profiles)
+            .with::<dyn Profiles>(client.clone())
             .fact(Playcounts)
             .fact(Keeps)
             .fact(Downloads)

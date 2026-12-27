@@ -20,6 +20,7 @@ mod models;
 pub mod order;
 pub mod picture;
 pub mod potoken;
+mod profile;
 pub mod progress;
 mod redact;
 pub mod smart;
@@ -55,9 +56,9 @@ pub use models::{
     PinOutcome, PinTarget, PinTargetKind, Playlist, PlaylistDetail, PlaylistFolder, Plays,
     RadioStation, ReleaseType, RomanizedText, SavedArtist, ScanDepth, ScanReport, SectionLink,
     SkipSegment, Station, StationDraft, Track, TrackKey, TrackMeta, TrackNotes, TrackTags,
-    UpcomingRelease, UserDetail, UserProfile, Voice, WritingSystem, length, newest_first,
-    share_text,
+    UpcomingRelease, UserProfile, Voice, WritingSystem, length, newest_first, share_text,
 };
+pub use profile::{Circle, Follower, SHELF, UserDetail, UserShelf, UserShelfKind};
 pub use redact::redact;
 pub use smart::{
     Condition, FieldKind, Operand, OperandShape, Operator, Problem, Rule, RuleGroup, RuleProblem,
@@ -242,11 +243,9 @@ pub trait MusicApi: Send + Sync {
         true
     }
 
+    /// The signed-in account. On a provider with [`features::Profiles`] its id opens the
+    /// account's own page there.
     async fn profile(&self) -> Result<UserProfile>;
-
-    async fn user(&self, _user_id: &str) -> Result<UserDetail> {
-        anyhow::bail!("user profiles are not supported")
-    }
 
     /// How listeners took to the track `track_id`. A provider that counts nothing answers
     /// nothing known.

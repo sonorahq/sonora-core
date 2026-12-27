@@ -26,16 +26,6 @@ pub struct UserProfile {
     pub avatar: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct UserDetail {
-    pub id: String,
-    pub name: String,
-    pub avatar: Option<String>,
-    pub followers: Option<u64>,
-    pub following: Option<u64>,
-    pub playlists: Vec<Playlist>,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Contributor {

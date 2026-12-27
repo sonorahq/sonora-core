@@ -18,11 +18,11 @@ use crate::{
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, CoverSize, Credit,
     Filed, Genre, GenreDetail, HomeFeed, ItemId, OutlineEntry, Playlist, PlaylistDetail, RadioSeed,
-    SavedArtist, Track, UserDetail, UserProfile,
+    SavedArtist, Track, UserProfile,
 };
 
 pub struct SpotifyClient {
-    session: Session,
+    pub(super) session: Session,
     connect: Arc<Connect>,
 }
 
@@ -73,10 +73,6 @@ impl MusicApi for SpotifyClient {
 
     async fn profile(&self) -> Result<UserProfile> {
         Ok(profiles::own(&self.session).await)
-    }
-
-    async fn user(&self, user_id: &str) -> Result<UserDetail> {
-        profiles::profile(&self.session, user_id).await
     }
 
     async fn artist(&self, artist_id: &str) -> Result<Artist> {
