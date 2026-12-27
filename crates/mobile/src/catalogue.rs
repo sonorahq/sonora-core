@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use music::{ArtistCatalogue, Plays};
+use music::{ArtistCatalogue, Plays, editions};
 
 use crate::history::Log;
 use crate::home::HomeSink;
@@ -36,6 +36,7 @@ fn album_detail(accounts: &Accounts, slug: &str, detail: &music::AlbumDetail) ->
 fn album_more(accounts: &Accounts, slug: &str, more: &music::AlbumCatalogue) -> AlbumMore {
     let copier = accounts.copier(slug);
     AlbumMore {
+        versions: copier.albums(&more.versions),
         also_like: copier.albums(&more.also_like),
         similar: copier.artists(&more.similar),
     }
@@ -76,9 +77,10 @@ fn artist_more(
     ArtistMore {
         top_tracks: copier.tracks(&popular),
         albums: copier.albums(&own.albums),
-        appears_on: copier.albums(&own.appears_on),
+        appears_on: copier.albums(&editions::distinct(own.appears_on.clone())),
         playlists: copier.playlists(&own.playlists),
         similar,
+        releases: None,
     }
 }
 
@@ -313,7 +315,8 @@ impl Sonora {
     }
 
     /// The whole discography of an artist and who is like them. The providers name similar
-    /// artists on an album, so `album_id`, one of the artist's own, is what they are asked by.
+    /// artists on an album, so `album_id`, one of the artist's own, is what they are asked by. The
+    /// releases as the page lists them come through `sink` alone, always once.
     pub async fn artist_more(
         &self,
         provider: String,
@@ -334,11 +337,25 @@ impl Sonora {
                     sink.more(artist_more(&accounts, &provider, &id, &batch, Vec::new()));
                 }
             };
-            let whole = catalog.pages.artist_catalogue(&id, &known, preview);
+            // Who is like the artist can take longer, and the releases do not wait for it.
+            let whole = async {
+                let own = catalog
+                    .pages
+                    .artist_catalogue(&id, &known, preview)
+                    .await
+                    .inspect_err(|error| log::warn!("artist: no catalogue: {error:#}"))
+                    .unwrap_or_default();
+                let releases = opened
+                    .open_releases(&accounts, &provider, &signed, &id)
+                    .await
+                    .inspect_err(|error| log::warn!("artist: no releases: {error:#}"));
+                sink.more(ArtistMore {
+                    releases: Some(releases.unwrap_or_default()),
+                    ..artist_more(&accounts, &provider, &id, &own, Vec::new())
+                });
+                own
+            };
             let (own, similar, ()) = futures::join!(whole, similar, shown);
-            let own = own
-                .inspect_err(|error| log::warn!("artist: no catalogue: {error:#}"))
-                .unwrap_or_default();
             let similar = similar
                 .inspect_err(|error| log::warn!("artist: nobody similar: {error:#}"))
                 .unwrap_or_default();

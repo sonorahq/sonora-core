@@ -67,6 +67,9 @@ pub struct Album {
     /// Zero when the provider does not say.
     pub year: i32,
     pub track_count: u32,
+    /// Whether the service marks it as explicit.
+    #[uniffi(default = false)]
+    pub explicit: bool,
     /// Who holds the recording, as the line under an album's songs says it.
     pub rights: Option<String>,
 }
@@ -228,10 +231,12 @@ pub struct ArtistDetail {
     pub albums: Vec<Album>,
 }
 
-/// What follows an album's songs: its artist's other releases and the artists listeners of it
-/// also play.
+/// What follows an album's songs: its other versions, its artist's other releases and the artists
+/// listeners of it also play.
 #[derive(Clone, Debug, Default, PartialEq, uniffi::Record)]
 pub struct AlbumMore {
+    /// Such as a deluxe edition or a remaster, plainest first.
+    pub versions: Vec<Album>,
     pub also_like: Vec<Album>,
     pub similar: Vec<ArtistCard>,
 }
@@ -245,6 +250,9 @@ pub struct ArtistMore {
     /// The playlists the artist put together.
     pub playlists: Vec<Playlist>,
     pub similar: Vec<ArtistCard>,
+    /// The releases as the lists of the page show them. Only one part has them, which comes as
+    /// soon as the whole discography is in.
+    pub releases: Option<ReleasePage>,
 }
 
 /// An album's page as far as it was read before.
@@ -261,7 +269,7 @@ pub struct KeptArtist {
     pub detail: ArtistDetail,
     /// What follows the overview, where that was read too.
     pub more: Option<ArtistMore>,
-    /// The releases, on a service that hands them out by the page.
+    /// The releases as the lists of the page show them, where those were read.
     pub releases: Option<ReleasePage>,
 }
 
@@ -380,7 +388,7 @@ impl Copier<'_> {
             },
             year: album.year,
             track_count: album.track_count,
-
+            explicit: album.explicit,
             rights: rights(album),
         }
     }
