@@ -13,7 +13,7 @@ const PART: &str = "playlist-pages";
 #[derive(Clone)]
 pub struct PlaylistPages {
     cache: storage::Cache,
-    provider: &'static str,
+    provider: String,
 }
 
 /// What a library row said about a playlist when its page was kept. A page whose stamp still
@@ -48,8 +48,11 @@ impl Stamp {
 }
 
 impl PlaylistPages {
-    pub fn new(cache: storage::Cache, provider: &'static str) -> Self {
-        Self { cache, provider }
+    pub fn new(cache: storage::Cache, provider: impl Into<String>) -> Self {
+        Self {
+            cache,
+            provider: provider.into(),
+        }
     }
 
     /// The kept page of a playlist, or `None` when there is none or it no longer parses.
@@ -106,6 +109,21 @@ impl PlaylistPages {
         }
     }
 
+    /// Drops the kept page of a playlist whose rows changed without anyone reading them again.
+    pub fn remove(&self, id: &ItemId) {
+        if let Err(error) = self.cache.remove(&self.key(id)) {
+            log::warn!("catalog: cannot drop a kept playlist: {error:#}");
+        }
+    }
+
+    /// Drops every kept page of the provider.
+    pub fn clear(&self) {
+        let pages = format!("{}/{PART}/", self.provider);
+        if let Err(error) = self.cache.forget(&pages) {
+            log::warn!("catalog: cannot drop the kept playlists: {error:#}");
+        }
+    }
+
     fn key(&self, id: &ItemId) -> String {
         format!("{}/{PART}/{}", self.provider, id.as_str())
     }
@@ -145,5 +163,10 @@ mod tests {
             pages.stamps(&[id, ItemId::provider("p.2")]),
             vec![Some(Stamp::of(&newer)), None]
         );
+        pages.remove(&newer.id);
+        assert!(pages.read(&newer.id).is_none());
+        pages.keep(Stamp::of(&newer), &newer, &[], 30);
+        pages.clear();
+        assert!(pages.read(&newer.id).is_none());
     }
 }

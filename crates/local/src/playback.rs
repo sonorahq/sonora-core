@@ -6,7 +6,7 @@
 //!
 //! Internet radio stations play through this engine too, whatever the provider, since they
 //! belong to no account. A station id carries the address of its stream, which
-//! [`sound::radio`] tunes in to.
+//! [`music::stations`] tunes in to.
 
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
@@ -17,10 +17,10 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
 use engine::{self, Fetch, Loudness};
-use music::{Ask, Encoding, PlaybackFactory, TrackId};
+use music::{Ask, Encoding, PlaybackFactory, TrackId, stations};
 use rodio::Source as _;
 use sound::decode::{self, Decoded, Media};
-use sound::radio::{self, Tuned};
+use sound::radio::Tuned;
 
 use super::{tags, wire};
 
@@ -29,6 +29,8 @@ use super::{tags, wire};
 #[derive(Clone)]
 pub struct Loaded {
     length: Option<Duration>,
+    /// Whether `length` was counted frame by frame because the file does not say it.
+    counted: bool,
     loudness: Option<Loudness>,
     encoding: Option<Encoding>,
     tuned: Option<Tuned>,
@@ -61,10 +63,11 @@ impl Fetch for Local {
         let path = match id {
             TrackId::Local(path) => path.clone(),
             TrackId::Station(address) => {
-                let tuned = radio::tune(address).await?;
+                let tuned = stations::tune(address).await?;
                 log::debug!("playback: tuned in to a radio station");
                 return Ok(Loaded {
                     length: None,
+                    counted: false,
                     loudness: None,
                     encoding: None,
                     tuned: Some(tuned),
@@ -74,10 +77,12 @@ impl Fetch for Local {
             TrackId::Provider(_) => bail!("the local engine plays only files and stations"),
         };
         tokio::task::spawn_blocking(move || {
-            let decoder = decode(&path)?;
+            let counted = counted_length(&path);
+            let decoder = decode(&path, counted.is_some())?;
             let tagged = tags::tagged(&path);
             Ok(Loaded {
-                length: decoder.total_duration(),
+                length: counted.or_else(|| decoder.total_duration()),
+                counted: counted.is_some(),
                 loudness: tagged.as_ref().and_then(tags::loudness),
                 encoding: tagged.as_ref().and_then(tags::encoding),
                 tuned: None,
@@ -119,12 +124,12 @@ impl Fetch for Local {
                 .ok();
         }
         let path = id.local()?;
-        let loaded = loaded
+        let opened = loaded
             .decoder
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        let mut decoder = match loaded.map_or_else(|| decode(path), Ok) {
+        let mut decoder = match opened.map_or_else(|| decode(path, loaded.counted), Ok) {
             Ok(decoder) => decoder,
             Err(error) => {
                 log::warn!("playback: cannot decode the local track {id}: {error:#}");
@@ -164,15 +169,23 @@ impl Seek for Audio {
     }
 }
 
+/// `wire::counted_length` past the tag in front of the audio.
+fn counted_length(path: &Path) -> Option<Duration> {
+    let mut file = File::open(path).ok()?;
+    let skip = wire::id3v2_end_in(&mut file, path);
+    wire::counted_length(file, skip)
+}
+
 /// Opens a local file and builds its decoder, reading the tag in front of the audio and the
-/// first frame through the same open file.
-fn decode(path: &Path) -> Result<Decoder> {
+/// first frame through the same open file. A file whose length had to be `counted` is opened
+/// without its size, since the decoder would guess a length from it and cut the song off there.
+fn decode(path: &Path, counted: bool) -> Result<Decoder> {
     let mut file =
         std::fs::File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let length = file.metadata().ok().map(|meta| meta.len());
 
-    let skip = wire::id3v2_end_in(&mut file, path);
-    let gapless = !wire::has_lying_xing_frame_count(&mut file, skip);
+    let tag = wire::id3v2_end_in(&mut file, path);
+    let skip = wire::decodable_from(&mut file, tag);
     file.seek(SeekFrom::Start(skip))
         .with_context(|| format!("cannot read {}", path.display()))?;
     let reader = BufReader::new(Audio { file, skip });
@@ -180,10 +193,69 @@ fn decode(path: &Path) -> Result<Decoder> {
     let mut builder = decode::builder()
         .with_data(Media::new(reader))
         .with_seekable(true)
-        .with_gapless(gapless);
+        .with_gapless(true);
 
-    if let Some(length) = length {
+    if let Some(length) = length.filter(|_| !counted) {
         builder = builder.with_byte_len(length.saturating_sub(skip));
     }
     builder.build().context("cannot decode audio")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `count` silent MP3 frames of 1152 samples at 44.1 kHz, with the bitrate `index` names and
+    /// the length that gives them.
+    fn frames(index: u8, length: usize, count: usize) -> Vec<u8> {
+        let mut frame = vec![0; length];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, index << 4, 0]);
+        frame.repeat(count)
+    }
+
+    /// Nothing in such a file says how long it is, and its first frames promise far less than it
+    /// holds. The song was cut off where that guess put its end.
+    #[tokio::test]
+    async fn a_vbr_mp3_without_a_header_plays_to_its_end() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("song.mp3");
+        let (loud, quiet) = (frames(14, 1044, 40), frames(1, 104, 2000));
+        std::fs::write(&path, [loud, quiet].concat()).unwrap();
+
+        let id = TrackId::Local(path);
+        let loaded = Local.load(&id, Ask::default()).await.unwrap();
+        let samples = 2040 * 1152;
+        let length = loaded.length.unwrap().as_secs_f64();
+        assert!((length - f64::from(samples) / 44_100.).abs() < 0.001);
+
+        // the first open plays from the decoder of the load, the second from one of its own
+        for _ in 0..2 {
+            let mut song = Local.open(&id, &loaded, Duration::ZERO).unwrap();
+            let heard = song.take(samples as usize * 4, 1., Vec::new()).len();
+            assert_eq!(heard, samples as usize * 2);
+        }
+    }
+
+    /// A Xing frame can say the song holds no frames at all. Every seek then went to the start,
+    /// while the position moved on as if it had landed.
+    #[tokio::test]
+    async fn a_seek_past_a_xing_frame_that_counts_nothing_lands() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("song.mp3");
+        let mut xing = frames(9, 417, 1);
+        xing[36..44].copy_from_slice(b"Xing\0\0\0\x01");
+        std::fs::write(&path, [xing, frames(9, 417, 1000)].concat()).unwrap();
+
+        let id = TrackId::Local(path);
+        let loaded = Local.load(&id, Ask::default()).await.unwrap();
+        let mut song = Local
+            .open(
+                &id,
+                &loaded,
+                Duration::from_secs_f64(900. * 1152. / 44_100.),
+            )
+            .unwrap();
+        let left = song.take(1000 * 1152 * 2, 1., Vec::new()).len() / 2;
+        assert!(left.abs_diff(100 * 1152) < 1152, "{left} samples left");
+    }
 }

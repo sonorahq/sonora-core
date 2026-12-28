@@ -16,16 +16,17 @@ use base64::engine::general_purpose::STANDARD;
 use futures::{StreamExt as _, TryStreamExt as _};
 use jiff::civil::Date;
 use music::cover::{self, CoverLimits};
+use music::editions;
 use music::features::{
     CollectionRadio, CommentLikes, CommentWriting, Comments, NewReleases, PlaylistCovers,
     PlaylistOrder, PlaylistVisibility, Radio, Reposts, ServerShares, Waveforms,
 };
 use music::{
-    Album, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Comment, Contributor, CoverSize,
-    Credit, Engagement, Fans, Feed, Found, Genre, GenreDetail, GenreItem, GenreSection, HomeFeed,
-    MediaKind, Mixed, MusicApi, Page, Pages, PlayedFrom, Playlist, PlaylistDetail, Plays,
-    RadioSeed, ReleaseDate, SavedArtist, SearchPart, Track, TrackId, TrackNotes, UserProfile,
-    order,
+    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Comment,
+    Contributor, CoverSize, Credit, Engagement, Fans, Feed, Found, Genre, GenreDetail, GenreItem,
+    GenreSection, HomeFeed, ItemId, MediaKind, Mixed, MusicApi, Page, Pages, PlayedFrom, Playlist,
+    PlaylistDetail, Plays, RadioSeed, ReleaseDate, SUGGESTIONS, SavedArtist, SearchPart, Track,
+    TrackId, TrackNotes, UserProfile, order,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -38,7 +39,7 @@ use crate::wire::{self, SYSTEM};
 const BATCH: usize = 50;
 
 /// How many requests a fan-out keeps in flight at once.
-const FAN: usize = 4;
+pub(crate) const FAN: usize = 4;
 
 /// How many rows a search asks for of each kind.
 const SEARCH: &str = "50";
@@ -65,6 +66,10 @@ const TOP: usize = 10;
 
 /// How many releases an artist page opens with, before its catalogue reads the rest.
 const RELEASES: &str = "24";
+
+/// How many of an artist's sets the shelves of an album page are picked from, the most one request
+/// answers.
+const BESIDE: usize = 200;
 
 /// How many playlists a genre page lists beside the genre's chart.
 const GENRE_PLAYLISTS: &str = "20";
@@ -333,16 +338,68 @@ impl MusicApi for SoundCloudClient {
     /// The artist's popular tracks, then every other track they uploaded, newest first.
     async fn artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
         let id = numeric(artist_id)?;
-        let (popular, uploaded) = (
-            format!("users/{id}/toptracks"),
-            format!("users/{id}/tracks"),
-        );
-        let (top, uploads) =
-            futures::try_join!(self.get(&popular, &[]), self.all(&uploaded, &[], tracks))
-                .context("cannot load the artist's tracks")?;
-        let mut songs = tracks(&top);
-        songs.extend(uploads);
-        Ok(music::artist_songs(songs, id))
+        Ok(music::artist_songs(self.uploads(id).await?, id))
+    }
+
+    /// The songs of the artist's sets in their order and the uploads that are on none. A set can
+    /// hold songs the uploads lack, kept off the profile or uploaded by a label or a guest. A song
+    /// of somebody else joins only when it credits the artist, since a mixtape or a label's best of
+    /// is a set of other artists' songs.
+    async fn all_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
+        let id = numeric(artist_id)?;
+        let path = format!("users/{id}/albums");
+        let sets = async {
+            self.all(&path, &[], |page| wire::rows(page).to_vec())
+                .await
+                .context("cannot load the artist's sets")
+        };
+        let (mut songs, sets) = futures::try_join!(self.uploads(id), sets)?;
+        let uploads: HashMap<String, Track> = songs
+            .iter()
+            .filter_map(|track| Some((track.provider_id()?.to_owned(), track.clone())))
+            .collect();
+        let mut asked = HashSet::new();
+        let stubs: Vec<String> = sets
+            .iter()
+            .flat_map(|set| wire::rows(&set["tracks"]))
+            .filter(|row| wire::stub(row) && wire::playable(row))
+            .filter_map(|row| wire::id(&row["id"]))
+            .filter(|id| !uploads.contains_key(id) && asked.insert(id.clone()))
+            .collect();
+        let read = self.raw_tracks(&stubs).await?;
+        let read: HashMap<String, &Value> = read
+            .iter()
+            .flat_map(wire::rows)
+            .filter_map(|row| Some((wire::id(&row["id"])?, row)))
+            .collect();
+
+        let albums = music::newest_first(releases(&sets));
+        for album in &albums {
+            let set = sets
+                .iter()
+                .find(|set| wire::id(&set["id"]).as_deref() == Some(album.id.as_str()));
+            let Some(set) = set else { continue };
+            for (number, row) in (1..).zip(wire::rows(&set["tracks"])) {
+                let Some(id) = wire::id(&row["id"]) else {
+                    continue;
+                };
+                let song = uploads.get(&id).cloned().or_else(|| {
+                    let row = match wire::stub(row) {
+                        true => read.get(&id)?,
+                        false => row,
+                    };
+                    wire::set_song(row, &set["user"])
+                });
+                songs.extend(song.map(|song| Track {
+                    album: album.name.as_str().into(),
+                    album_id: Some(album.id.clone()),
+                    album_artist: album.artists.as_str().into(),
+                    track_number: number,
+                    ..song
+                }));
+            }
+        }
+        Ok(music::discography(music::credited(songs, id), &albums))
     }
 
     async fn artist_profile(&self, artist_id: &str) -> Result<ArtistProfile> {
@@ -585,29 +642,16 @@ impl MusicApi for SoundCloudClient {
         .context("cannot load the followed artists")
     }
 
-    /// Follows with the signature the web player puts on a follow. Unfollowing takes none.
     async fn set_artist_saved(&self, artist_id: &str, saved: bool) -> Result<()> {
-        let id = numeric(artist_id)?;
-        let path = format!("me/followings/{id}");
-        let done = match saved {
-            true => {
-                let signature = follow_signature(self.user(), id, &self.client_id().await);
-                self.send(
-                    Method::POST,
-                    &path,
-                    &[("signature", signature.as_str())],
-                    None,
-                )
-                .await
-            }
-            false => self.send(Method::DELETE, &path, &[], None).await,
-        };
-        done.context("cannot change the follow")?;
-        Ok(())
+        self.follow(artist_id, saved).await
     }
 
     async fn album(&self, album_id: &str) -> Result<AlbumDetail> {
+        let pointer = album_id.strip_prefix(wire::TRACK_ALBUM);
         let album_id = self.release(album_id).await?;
+        if let Some(track) = pointer {
+            self.note_release(track, &album_id);
+        }
         if let Some(track) = album_id.strip_prefix(wire::TRACK_RELEASE) {
             return self.single(track).await;
         }
@@ -640,12 +684,38 @@ impl MusicApi for SoundCloudClient {
                 track.cover = cover.clone();
             }
         }
+        album.explicit |= tracks.iter().any(|track| track.explicit);
         album.date_tracks(&mut tracks);
         Ok(AlbumDetail {
             album,
             tracks,
             release_at: None,
         })
+    }
+
+    /// The uploader's other sets, read in one request. DataDome answers a burst with a captcha,
+    /// so singles uploaded outside any set, which take a listing of their own, are left out.
+    async fn album_catalogue(
+        &self,
+        album_id: &str,
+        artist_id: Option<&str>,
+    ) -> Result<AlbumCatalogue> {
+        let Some(artist_id) = artist_id else {
+            return Ok(AlbumCatalogue::default());
+        };
+        let noted = album_id
+            .strip_prefix(wire::TRACK_ALBUM)
+            .and_then(|track| self.release_of(track));
+        let own = match noted {
+            Some(release) => release,
+            None => self.release(album_id).await?,
+        };
+        let path = format!("users/{}/albums", numeric(artist_id)?);
+        let sets = self
+            .first(&path, BESIDE, |page| wire::rows(page).to_vec())
+            .await
+            .context("cannot load more from the artist")?;
+        Ok(beside(&sets, &ItemId::provider(own)))
     }
 
     async fn album_tracks(&self, album_id: &str) -> Result<Vec<Track>> {
@@ -1188,6 +1258,21 @@ impl PlaylistVisibility for SoundCloudClient {
 }
 
 impl SoundCloudClient {
+    /// The popular tracks of the artist `id`, then all their uploads, newest first, with the
+    /// popular ones in there again.
+    async fn uploads(&self, id: &str) -> Result<Vec<Track>> {
+        let (popular, uploaded) = (
+            format!("users/{id}/toptracks"),
+            format!("users/{id}/tracks"),
+        );
+        let (top, uploads) =
+            futures::try_join!(self.get(&popular, &[]), self.all(&uploaded, &[], tracks))
+                .context("cannot load the artist's tracks")?;
+        let mut songs = tracks(&top);
+        songs.extend(uploads);
+        Ok(songs)
+    }
+
     /// The tracks the artist `id` uploaded on their own, newest first, as singles a page at a
     /// time. A song one of their sets holds is released there already and stays out, uploaded
     /// again apart from it too, and a page with nothing left in it reads on, so every page that
@@ -1311,8 +1396,8 @@ impl SoundCloudClient {
         })
     }
 
-    /// Tracks by id, the ones this session already read from memory and the rest `BATCH` to a
-    /// request and `FAN` requests at once. An id SoundCloud no longer serves is left out.
+    /// Tracks by id, the ones this session already read from memory and the rest from SoundCloud. An
+    /// id SoundCloud no longer serves is left out.
     async fn batch(&self, ids: &[String]) -> Result<HashMap<String, Track>> {
         let mut seen = HashSet::new();
         let unique: Vec<&String> = ids.iter().filter(|id| seen.insert(*id)).collect();
@@ -1324,22 +1409,7 @@ impl SoundCloudClient {
         if missing.is_empty() {
             return Ok(found);
         }
-        let joined: Vec<String> = missing
-            .chunks(BATCH)
-            .map(|chunk| {
-                chunk
-                    .iter()
-                    .map(|id| id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            })
-            .collect();
-        let answers: Vec<Value> = futures::stream::iter(joined)
-            .map(|ids| async move { self.get("tracks", &[("ids", ids.as_str())]).await })
-            .buffer_unordered(FAN)
-            .try_collect()
-            .await
-            .context("cannot load the tracks")?;
+        let answers = self.raw_tracks(&missing).await?;
         let read: HashMap<String, Track> = answers
             .iter()
             .flat_map(wire::rows)
@@ -1349,6 +1419,24 @@ impl SoundCloudClient {
         self.remember(&read);
         found.extend(read);
         Ok(found)
+    }
+
+    /// The answers for the tracks `ids`, `BATCH` to a request and `FAN` requests at once, in the
+    /// order of the ids.
+    async fn raw_tracks(&self, ids: &[impl AsRef<str>]) -> Result<Vec<Value>> {
+        let joined: Vec<String> = ids
+            .chunks(BATCH)
+            .map(|chunk| {
+                let ids: Vec<&str> = chunk.iter().map(AsRef::as_ref).collect();
+                ids.join(",")
+            })
+            .collect();
+        futures::stream::iter(joined)
+            .map(|ids| async move { self.get("tracks", &[("ids", ids.as_str())]).await })
+            .buffered(FAN)
+            .try_collect()
+            .await
+            .context("cannot load the tracks")
     }
 
     /// A set's tracks in its order, the stubs past its first few rows filled in from a batch.
@@ -1423,6 +1511,28 @@ impl SoundCloudClient {
             wire::rows(page).iter().filter_map(wire::id).collect()
         })
         .await
+    }
+
+    /// Follows a user, or stops following them. A follow carries the signature the web player
+    /// puts on it and an unfollow takes none.
+    pub(crate) async fn follow(&self, user_id: &str, followed: bool) -> Result<()> {
+        let id = numeric(user_id)?;
+        let path = format!("me/followings/{id}");
+        let done = match followed {
+            true => {
+                let signature = follow_signature(self.user(), id, &self.client_id().await);
+                self.send(
+                    Method::POST,
+                    &path,
+                    &[("signature", signature.as_str())],
+                    None,
+                )
+                .await
+            }
+            false => self.send(Method::DELETE, &path, &[], None).await,
+        };
+        done.context("cannot change the follow")?;
+        Ok(())
     }
 
     /// Likes or unlikes on the listener's behalf. `kind` is the listing the like goes into:
@@ -1572,27 +1682,47 @@ fn albums(page: &Value) -> Vec<Album> {
 /// An artist's sets as releases, less a set that shares its title with another and whose songs
 /// the others hold all of, as a bonus disc filed under the album's own name is.
 fn releases(sets: &[Value]) -> Vec<Album> {
-    let songs = |set: &Value| -> Vec<String> {
+    let songs = |set: &Value| -> HashSet<String> {
         wire::rows(&set["tracks"])
             .iter()
             .filter_map(|track| wire::id(&track["id"]))
             .collect()
     };
-    let title = |set: &Value| wire::text(set, "title").map(wire::plain);
+    let held: Vec<(Option<String>, HashSet<String>)> = sets
+        .iter()
+        .map(|set| {
+            let title = wire::text(set, "title").map(wire::plain);
+            (title, songs(set))
+        })
+        .collect();
+    // how many of the sets still kept go by each title, and how many hold each song
+    let mut titles: HashMap<&str, usize> = HashMap::new();
+    let mut holders: HashMap<&str, usize> = HashMap::new();
+    for (title, songs) in &held {
+        if let Some(title) = title {
+            *titles.entry(title).or_default() += 1;
+        }
+        for song in songs {
+            *holders.entry(song).or_default() += 1;
+        }
+    }
     let mut kept = vec![true; sets.len()];
-    for (at, set) in sets.iter().enumerate() {
-        let others = || {
-            sets.iter()
-                .enumerate()
-                .filter(|(other, _)| *other != at && kept[*other])
-                .map(|(_, other)| other)
-        };
-        let named = title(set);
-        let twin = named.is_some() && others().any(|other| title(other) == named);
-        let held: HashSet<String> = others().flat_map(songs).collect();
-        let mine = songs(set);
-        if twin && !mine.is_empty() && mine.iter().all(|song| held.contains(song)) {
-            kept[at] = false;
+    for (at, (title, songs)) in held.iter().enumerate() {
+        let twin = title
+            .as_deref()
+            .is_some_and(|title| titles.get(title).is_some_and(|sets| *sets > 1));
+        let elsewhere = |song: &String| holders.get(song.as_str()).is_some_and(|sets| *sets > 1);
+        if !twin || songs.is_empty() || !songs.iter().all(elsewhere) {
+            continue;
+        }
+        kept[at] = false;
+        if let Some(sets) = title.as_deref().and_then(|title| titles.get_mut(title)) {
+            *sets -= 1;
+        }
+        for song in songs {
+            if let Some(sets) = holders.get_mut(song.as_str()) {
+                *sets -= 1;
+            }
         }
     }
     sets.iter()
@@ -1600,6 +1730,31 @@ fn releases(sets: &[Value]) -> Vec<Album> {
         .filter(|(_, kept)| *kept)
         .filter_map(|(set, _)| wire::album(set))
         .collect()
+}
+
+/// The shelves of the page of the release `own`, out of its uploader's sets.
+fn beside(sets: &[Value], own: &ItemId) -> AlbumCatalogue {
+    let mut listing = music::newest_first(releases(sets));
+    if !listing.iter().any(|album| album.id == *own) {
+        // a set left out as part of another still has a page, and that other is its version
+        listing.extend(
+            sets.iter()
+                .filter_map(wire::album)
+                .find(|album| album.id == *own),
+        );
+    }
+    let versions = editions::versions(&listing, own);
+    let also_like = editions::distinct(listing)
+        .into_iter()
+        .filter(|album| album.id != *own)
+        .filter(|album| !versions.iter().any(|version| version.id == album.id))
+        .take(SUGGESTIONS)
+        .collect();
+    AlbumCatalogue {
+        versions,
+        also_like,
+        similar: Vec::new(),
+    }
 }
 
 /// The urn of a selection or an item.
@@ -1621,7 +1776,7 @@ fn card_id(item: &GenreItem) -> String {
 
 /// The numeric id of a track, user or playlist, also out of its urn, as in
 /// `soundcloud:tracks:1`. The urn of one of SoundCloud's own playlists names no such id.
-fn numeric(id: &str) -> Result<&str> {
+pub(crate) fn numeric(id: &str) -> Result<&str> {
     let tail = match id.strip_prefix("soundcloud:") {
         Some(urn) => urn.split_once(':').map_or(urn, |(_, tail)| tail),
         None => id,
@@ -1663,4 +1818,56 @@ fn follow_signature(me: &str, artist: &str, client_id: &str) -> String {
         ((hash >> 1) + ((hash & 1) << 23) + u32::from(byte)) & 0x00FF_FFFF
     });
     format!("{FOLLOW_VERSION}:{hash:x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(id: u64, title: &str, released: &str, songs: &[u64]) -> Value {
+        let tracks: Vec<Value> = songs.iter().map(|id| json!({ "id": id })).collect();
+        json!({
+            "id": id, "title": title, "is_album": true, "set_type": "album",
+            "release_date": released, "track_count": songs.len(), "tracks": tracks,
+            "user": { "id": 7, "username": "Artist" },
+        })
+    }
+
+    fn names(albums: &[Album]) -> Vec<&str> {
+        albums.iter().map(|album| album.name.as_str()).collect()
+    }
+
+    #[test]
+    fn an_album_page_parts_its_versions_from_the_uploaders_other_sets() {
+        let mut sets = vec![
+            set(1, "Night", "2020-01-01T00:00:00Z", &[1, 2]),
+            set(2, "Night (Deluxe)", "2021-01-01T00:00:00Z", &[1, 2, 3]),
+            set(3, "Day", "2022-01-01T00:00:00Z", &[4, 5]),
+            set(4, "Day (Slowed)", "2023-01-01T00:00:00Z", &[6, 7]),
+        ];
+        let page = beside(&sets, &ItemId::provider("2"));
+        assert_eq!(names(&page.versions), ["Night"]);
+        assert_eq!(names(&page.also_like), ["Day"]);
+
+        // a single uploaded outside any set is in no listing of sets
+        let page = beside(&sets, &ItemId::provider("soundcloud:tracks:9"));
+        assert!(page.versions.is_empty());
+        assert_eq!(names(&page.also_like), ["Day", "Night"]);
+
+        // a bonus disc filed under the album's name stays out of listings but has a page
+        sets[1] = set(5, "Night", "2020-01-01T00:00:00Z", &[2]);
+        let page = beside(&sets, &ItemId::provider("5"));
+        assert_eq!(names(&page.versions), ["Night"]);
+        assert_eq!(names(&page.also_like), ["Day"]);
+    }
+
+    #[test]
+    fn a_set_is_explicit_by_a_song_it_lists_in_full() {
+        let mut release = set(1, "Night", "2020-01-01T00:00:00Z", &[1, 2]);
+        assert!(!wire::album(&release).unwrap().explicit);
+        release["tracks"][0] = json!({
+            "id": 1, "title": "Song", "publisher_metadata": { "explicit": true },
+        });
+        assert!(wire::album(&release).unwrap().explicit);
+    }
 }

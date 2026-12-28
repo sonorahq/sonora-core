@@ -7,6 +7,7 @@
 //! and the loop that drains it are compiled here, whoever opened them.
 
 use std::io::{self, IoSliceMut, Read, Seek, SeekFrom};
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use rodio::Source;
@@ -21,6 +22,13 @@ use symphonia::core::codecs::audio::well_known::{
 use crate::aac::Aac;
 use crate::audio::Trimmed;
 use crate::opus::Opus;
+
+/// The sample rates that play. The resampler takes memory by the ratio between a track's rate and the
+/// device's, and a header can claim one sample a second.
+const RATES: RangeInclusive<u32> = 2_000..=768_000;
+
+/// The most channels that play, more than any surround layout has.
+const MOST_CHANNELS: u16 = 32;
 
 /// A provider's reader, put behind one type so the decoder over it is the same type for every
 /// provider. Every read and seek goes straight through to the reader.
@@ -169,6 +177,11 @@ impl Decoded {
         }
     }
 
+    /// Whether the format the file claims is one that can be played at all.
+    pub fn is_playable(&self) -> bool {
+        RATES.contains(&self.sample_rate()) && self.channels() <= MOST_CHANNELS
+    }
+
     pub fn try_seek(&mut self, position: Duration) -> Result<(), SeekError> {
         match &mut self.inner {
             Inner::Whole(decoder) => decoder.try_seek(position),
@@ -212,5 +225,35 @@ mod tests {
         let mut pcm = AudioCodecParameters::new();
         pcm.for_codec(CODEC_ID_PCM_S24LE).with_bits_per_sample(24);
         assert_eq!(Codec::of(&pcm), Some(Codec::Pcm { depth: 24 }));
+    }
+
+    /// A header that claims one sample a second made the resampler ask for gigabytes, which ends the
+    /// app.
+    #[test]
+    fn a_file_that_claims_an_absurd_rate_is_not_playable() {
+        let playable = |rate: u32| {
+            let samples = [0u8; 4_000];
+            let mut file = Vec::new();
+            file.extend_from_slice(b"RIFF");
+            file.extend_from_slice(&(36 + samples.len() as u32).to_le_bytes());
+            file.extend_from_slice(b"WAVEfmt ");
+            file.extend_from_slice(&16u32.to_le_bytes());
+            file.extend_from_slice(&1u16.to_le_bytes());
+            file.extend_from_slice(&1u16.to_le_bytes());
+            file.extend_from_slice(&rate.to_le_bytes());
+            file.extend_from_slice(&rate.saturating_mul(2).to_le_bytes());
+            file.extend_from_slice(&2u16.to_le_bytes());
+            file.extend_from_slice(&16u16.to_le_bytes());
+            file.extend_from_slice(b"data");
+            file.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+            file.extend_from_slice(&samples);
+            let decoder = builder()
+                .with_data(Media::new(io::Cursor::new(file)))
+                .build()
+                .expect("a wav file");
+            Decoded::new(decoder).is_playable()
+        };
+        assert!(playable(8_000) && playable(44_100) && playable(192_000));
+        assert!(!playable(1) && !playable(268_435_399));
     }
 }

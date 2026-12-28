@@ -22,7 +22,7 @@ pub(super) fn read(text: &str) -> Option<Linked> {
     }
     let at = segments
         .iter()
-        .position(|part| matches!(*part, "track" | "album" | "artist" | "playlist"))?;
+        .position(|part| matches!(*part, "track" | "album" | "artist" | "playlist" | "profile"))?;
     let id = segments
         .get(at + 1)
         .filter(|id| id.bytes().all(|byte| byte.is_ascii_digit()))?
@@ -31,6 +31,25 @@ pub(super) fn read(text: &str) -> Option<Linked> {
         "track" => Some(Linked::Track(id)),
         "album" => Some(Linked::Album(id)),
         "artist" => Some(Linked::Artist(id)),
+        "profile" => Some(Linked::User(id)),
         _ => Some(Linked::Playlist(id)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use music::link::Linked;
+
+    use super::read;
+
+    #[test]
+    fn a_profile_link_opens_the_account_from_any_of_its_tabs() {
+        for link in [
+            "https://www.deezer.com/profile/42",
+            "https://www.deezer.com/en/profile/42/playlists",
+            "deezer://profile/42",
+        ] {
+            assert!(matches!(read(link), Some(Linked::User(id)) if id == "42"));
+        }
     }
 }

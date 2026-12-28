@@ -4,8 +4,8 @@
 //! sleeps. The Cast devices that run YouTube are the device list, and the one that plays is
 //! steered from the player like any other device.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -318,6 +318,9 @@ impl Worker {
     }
 }
 
+/// The most devices asked at a time. Anything on the network can announce as many as it likes.
+const MOST_ASKED: usize = 64;
+
 /// Asks every Cast device that turns up whether it runs YouTube, lists the ones that do, and
 /// takes off the ones that leave.
 async fn discover(shared: Arc<Shared>, mut found: UnboundedReceiver<Seen>) {
@@ -330,10 +333,18 @@ async fn discover(shared: Arc<Shared>, mut found: UnboundedReceiver<Seen>) {
                     continue;
                 }
                 let probe = shared.probes.fetch_add(1, Ordering::Relaxed);
-                match lock(&shared.asked).entry(device.id.clone()) {
+                let listed: HashSet<String> = lock(&shared.casts).keys().cloned().collect();
+                let mut asked = lock(&shared.asked);
+                // the ones listed have answered, so only the rest are still being asked
+                let asking = asked.keys().filter(|id| !listed.contains(*id)).count();
+                if asking >= MOST_ASKED {
+                    continue;
+                }
+                match asked.entry(device.id.clone()) {
                     Entry::Occupied(_) => continue,
                     Entry::Vacant(entry) => entry.insert(probe),
                 };
+                drop(asked);
                 tokio::spawn(ask(shared.clone(), device, probe));
             }
             Seen::Lost(id) => {

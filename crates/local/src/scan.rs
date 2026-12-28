@@ -7,9 +7,7 @@ use std::sync::Mutex;
 use std::time::{Duration, UNIX_EPOCH};
 
 use music::progress;
-use music::{
-    Album, ItemId, ReleaseDate, ReleaseType, SavedArtist, ScanDepth, ScanReport, Track, TrackId,
-};
+use music::{Album, ItemId, ReleaseDate, SavedArtist, ScanDepth, ScanReport, Track, TrackId};
 
 use super::index::{Changes, Index, Remembered};
 use super::remote;
@@ -146,6 +144,7 @@ fn scan_running(
     let mut folders = Vec::new();
     let mut reached = Vec::new();
     let mut unavailable = Vec::new();
+    let mut links = Links::default();
     for root in roots {
         reached.push(root.clone());
         walk(
@@ -153,6 +152,7 @@ fn scan_running(
             &remembered,
             &mut files,
             &mut folders,
+            &mut links,
             &progress,
             &mut unavailable,
         );
@@ -331,7 +331,7 @@ fn read_tags(
         let unread = remembered
             .files
             .get(&found.path)
-            .is_some_and(|known| !known.tagged.musicbrainz_read);
+            .is_some_and(|known| known.tagged.outdated());
         let mut reading = match found.known && !reread && !unread {
             true => remembered.files.get(&found.path).map(|known| Reading {
                 path: found.path.clone(),
@@ -587,8 +587,9 @@ fn name_artist_art(
 
 /// Groups tracks into albums by the id each one carries, in scan order. An album is credited to
 /// the first album artist its tags name, or to the artists all of its tracks share, and takes the
-/// first release type and label any of its tracks names. Its art is the album folder's own cover
-/// when there is one, so a single with different art in the first track does not replace it.
+/// first release type and label any of its tracks names. Without a tagged type its name tells. Its
+/// art is the album folder's own cover when there is one, so a single with different art in the
+/// first track does not replace it.
 fn group_albums(parsed: &[Tagged], looks: &[Look]) -> Vec<Album> {
     let art = folder_art(looks);
     let mut order: Vec<&str> = Vec::new();
@@ -622,7 +623,7 @@ fn group_albums(parsed: &[Tagged], looks: &[Look]) -> Vec<Album> {
             let release = indices
                 .iter()
                 .find_map(|&i| parsed[i].release)
-                .unwrap_or(ReleaseType::Album);
+                .unwrap_or_else(|| wire::named_type(&name));
             let label = indices
                 .iter()
                 .map(|&i| &parsed[i].label)
@@ -733,6 +734,34 @@ fn group_artists(
         .collect()
 }
 
+/// How many links to one folder a walk follows. Links to folders of more links would otherwise
+/// double the walk with every step.
+const LINKED: usize = 16;
+
+/// How often a walk entered each folder through a link.
+#[derive(Default)]
+pub(super) struct Links(HashMap<PathBuf, usize>);
+
+impl Links {
+    /// Whether to walk into the folder `path`. A link that leads back up to a folder it lies in is
+    /// left alone, and so is one more link to a folder entered [`LINKED`] times.
+    pub(super) fn opens(&mut self, path: &Path) -> bool {
+        if !std::fs::symlink_metadata(path).is_ok_and(|info| info.is_symlink()) {
+            return true;
+        }
+        let Ok(target) = path.canonicalize() else {
+            return false;
+        };
+        let above = path.parent().and_then(|parent| parent.canonicalize().ok());
+        if above.is_some_and(|above| above.starts_with(&target)) {
+            return false;
+        }
+        let entered = self.0.entry(target).or_default();
+        *entered += 1;
+        *entered <= LINKED
+    }
+}
+
 /// Collects audio files and portrait folders in sorted order. The index supplies the listing
 /// for an unchanged folder, and only files with unreadable index rows need a stat in that folder.
 fn walk(
@@ -740,6 +769,7 @@ fn walk(
     remembered: &Remembered,
     files: &mut Vec<Found>,
     folders: &mut Vec<Folder>,
+    links: &mut Links,
     progress: &progress::Scan,
     unavailable: &mut Vec<(PathBuf, String)>,
 ) {
@@ -815,7 +845,17 @@ fn walk(
                 if !progress.live() {
                     return;
                 }
-                walk(child, remembered, files, folders, progress, unavailable);
+                if links.opens(child) {
+                    walk(
+                        child,
+                        remembered,
+                        files,
+                        folders,
+                        links,
+                        progress,
+                        unavailable,
+                    );
+                }
             }
         }
         Some(listing) => {
@@ -840,7 +880,9 @@ fn walk(
             here.sort();
             folders[at].images = here
                 .iter()
-                .filter(|(path, folder)| !folder && path.file_name().is_some_and(wire::is_art))
+                .filter(|(path, folder)| {
+                    !folder && path.file_name().is_some_and(wire::is_art) && path.is_file()
+                })
                 .map(|(path, _)| path.clone())
                 .collect();
             for (path, folder) in here {
@@ -848,7 +890,17 @@ fn walk(
                     return;
                 }
                 if folder {
-                    walk(&path, remembered, files, folders, progress, unavailable);
+                    if links.opens(&path) {
+                        walk(
+                            &path,
+                            remembered,
+                            files,
+                            folders,
+                            links,
+                            progress,
+                            unavailable,
+                        );
+                    }
                 } else if is_audio_file(&path) {
                     let Some((mtime, size)) = stat(&path) else {
                         unavailable.push((
@@ -886,8 +938,9 @@ pub(super) fn is_folder(entry: &std::fs::DirEntry, path: &Path) -> bool {
 
 /// Modification time at filesystem precision and file size. Keeping subsecond precision makes
 /// an immediate rescan notice a rename or edit made in the same second as the preceding scan.
+/// `None` for anything but a file, since opening a pipe that nobody writes to never returns.
 fn stat(path: &Path) -> Option<(i64, u64)> {
-    let metadata = std::fs::metadata(path).ok()?;
+    let metadata = std::fs::metadata(path).ok().filter(Metadata::is_file)?;
     Some((modified(&metadata)?, metadata.len()))
 }
 
@@ -1143,7 +1196,7 @@ fn moved_files(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::fs;
     use std::io::Write as _;
     use std::sync::{Mutex, MutexGuard};
@@ -1154,6 +1207,8 @@ mod tests {
     use lofty::picture::{MimeType, Picture, PictureType};
     use lofty::probe::Probe;
 
+    use music::ReleaseType;
+
     use super::super::tags::tests::flac;
     use super::*;
 
@@ -1162,7 +1217,7 @@ mod tests {
     static SCANNING: Mutex<()> = Mutex::new(());
 
     /// The lock without the poisoning, so one failing test does not take the rest with it.
-    fn alone() -> MutexGuard<'static, ()> {
+    pub(crate) fn alone() -> MutexGuard<'static, ()> {
         SCANNING.lock().unwrap_or_else(|held| held.into_inner())
     }
 
@@ -1238,10 +1293,10 @@ mod tests {
         assert!(sidecar.exists());
     }
 
-    /// A file indexed before its MusicBrainz ids were read keeps its track while its folder is
-    /// away, and picks the ids up once the folder is back.
+    /// A file indexed before its MusicBrainz ids and ISRC were read keeps its track while its
+    /// folder is away, and picks them up once the folder is back.
     #[test]
-    fn a_file_indexed_without_musicbrainz_ids_survives_offline_and_is_read_again() {
+    fn a_file_indexed_without_its_codes_survives_offline_and_is_read_again() {
         const RELEASE: &str = "76df3287-6cda-33eb-8e9a-044b5e15ffdd";
         let _scanning = alone();
         let (root, dir, index) = scratch();
@@ -1249,7 +1304,11 @@ mod tests {
         let track = dir.join("track.flac");
         flac(
             &track,
-            &["TITLE=Track", &format!("MUSICBRAINZ_ALBUMID={RELEASE}")],
+            &[
+                "TITLE=Track",
+                "ISRC=GBAAP0300011",
+                &format!("MUSICBRAINZ_ALBUMID={RELEASE}"),
+            ],
         );
         let roots = std::slice::from_ref(&dir);
         scan(roots, &dir, &index);
@@ -1260,7 +1319,9 @@ mod tests {
             .unwrap();
         let mut row: serde_json::Value = serde_json::from_str(&row).unwrap();
         row.as_object_mut().unwrap().remove("musicbrainz_read");
+        row.as_object_mut().unwrap().remove("isrc_read");
         row["track"].as_object_mut().unwrap().remove("musicbrainz");
+        row["track"].as_object_mut().unwrap().remove("isrc");
         row["fingerprint"] = "whole".into();
         connection
             .execute("UPDATE local_files SET track = ?", [row.to_string()])
@@ -1276,8 +1337,9 @@ mod tests {
         let back = scan(roots, root.path(), &index);
         assert!(back.tracks[0].playable);
         assert_eq!(back.tracks[0].meta.musicbrainz.release, RELEASE);
+        assert_eq!(back.tracks[0].meta.isrc.as_deref(), Some("GBAAP0300011"));
         let tagged = &index.load().files[&track].tagged;
-        assert!(tagged.musicbrainz_read);
+        assert!(!tagged.outdated());
         assert_eq!(tagged.fingerprint.as_deref(), Some("whole"));
     }
 
@@ -1426,6 +1488,7 @@ mod tests {
             release: None,
             label: String::new(),
             musicbrainz_read: true,
+            isrc_read: true,
         };
         let parsed = [
             tagged("/music/2019 - Album/1.mp3", None),
@@ -1463,6 +1526,7 @@ mod tests {
             &Remembered::default(),
             &mut found,
             &mut folders,
+            &mut Links::default(),
             &music::progress::start(),
             &mut Vec::new(),
         );
@@ -1482,6 +1546,50 @@ mod tests {
                 dir.join("a/b"),
                 dir.join("a/b/c")
             ]
+        );
+    }
+
+    /// Links back up and links to folders of links double the paths at every step, and a pipe named
+    /// like a song blocks whoever opens it.
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_ends_with_links_in_a_circle_and_a_pipe() {
+        use std::os::unix::fs::symlink;
+
+        let _scanning = alone();
+        let (_root, dir, _) = scratch();
+        let (_other, elsewhere, _) = scratch();
+        touch(&dir.join("a/song.mp3"));
+        touch(&elsewhere.join("linked.mp3"));
+        symlink(&dir, dir.join("a/up")).unwrap();
+        symlink(dir.join("a"), dir.join("a/here")).unwrap();
+        for step in 0..24 {
+            let (from, to) = (format!("steps/{step}"), format!("steps/{}", step + 1));
+            std::fs::create_dir_all(dir.join(&from)).unwrap();
+            std::fs::create_dir_all(dir.join(&to)).unwrap();
+            symlink(dir.join(&to), dir.join(&from).join("one")).unwrap();
+            symlink(dir.join(&to), dir.join(&from).join("two")).unwrap();
+        }
+        symlink(&elsewhere, dir.join("b")).unwrap();
+        std::process::Command::new("mkfifo")
+            .arg(dir.join("pipe.mp3"))
+            .status()
+            .unwrap();
+
+        let mut found = Vec::new();
+        walk(
+            &dir,
+            &Remembered::default(),
+            &mut found,
+            &mut Vec::new(),
+            &mut Links::default(),
+            &music::progress::start(),
+            &mut Vec::new(),
+        );
+        let paths: Vec<PathBuf> = found.into_iter().map(|file| file.path).collect();
+        assert_eq!(
+            paths,
+            vec![dir.join("a/song.mp3"), dir.join("b/linked.mp3")]
         );
     }
 

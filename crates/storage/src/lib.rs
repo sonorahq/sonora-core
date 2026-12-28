@@ -249,6 +249,7 @@ impl File {
     }
 
     fn open(&self) -> Result<Connection> {
+        keep_private(&self.path);
         let connection =
             Connection::open(&self.path).with_context(|| format!("cannot open {}", self.what))?;
         connection
@@ -257,6 +258,34 @@ impl File {
         Ok(connection)
     }
 }
+
+/// Keeps other accounts of this computer out of the database at `path`, which holds addresses that
+/// sign in to the listener's servers. It is made empty here when there is none yet. Sqlite gives a new
+/// log the permissions of its database, so only one an earlier run left behind needs them here.
+#[cfg(unix)]
+fn keep_private(path: &std::path::Path) {
+    use std::fs::{OpenOptions, Permissions, set_permissions};
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    let private = || Permissions::from_mode(0o600);
+    let kept = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|file| file.set_permissions(private()));
+    if let Err(error) = kept {
+        log::warn!("storage: cannot keep a database private: {error}");
+    }
+    for ending in ["-wal", "-shm"] {
+        let mut log = path.as_os_str().to_owned();
+        log.push(ending);
+        set_permissions(log, private()).ok();
+    }
+}
+
+#[cfg(not(unix))]
+fn keep_private(_: &std::path::Path) {}
 
 /// A borrowed connection that sheds cached SQLite pages before returning to the pool.
 /// A connection left inside a transaction is closed.
@@ -313,4 +342,31 @@ fn configure(connection: &Connection, ahead: bool, what: &str) -> Result<()> {
         connection.pragma_update(None, "cache_size", -CACHE_KIB)
     })();
     configured.with_context(|| format!("cannot configure {what}"))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs::{Permissions, create_dir_all, metadata, remove_dir_all, set_permissions};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    /// An earlier version left all three readable by every account of the computer.
+    #[test]
+    fn a_database_and_its_log_are_private() {
+        let folder = std::env::temp_dir().join(format!("sonora-private-{}", std::process::id()));
+        create_dir_all(&folder).unwrap();
+        let files =
+            ["state.sqlite", "state.sqlite-wal", "state.sqlite-shm"].map(|name| folder.join(name));
+        let _open = Database::at(files[0].clone()).open().unwrap();
+        for file in &files {
+            set_permissions(file, Permissions::from_mode(0o644)).unwrap();
+        }
+        let _again = Database::at(files[0].clone()).open().unwrap();
+        for file in &files {
+            let mode = metadata(file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}", file.display());
+        }
+        remove_dir_all(folder).ok();
+    }
 }

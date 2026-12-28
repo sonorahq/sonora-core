@@ -4,6 +4,7 @@ pub(crate) mod auth;
 mod client;
 mod lyrics;
 mod playback;
+mod profiles;
 mod smart;
 mod tv;
 mod wire;
@@ -13,9 +14,10 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
+use music::answer::Bounded as _;
 use music::features::{
     ArtistBios, CollectionRadio, Downloads, Keeps, PlainDownloads, Playcounts, PlaylistOrder,
-    Radio, SmartPlaylists,
+    Profiles, Radio, SmartPlaylists,
 };
 use music::{
     AccountChoice, AccountChoices, AccountKind, Catalog, Features, InputSource, MusicApi as _,
@@ -73,6 +75,7 @@ impl PlexProvider {
     ) -> Result<ProviderSession> {
         let http = reqwest::Client::builder()
             .https_only(true)
+            .redirect(music::link::same_host())
             .build()
             .context("cannot build the plex http client")?;
         let client_id = auth::client_id()?;
@@ -160,7 +163,7 @@ impl PlexProvider {
             .context("cannot reach the plex server")?
             .error_for_status()
             .context("the plex server refused to list its libraries")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the plex libraries")?;
         let mut music: Vec<Section> = listed
@@ -323,6 +326,7 @@ fn session(client: PlexClient, profile: music::UserProfile) -> ProviderSession {
             .with::<dyn CollectionRadio>(api.clone())
             .with::<dyn SmartPlaylists>(api.clone())
             .with::<dyn PlaylistOrder>(api.clone())
+            .with::<dyn Profiles>(api.clone())
             .fact(Playcounts)
             .fact(Keeps)
             .fact(Downloads)

@@ -3,18 +3,22 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
 use ring::digest;
+use spotify::SpotifyProvider;
 
 use super::store::Store;
 use crate::covers::{Covers, blank};
+
+/// How long one cover may take to arrive.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// Files are named after the cover's address without its sign-in values, so a new sign-in finds
 /// them again.
 pub(super) struct Art {
     folder: PathBuf,
-    http: reqwest::Client,
     covers: Arc<Covers>,
     store: Arc<Store>,
     held: Mutex<Held>,
@@ -41,7 +45,6 @@ impl Art {
         };
         Self {
             folder,
-            http: music::tls::client(),
             covers,
             store,
             held: Mutex::new(held),
@@ -52,8 +55,14 @@ impl Art {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The file with the picture at `address`, when it came with a download.
+    /// The file with the picture at `address`, when it came with a download. A list may name another
+    /// size of a Spotify cover than the download did, so the large one stands for all of them.
     pub fn file(&self, address: &str) -> Option<PathBuf> {
+        self.stored(address)
+            .or_else(|| self.stored(&SpotifyProvider::large_at(address)?))
+    }
+
+    fn stored(&self, address: &str) -> Option<PathBuf> {
         let name = name(&blank(address));
         self.held()
             .files
@@ -64,7 +73,10 @@ impl Art {
     /// The large address that belongs to `cover` of the account `slug`, for when its service
     /// cannot be asked.
     pub fn large(&self, slug: &str, cover: &str) -> Option<String> {
-        let large = self.held().pairs.get(&blank(cover)).cloned()?;
+        let paired = self.held().pairs.get(&blank(cover)).cloned();
+        let Some(large) = paired else {
+            return SpotifyProvider::large_at(cover).filter(|large| self.stored(large).is_some());
+        };
         Some(self.covers.signed(slug, &large).unwrap_or(large))
     }
 
@@ -75,7 +87,7 @@ impl Art {
     /// Fetches a cover and its large size.
     pub async fn fetch(&self, cover: &str, large: &str) -> Result<()> {
         for address in [cover, large] {
-            if self.file(address).is_none() {
+            if self.stored(address).is_none() {
                 self.save(address).await?;
             }
         }
@@ -86,17 +98,7 @@ impl Art {
     }
 
     async fn save(&self, address: &str) -> Result<()> {
-        // The error of a request names its address, which may carry a sign-in.
-        let answer = self
-            .http
-            .get(address)
-            .send()
-            .await
-            .map_err(reqwest::Error::without_url)?;
-        let answer = answer
-            .error_for_status()
-            .map_err(reqwest::Error::without_url)?;
-        let bytes = answer.bytes().await.map_err(reqwest::Error::without_url)?;
+        let bytes = music::picture::get(address, PATIENCE).await?;
         ensure!(!bytes.is_empty(), "the cover is empty");
         let name = name(&blank(address));
         let (file, fresh) = (

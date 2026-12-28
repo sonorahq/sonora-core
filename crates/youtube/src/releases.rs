@@ -1,6 +1,8 @@
+use std::collections::HashSet;
+
 use anyhow::{Context as _, Result};
 use jiff::civil::Date;
-use music::{ArtistCatalogue, ReleaseDate};
+use music::{Album, ArtistCatalogue, ReleaseDate};
 use serde_json::json;
 use ytmusic::nav::Nav as _;
 use ytmusic::{Client, YtMusic};
@@ -10,6 +12,24 @@ use crate::wire;
 /// What YouTube's auto-generated song descriptions put before the day a release came out. It
 /// stays in English whatever language the page is asked in.
 const RELEASED_ON: &str = "Released on:";
+
+/// Every release of an artist, newest first, from the `discography` and the `albums` and `singles`
+/// of their page. The discography leaves out a release whose recordings YouTube cannot play in this
+/// country, while the page shows it and its music videos still play.
+pub fn all(
+    discography: Vec<ytmusic::Album>,
+    albums: Vec<ytmusic::Album>,
+    singles: Vec<ytmusic::Album>,
+) -> Vec<Album> {
+    let mut seen = HashSet::new();
+    let mut releases: Vec<_> = discography
+        .into_iter()
+        .chain(albums)
+        .chain(singles)
+        .collect();
+    releases.retain(|release| seen.insert(release.browse_id.clone()));
+    music::newest_first(releases.into_iter().map(wire::album).collect())
+}
 
 /// One artist's releases from `since` onwards, and whether older ones exist. YouTube Music
 /// gives a release its year alone, so each release from the year of `since` on is dated by the
@@ -109,5 +129,39 @@ mod tests {
     fn ignores_a_description_without_a_whole_day() {
         assert_eq!(release_day("Official music video\n\nOut now"), None);
         assert_eq!(release_day("Released on: 2026"), None);
+    }
+
+    #[test]
+    fn the_page_adds_the_releases_a_discography_leaves_out() {
+        let release = |id: &str, year| ytmusic::Album {
+            browse_id: id.into(),
+            playlist_id: None,
+            title: id.into(),
+            artists: Vec::new(),
+            kind: ytmusic::AlbumKind::Album,
+            year: Some(year),
+            track_count: None,
+            explicit: false,
+            thumbnails: Vec::new(),
+        };
+        let releases = all(
+            vec![release("Expressions (RCA Version)", 2008)],
+            vec![
+                release("TRAD", 2014),
+                release("Expressions (RCA Version)", 2008),
+                release("Variety", 1984),
+            ],
+            vec![release("Watching Over You", 2021)],
+        );
+        let names: Vec<_> = releases.iter().map(|album| album.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Watching Over You",
+                "TRAD",
+                "Expressions (RCA Version)",
+                "Variety"
+            ]
+        );
     }
 }

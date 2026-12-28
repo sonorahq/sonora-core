@@ -85,7 +85,7 @@ async fn the_end_of_the_track_stops_with_the_next_one_ready() {
     rig.ends();
     assert_eq!(
         (rig.current(), rig.deck.status, rig.calls()),
-        ("b".into(), Status::Paused, String::new())
+        ("b".into(), Status::Paused, "pause".into())
     );
     assert_eq!(
         (rig.notices(), rig.deck.sleep),

@@ -1,3 +1,4 @@
+use music::answer::Bounded as _;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
@@ -59,7 +60,7 @@ impl Service for ListenBrainz {
             .send()
             .await
             .context("cannot reach listenbrainz")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the listenbrainz answer")?;
 
@@ -152,7 +153,7 @@ async fn submit(account: &Account, kind: &str, payload: &[Listen<'_>]) -> Result
         return Ok(());
     }
     let status = answer.status();
-    let body = answer.text().await.unwrap_or_default();
+    let body = answer.text_within().await.unwrap_or_default();
     // a bad request names a listen the server will never take, unlike a refused token or an
     // outage
     if status == reqwest::StatusCode::BAD_REQUEST {

@@ -1,5 +1,6 @@
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
+use music::answer::Bounded as _;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 
@@ -69,7 +70,7 @@ impl Service for Maloja {
                 .context("cannot reach the maloja server")?;
             let status = answer.status();
             let answer: Answer = answer
-                .json()
+                .json_within()
                 .await
                 .with_context(|| format!("cannot read the maloja answer ({status})"))?;
 
@@ -130,7 +131,7 @@ async fn name(url: &str) -> Option<String> {
         .send()
         .await
         .ok()?
-        .json()
+        .json_within()
         .await
         .ok()?;
     info.name.filter(|name| !name.is_empty())

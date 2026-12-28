@@ -85,6 +85,7 @@ pub fn load(slug: &str) -> Option<Credentials> {
         .ok()?
         .settled();
     credentials.server = normalize_server(&credentials.server).ok()?;
+    music::picture::trust(&credentials.server);
     match credentials.username.is_empty() {
         true => None,
         false => Some(credentials),
@@ -92,6 +93,7 @@ pub fn load(slug: &str) -> Option<Credentials> {
 }
 
 pub fn store(slug: &str, stored: &Credentials) -> Result<()> {
+    music::picture::trust(&stored.server);
     let bytes =
         serde_json::to_vec_pretty(stored).context("cannot serialize subsonic credentials")?;
     credentials::write(&path(slug), &bytes).context("cannot store subsonic credentials")

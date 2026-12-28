@@ -606,9 +606,24 @@ fn roman(word: &str) -> String {
     if let Some((_, romaji)) = WORDS.iter().find(|(kana, _)| *kana == word) {
         return (*romaji).to_owned();
     }
-    if let Some((tail, romaji)) = TAILS.iter().find(|(tail, _)| word.ends_with(*tail)) {
-        return format!("{}{romaji}", roman(&word[..word.len() - tail.len()]));
+    // peeled in a loop, since a word can be nothing but tails
+    let mut stem = word;
+    let mut ends = Vec::new();
+    while let Some((tail, romaji)) = TAILS.iter().find(|(tail, _)| stem.ends_with(*tail)) {
+        stem = &stem[..stem.len() - tail.len()];
+        ends.push(*romaji);
+        if let Some((_, whole)) = WORDS.iter().find(|(kana, _)| *kana == stem) {
+            ends.push(*whole);
+            stem = "";
+        }
     }
+    let mut romaji = spelled(stem);
+    romaji.extend(ends.into_iter().rev());
+    romaji
+}
+
+/// The romaji of a word read kana by kana.
+fn spelled(word: &str) -> String {
     let letters: Vec<char> = word.chars().collect();
     let mut romaji = String::with_capacity(word.len());
     let mut index = 0;

@@ -4,12 +4,12 @@ use std::time::Duration;
 
 use logic::origin::Provenance;
 use logic::queue::Order;
-use music::{Track, TrackId, TrackMeta};
+use music::{Track, TrackId, TrackMeta, picture};
 
 use crate::wire::{Capability, Member};
 
 /// How many upcoming tracks are shared. The server keeps no more than this either.
-const UPCOMING: usize = 100;
+pub(crate) const UPCOMING: usize = 100;
 /// How many of the collection's upcoming tracks are shared after the ones queued by hand. The
 /// rest follow as playback reaches them, so starting a song from a big library does not hand the
 /// session all of it.
@@ -71,6 +71,12 @@ pub struct Room {
 }
 
 impl Room {
+    /// The end of the code, for the log. Two members can still match their logs by it, while whoever
+    /// reads one cannot join.
+    pub fn tag(&self) -> &str {
+        tag(&self.code)
+    }
+
     /// Whether the session's members each play from their own provider, finding the others'
     /// songs on it. Otherwise every member plays from `provider` for now.
     pub fn cross_provider(&self) -> bool {
@@ -120,14 +126,26 @@ pub fn asked_for(needs: &[String]) -> Vec<Capability> {
         .collect()
 }
 
-/// Whether a track means anything to the other members, which a file on this disk does not.
+/// The last two digits of a session's `code`, all a log may hold of it.
+pub fn tag(code: &str) -> &str {
+    let start = code
+        .char_indices()
+        .rev()
+        .nth(1)
+        .map_or(0, |(start, _)| start);
+    &code[start..]
+}
+
+/// Whether a track means anything to the other members, which a file on this disk and a station of
+/// this network do not.
 pub fn shareable(track: &Track) -> bool {
-    track.id.as_ref().is_some_and(|id| !id.is_local())
+    track.id.as_ref().is_some_and(|id| !id.is_private())
 }
 
 /// What the session is told of `track`: the fields that let the other members find and show it,
 /// so a field added to `Track` later never reaches the server unseen. The cover goes only when
-/// it is public, since a self-hosted server's carries the credentials that fetch it.
+/// it is public, since a self-hosted server's carries the credentials that fetch it. `public_art`
+/// speaks for the account that plays and not for a station, whose logo can be kept on a server.
 pub fn outgoing(track: &Track, public_art: bool) -> Track {
     Track {
         id: track.id.clone(),
@@ -138,7 +156,11 @@ pub fn outgoing(track: &Track, public_art: bool) -> Track {
         album: track.album.clone(),
         album_artist: track.album_artist.clone(),
         album_id: track.album_id.clone(),
-        cover: track.cover.clone().filter(|_| public_art),
+        cover: track
+            .cover
+            .clone()
+            .filter(|cover| public_art && !(is_station(track) && cover.contains('?')))
+            .filter(|cover| picture::accepts(cover)),
         duration: track.duration,
         explicit: track.explicit,
         meta: TrackMeta {
@@ -148,6 +170,10 @@ pub fn outgoing(track: &Track, public_art: bool) -> Track {
         .into(),
         ..Track::default()
     }
+}
+
+fn is_station(track: &Track) -> bool {
+    track.id.as_ref().is_some_and(TrackId::is_station)
 }
 
 /// The upcoming tracks of `queue` a session sees: those queued by hand and the next `WINDOW` of

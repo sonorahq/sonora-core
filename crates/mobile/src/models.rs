@@ -4,11 +4,16 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use music::{GenreItem, ItemId, SectionLink, TrackId};
+use music::features::Profiles;
+use music::{Contributor, Follower, GenreItem, ItemId, SectionLink, TrackId};
+use serde::{Deserialize, Serialize};
 
+use crate::borrowed;
+use crate::library::SongList;
+use crate::opened::ReleasePage;
 use crate::playlists::{PlaylistRights, rights_of};
 use crate::ranking::ArtistHit;
-use crate::session::Accounts;
+use crate::session::{Accounts, Signed};
 
 /// A song as a list row and the player show it. `provider` is the slug of the account it came
 /// from, which every call about the track takes back.
@@ -17,7 +22,11 @@ pub struct Track {
     pub provider: String,
     /// Empty for a row the provider lists but cannot name, which is never playable.
     pub id: String,
+    /// The full title, `subtitle` included.
     pub name: String,
+    /// The end of `name` that a list of songs draws fainter, such as a version in brackets. Empty
+    /// when the service does not keep one apart from the title.
+    pub subtitle: String,
     pub artists: String,
     pub artist_refs: Vec<ArtistRef>,
     pub album: String,
@@ -58,6 +67,9 @@ pub struct Album {
     /// Zero when the provider does not say.
     pub year: i32,
     pub track_count: u32,
+    /// Whether the service marks it as explicit.
+    #[uniffi(default = false)]
+    pub explicit: bool,
     /// Who holds the recording, as the line under an album's songs says it.
     pub rights: Option<String>,
 }
@@ -68,6 +80,8 @@ pub struct Playlist {
     pub id: String,
     pub name: String,
     pub owner: String,
+    /// The account whose page opens for the owner, where the service keeps one.
+    pub owner_id: Option<String>,
     pub owned: bool,
     pub cover: Option<String>,
     /// Zero also stands for a count the provider does not report.
@@ -79,6 +93,15 @@ pub struct Playlist {
 /// An artist as a card or a row shows them.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct ArtistCard {
+    pub provider: String,
+    pub id: String,
+    pub name: String,
+    pub cover: Option<String>,
+}
+
+/// An account as a card or a row shows it, which `profile` reads the page of.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, uniffi::Record)]
+pub struct AccountCard {
     pub provider: String,
     pub id: String,
     pub name: String,
@@ -103,7 +126,7 @@ pub struct Station {
     pub cover: Option<String>,
 }
 
-/// One card of a shelf on the home page or a genre page.
+/// One card of a shelf, a search or a list of people.
 #[derive(Clone, Debug, PartialEq, uniffi::Enum)]
 pub enum Item {
     Track { track: Track },
@@ -112,6 +135,7 @@ pub enum Item {
     Artist { artist: ArtistCard },
     Genre { genre: Genre },
     Station { station: Station },
+    Account { account: AccountCard },
 }
 
 /// A page a shelf is the first row of, which its heading opens.
@@ -138,12 +162,17 @@ pub struct Shelf {
 pub struct HomeFeed {
     /// What the account played lately and then what the provider picks for it.
     pub quick_picks: Vec<Item>,
+    /// Whether `quick_picks` is empty only because they are still on their way. A later feed has
+    /// them, or says that none come.
+    #[uniffi(default = false)]
+    pub picking: bool,
     pub shelves: Vec<Shelf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, uniffi::Record)]
 pub struct SearchResults {
-    /// What fits the query best, which is also listed among its kind.
+    /// What fits the query best, which is also listed among its kind. An account, which only a link
+    /// finds, stands here alone.
     pub best: Option<Item>,
     pub tracks: Vec<Track>,
     pub albums: Vec<Album>,
@@ -172,7 +201,7 @@ impl SearchResults {
                 self.artists.retain(|other| other.id != artist.id);
                 self.artists.insert(0, artist);
             }
-            Item::Genre { .. } | Item::Station { .. } => {}
+            Item::Genre { .. } | Item::Station { .. } | Item::Account { .. } => {}
         }
     }
 }
@@ -202,10 +231,12 @@ pub struct ArtistDetail {
     pub albums: Vec<Album>,
 }
 
-/// What follows an album's songs: its artist's other releases and the artists listeners of it
-/// also play.
+/// What follows an album's songs: its other versions, its artist's other releases and the artists
+/// listeners of it also play.
 #[derive(Clone, Debug, Default, PartialEq, uniffi::Record)]
 pub struct AlbumMore {
+    /// Such as a deluxe edition or a remaster, plainest first.
+    pub versions: Vec<Album>,
     pub also_like: Vec<Album>,
     pub similar: Vec<ArtistCard>,
 }
@@ -219,6 +250,36 @@ pub struct ArtistMore {
     /// The playlists the artist put together.
     pub playlists: Vec<Playlist>,
     pub similar: Vec<ArtistCard>,
+    /// The releases as the lists of the page show them. Only one part has them, which comes as
+    /// soon as the whole discography is in.
+    pub releases: Option<ReleasePage>,
+}
+
+/// An album's page as far as it was read before.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct KeptAlbum {
+    pub detail: AlbumDetail,
+    /// What follows the songs, where that was read too.
+    pub more: Option<AlbumMore>,
+}
+
+/// An artist's page as far as it was read before.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct KeptArtist {
+    pub detail: ArtistDetail,
+    /// What follows the overview, where that was read too.
+    pub more: Option<ArtistMore>,
+    /// The releases as the lists of the page show them, where those were read.
+    pub releases: Option<ReleasePage>,
+}
+
+/// A playlist as it was read before, ready to be shown.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct KeptPlaylist {
+    pub playlist: Playlist,
+    /// Its songs in the order asked for, or nothing for a list too long to be handed over while
+    /// the app waits. `playlist_rows` has those.
+    pub songs: Option<SongList>,
 }
 
 /// Everything saved apart from songs, which is what the heart on a page checks. A kind that could
@@ -284,6 +345,7 @@ impl Copier<'_> {
                 .map(TrackId::to_string)
                 .unwrap_or_default(),
             name: track.name.clone(),
+            subtitle: track.title_parts().1.to_owned(),
             artists: track.artists.to_string(),
             artist_refs: track.artist_refs.iter().map(artist_ref).collect(),
             album: track.album.to_string(),
@@ -308,7 +370,14 @@ impl Copier<'_> {
             name: album.name.clone(),
             artists: album.artists.clone(),
             artist_refs: album.artist_refs.iter().map(artist_ref).collect(),
-            cover: album.cover_large.clone().or_else(|| album.cover.clone()),
+            cover: album.cover_large.clone().or_else(|| {
+                let cover = album.cover.clone()?;
+                // An album known only from its songs has the cover of their rows.
+                Some(match self.accounts.signed(self.slug) {
+                    Ok(signed) => borrowed::large(&*signed.api, cover),
+                    Err(_) => cover,
+                })
+            }),
             kind: match album.release_type {
                 music::ReleaseType::Album => ReleaseKind::Album,
                 music::ReleaseType::Single => ReleaseKind::Single,
@@ -319,7 +388,7 @@ impl Copier<'_> {
             },
             year: album.year,
             track_count: album.track_count,
-
+            explicit: album.explicit,
             rights: rights(album),
         }
     }
@@ -329,18 +398,20 @@ impl Copier<'_> {
     }
 
     pub fn playlist(&self, playlist: &music::Playlist) -> Playlist {
+        let signed = self.accounts.signed(self.slug).ok();
+        let opens = |signed: &Arc<Signed>| signed.features.has::<dyn Profiles>();
         Playlist {
             provider: self.slug.to_owned(),
             id: item_text(&playlist.id),
             name: playlist.name.clone(),
             owner: playlist.owner.clone(),
+            owner_id: Some(playlist.owner_id.clone())
+                .filter(|id| !id.is_empty() && signed.as_ref().is_some_and(opens)),
             owned: playlist.owned,
             cover: playlist.cover.clone(),
             track_count: playlist.track_count,
             public: playlist.public,
-            rights: self
-                .accounts
-                .signed(self.slug)
+            rights: signed
                 .map(|signed| rights_of(playlist, &signed))
                 .unwrap_or_default(),
         }
@@ -374,6 +445,43 @@ impl Copier<'_> {
             name: artist.name.clone(),
             cover: artist.cover.clone(),
         })
+    }
+
+    pub fn account(&self, account: &Contributor) -> AccountCard {
+        AccountCard {
+            provider: self.slug.to_owned(),
+            id: account.id.clone(),
+            name: account.name.clone(),
+            cover: account.avatar.clone(),
+        }
+    }
+
+    /// Somebody around an account, as the page that opens for them.
+    pub fn person(&self, person: &Follower) -> Item {
+        let AccountCard {
+            provider,
+            id,
+            name,
+            cover,
+        } = self.account(&person.who);
+        match &person.artist {
+            Some(artist) => Item::Artist {
+                artist: ArtistCard {
+                    provider,
+                    id: item_text(artist),
+                    name,
+                    cover,
+                },
+            },
+            None => Item::Account {
+                account: AccountCard {
+                    provider,
+                    id,
+                    name,
+                    cover,
+                },
+            },
+        }
     }
 
     pub fn genre(&self, genre: &music::Genre) -> Genre {
@@ -418,19 +526,27 @@ impl Copier<'_> {
         items.iter().filter_map(|item| self.item(item)).collect()
     }
 
+    /// A shelf under `title`, which may be a key of the desktop's translations.
+    pub fn shelf(&self, title: &str, items: &[GenreItem], more: Option<ShelfLink>) -> Shelf {
+        Shelf {
+            title: heading(title),
+            items: self.items(items),
+            more,
+        }
+    }
+
     pub fn shelves(&self, sections: &[music::GenreSection]) -> Vec<Shelf> {
         sections
             .iter()
-            .map(|section| Shelf {
-                title: heading(&section.title),
-                items: self.items(&section.items),
-                more: match &section.more {
+            .map(|section| {
+                let more = match &section.more {
                     _ if played(&section.title) => Some(ShelfLink::Recents),
                     Some(SectionLink::Releases) => Some(ShelfLink::Releases),
                     Some(SectionLink::Picks) => Some(ShelfLink::Picks),
                     Some(SectionLink::Shelf(id)) => Some(ShelfLink::Shelf { id: id.clone() }),
                     None => None,
-                },
+                };
+                self.shelf(&section.title, &section.items, more)
             })
             .filter(|shelf| !shelf.items.is_empty())
             .collect()
@@ -447,6 +563,7 @@ fn played(title: &str) -> bool {
 fn heading(title: &str) -> String {
     let words = match title {
         "home-quick-picks" => "Quick picks",
+        "home-stations" => "Stations",
         "home-recently-added" => "Recently added",
         "home-newest-releases" => "Newest releases",
         "home-recently-played" => "Recently played",
@@ -458,6 +575,17 @@ fn heading(title: &str) -> String {
         "nav-albums" => "Albums",
         "nav-playlists" => "Playlists",
         "nav-artists" => "Artists",
+        "user-uploads" => "Uploads",
+        "user-top-tracks" => "Top songs",
+        "user-recent-tracks" => "Recently played songs",
+        "user-liked-tracks" => "Liked songs",
+        "user-reposts" => "Reposts",
+        "user-saved-playlists" => "Saved playlists",
+        "user-top-playlists" => "Top playlists",
+        "user-top-albums" => "Top albums",
+        "user-recent-albums" => "Recently played albums",
+        "user-top-artists" => "Top artists",
+        "user-recent-artists" => "Recently played artists",
         other => other,
     };
     words.to_owned()

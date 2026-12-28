@@ -320,7 +320,7 @@ impl Title {
 }
 
 /// The version words anywhere in `text`.
-fn markers(text: &str) -> BTreeSet<&'static str> {
+pub(crate) fn markers(text: &str) -> BTreeSet<&'static str> {
     fold_spaced(text)
         .split_whitespace()
         .filter_map(|word| {

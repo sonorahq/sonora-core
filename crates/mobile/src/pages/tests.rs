@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
+use logic::discography::ReleaseFilter;
 use music::features::PlaylistFolders;
-use music::{GenreItem, GenreSection, MusicApi, Page, SavedArtist, Shape, TrackId};
+use music::{GenreItem, GenreSection, ItemId, MusicApi, Page, SavedArtist, Shape, TrackId};
 use tokio::sync::Notify;
 
 use super::Pages;
@@ -17,6 +18,7 @@ use crate::covers::Covers;
 use crate::folders;
 use crate::home::HomeSink;
 use crate::models::{HomeFeed, SearchResults};
+use crate::opened::Releases;
 use crate::player::tests::FakeFactory;
 use crate::search::SearchSink;
 use crate::session::{Account, Accounts, Signed};
@@ -55,6 +57,8 @@ struct Made {
     albums_fail: AtomicBool,
     lists: Mutex<Vec<music::Playlist>>,
     lists_asked: AtomicUsize,
+    /// The songs of the playlist where a test wants one of a single page.
+    short: Mutex<Option<Vec<&'static str>>>,
     /// The folders of the playlists, where none is a listing that breaks.
     outline: Mutex<Option<Vec<music::OutlineEntry>>>,
 }
@@ -118,6 +122,17 @@ impl MusicApi for Made {
         }
     }
     async fn playlist(&self, _: &str) -> Result<music::PlaylistDetail> {
+        let short = self.short.lock().unwrap().clone();
+        if let Some(gate) = self.gate.as_ref().filter(|_| short.is_some()) {
+            gate.notified().await;
+        }
+        if let Some(ids) = short {
+            return Ok(music::PlaylistDetail {
+                playlist: music::Playlist::default(),
+                tracks: songs(&ids),
+                continuation: None,
+            });
+        }
         Ok(music::PlaylistDetail {
             playlist: music::Playlist::default(),
             tracks: songs(&["a"]),
@@ -195,7 +210,12 @@ impl MusicApi for Made {
         unreachable!()
     }
     async fn album(&self, _: &str) -> Result<music::AlbumDetail> {
-        unreachable!()
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        Ok(music::AlbumDetail {
+            album: music::Album::default(),
+            tracks: songs(&["a"]),
+            release_at: None,
+        })
     }
     async fn album_tracks(&self, _: &str) -> Result<Vec<music::Track>> {
         unreachable!()
@@ -241,6 +261,7 @@ impl Rig {
                     name: "Ada".into(),
                     avatar: None,
                     profile: Some("ada".into()),
+                    page: None,
                     authenticated: true,
                     away: false,
                     opening: false,
@@ -532,6 +553,148 @@ async fn an_edit_changes_the_songs_held_of_a_whole_playlist_and_drops_a_part_of_
     );
 }
 
+/// Waits until the disk has these songs of the playlist `p`, or nothing of it.
+async fn on_disk(folder: &std::path::Path, wanted: Option<&[&str]>) {
+    let cache = storage::Cache::at(folder.join("cache.sqlite"));
+    let pages = archive::playlist_pages::PlaylistPages::new(cache, SLUG);
+    eventually(|| {
+        let kept = pages.read(&music::ItemId::provider("p"));
+        kept.as_ref().map(|kept| names(&kept.tracks)) == wanted.map(<[&str]>::to_vec)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_whole_playlist_is_there_after_a_restart_and_is_renewed_behind_its_page() {
+    let rig = Rig::new(Made::default());
+    let opened = &rig.pages.opened;
+    assert!(!opened.recall(&rig.accounts, SLUG, "p").await.unwrap());
+    opened
+        .finish(&rig.accounts, SLUG, &rig.signed, "p")
+        .await
+        .unwrap();
+    on_disk(&rig.folder, Some(&["a", "b", "c"])).await;
+    let rig = rig.restart();
+    let opened = &rig.pages.opened;
+    assert!(opened.recall(&rig.accounts, SLUG, "p").await.unwrap());
+    *rig.api.short.lock().unwrap() = Some(vec!["a", "d"]);
+    // What the disk had stands until the service has answered.
+    let known = || opened.known(&rig.accounts, SLUG, &rig.signed, "p");
+    assert_eq!(names(&known().await.unwrap().tracks), ["a", "b", "c"]);
+    opened
+        .renew(&rig.accounts, SLUG, &rig.signed, "p")
+        .await
+        .unwrap();
+    assert_eq!(names(&known().await.unwrap().tracks), ["a", "d"]);
+    on_disk(&rig.folder, Some(&["a", "d"])).await;
+    // Songs were added, and only the service knows where.
+    opened.forget_playlist(SLUG, "p");
+    on_disk(&rig.folder, None).await;
+}
+
+#[tokio::test]
+async fn a_playlist_changed_while_it_is_renewed_stays_as_the_change_left_it() {
+    let gate = Arc::new(Notify::new());
+    let rig = Rig::new(Made {
+        short: Mutex::new(Some(vec!["a", "b"])),
+        gate: Some(gate.clone()),
+        ..Made::default()
+    });
+    let opened = &rig.pages.opened;
+    gate.notify_one();
+    opened
+        .playlist(&rig.accounts, SLUG, &rig.signed, "p")
+        .await
+        .unwrap();
+    let renewed = opened.renew(&rig.accounts, SLUG, &rig.signed, "p");
+    let changed = async {
+        opened.amend_songs(SLUG, "p", |songs| songs.truncate(1));
+        gate.notify_one();
+    };
+    let (renewed, ()) = futures::join!(renewed, changed);
+    renewed.unwrap();
+    let held = opened
+        .known(&rig.accounts, SLUG, &rig.signed, "p")
+        .await
+        .unwrap();
+    assert_eq!(names(&held.tracks), ["a"]);
+}
+
+#[tokio::test]
+async fn a_signed_out_account_leaves_no_playlist_behind() {
+    let gate = Arc::new(Notify::new());
+    let rig = Rig::new(Made {
+        short: Mutex::new(Some(vec!["a"])),
+        gate: Some(gate.clone()),
+        ..Made::default()
+    });
+    let opened = &rig.pages.opened;
+    let read = || opened.playlist(&rig.accounts, SLUG, &rig.signed, "p");
+    gate.notify_one();
+    read().await.unwrap();
+    // The write of what was just read may still wait.
+    rig.pages.forget(SLUG);
+    assert!(!opened.recall(&rig.accounts, SLUG, "p").await.unwrap());
+    let left = async {
+        rig.pages.forget(SLUG);
+        gate.notify_one();
+    };
+    let (late, ()) = futures::join!(read(), left);
+    late.unwrap();
+    assert!(!opened.recall(&rig.accounts, SLUG, "p").await.unwrap());
+}
+
+#[tokio::test]
+async fn a_change_to_a_part_of_a_playlist_takes_its_old_copy_off_the_disk() {
+    let rig = Rig::new(Made::default());
+    let opened = &rig.pages.opened;
+    opened
+        .finish(&rig.accounts, SLUG, &rig.signed, "p")
+        .await
+        .unwrap();
+    // The page is opened again and only its first songs are in when the name changes.
+    opened
+        .playlist(&rig.accounts, SLUG, &rig.signed, "p")
+        .await
+        .unwrap();
+    opened.amend(SLUG, "p", |list| list.name = "New".to_owned());
+    on_disk(&rig.folder, None).await;
+}
+
+#[tokio::test]
+async fn what_follows_an_album_is_told_apart_by_its_artist() {
+    let rig = Rig::new(Made::default());
+    let catalog = rig.pages.opened.catalog(SLUG, &rig.signed);
+    catalog.beside("one", None).await.unwrap();
+    assert!(catalog.peek_beside("one", None).is_some());
+    assert!(catalog.peek_beside("one", Some("ada")).is_none());
+    catalog.similar("ada", Some("one")).await.unwrap();
+    assert!(catalog.peek_similar("ada").is_some());
+    assert!(catalog.peek_beside("one", Some("ada")).is_some());
+}
+
+#[tokio::test]
+async fn an_album_is_read_once_for_each_session() {
+    let rig = Rig::new(Made::default());
+    let opened = &rig.pages.opened;
+    let kept = |signed: &Arc<Signed>| {
+        opened
+            .catalog(SLUG, signed)
+            .pages
+            .peek_album("one")
+            .is_some()
+    };
+    assert!(!kept(&rig.signed));
+    for _ in 0..2 {
+        let catalog = opened.catalog(SLUG, &rig.signed);
+        catalog.pages.album("one").await.unwrap();
+    }
+    assert!(kept(&rig.signed));
+    assert_eq!(rig.api.asked.load(Ordering::Relaxed), 1);
+    let other = Rig::over(rig.folder.clone(), rig.api.clone());
+    assert!(!kept(&other.signed));
+}
+
 #[tokio::test]
 async fn an_edited_playlist_changes_in_the_library_at_once() {
     let rig = Rig::new(Made::default());
@@ -659,6 +822,44 @@ async fn an_empty_home_is_mixed_from_the_library_and_asked_for_again() {
     assert_eq!(feeds.last().unwrap().quick_picks.len(), 2);
 }
 
+#[tokio::test]
+async fn a_home_says_that_quick_picks_are_on_their_way_until_the_mix_is_in() {
+    tokio::time::pause();
+    let full = || music::HomeFeed {
+        sections: vec![shelf("first")],
+        ..Default::default()
+    };
+    // The last service answers only when it is asked again, after a first mix that came out empty.
+    for (homes, liked, picks) in [
+        (vec![full()], vec!["a", "b"], 2),
+        (vec![full()], Vec::new(), 0),
+        (vec![music::HomeFeed::default(), full()], Vec::new(), 0),
+    ] {
+        let rig = Rig::new(Made {
+            homes: Mutex::new(homes.into()),
+            liked: Mutex::new(vec![Some(liked)]),
+            ..Made::default()
+        });
+        let sink = Arc::new(Feeds::default());
+        let (accounts, signed) = (rig.accounts.clone(), rig.signed.clone());
+        let homes = &rig.pages.homes;
+        homes
+            .read(accounts, SLUG.to_owned(), signed, sink.clone())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        eventually(|| {
+            let feeds = sink.0.lock().unwrap();
+            feeds.last().is_some_and(|feed| !feed.picking)
+        })
+        .await;
+        let feeds = sink.0.lock().unwrap();
+        assert!(feeds[0].picking && feeds[0].quick_picks.is_empty());
+        assert_eq!(feeds.last().unwrap().quick_picks.len(), picks);
+        assert_eq!(feeds.last().unwrap().shelves.len(), 1);
+    }
+}
+
 #[derive(Default)]
 struct Hits(Mutex<Vec<SearchResults>>);
 
@@ -698,4 +899,63 @@ async fn a_search_lists_the_library_first_and_asks_again_only_after_a_failure() 
     search().await.unwrap();
     search().await.unwrap();
     assert_eq!(rig.api.asked.load(Ordering::Relaxed) - before, 2);
+}
+
+#[tokio::test]
+async fn the_releases_are_read_until_their_list_grows() {
+    let rig = Rig::new(Made::default());
+    let catalog = rig.pages.opened.catalog(SLUG, &rig.signed);
+    let release = |id: &str, name: &str, date: &str, tracks| music::Album {
+        id: ItemId::provider(id),
+        name: name.into(),
+        release_type: match tracks {
+            1 => music::ReleaseType::Single,
+            _ => music::ReleaseType::Album,
+        },
+        release_date: music::ReleaseDate::parse(date),
+        track_count: tracks,
+        ..music::Album::default()
+    };
+    let (sender, pages) = tokio::sync::mpsc::channel(8);
+    // Every album made here holds the song "a".
+    let albums = vec![release("record", "Record", "2025-05-01", 9)];
+    let releases = Releases::new(albums, false, Some(pages));
+    for (id, name, date) in [
+        ("remix", "b", "2025-04-02"),
+        ("ahead", "a", "2025-04-01"),
+        ("old", "c", "2011-01-01"),
+    ] {
+        let items = vec![release(id, name, date, 1)];
+        sender.send(Ok(Page { total: None, items })).await.unwrap();
+    }
+    drop(sender);
+    let shown = |filter| {
+        let known = releases.known();
+        let listed = known.list(filter);
+        let seats = listed.seats.into_iter();
+        let ids: Vec<_> = seats
+            .map(|seat| known.albums()[seat].id.as_str().to_owned())
+            .collect();
+        (ids.join(" "), listed.whole)
+    };
+    let all = ReleaseFilter::All;
+    assert_eq!(shown(all), (String::new(), false));
+    releases.read_on(&catalog, all).await;
+    assert_eq!(shown(all), ("record".into(), false));
+    releases.read_on(&catalog, all).await;
+    assert_eq!(shown(all), ("record remix".into(), false));
+    releases.read_on(&catalog, all).await;
+    assert_eq!(shown(all), ("record remix old".into(), false));
+    releases.read_on(&catalog, all).await;
+    assert_eq!(shown(all), ("record remix old".into(), true));
+    let singles = shown(ReleaseFilter::Singles);
+    assert_eq!(singles, ("remix ahead old".into(), true));
+    assert!(!releases.broke());
+
+    // A page that fails ends the list for now, and the next page that is opened reads it anew.
+    let (sender, pages) = tokio::sync::mpsc::channel(8);
+    let releases = Releases::new(Vec::new(), false, Some(pages));
+    sender.send(Err(anyhow::anyhow!("gone"))).await.unwrap();
+    releases.read_on(&catalog, all).await;
+    assert!(releases.known().list(all).whole && releases.broke());
 }

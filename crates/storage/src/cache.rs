@@ -149,6 +149,15 @@ impl Cache {
         Ok(())
     }
 
+    /// Drops the value under `key`, if there is one.
+    pub fn remove(&self, key: &str) -> Result<()> {
+        let connection = self.open()?;
+        connection
+            .execute("DELETE FROM snapshots WHERE key = ?", params![key])
+            .context("cannot drop a cached value")?;
+        Ok(())
+    }
+
     /// Drops every key under `prefix`, which is how a whole provider is forgotten at once.
     pub fn forget(&self, prefix: &str) -> Result<()> {
         let connection = self.open()?;

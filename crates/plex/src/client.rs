@@ -6,13 +6,15 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use engine::Loudness;
+use music::answer::{self, Bounded as _, MOST_ENTRIES};
 use music::features::{CollectionRadio, PlaylistOrder, Radio, SmartPlaylists};
+use music::fitted;
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, ArtistRef, Genre,
     GenreDetail, GenreItem, GenreSection, HomeFeed, ItemId, MediaKind, MusicApi, Page, Pages,
     Playlist, PlaylistDetail, RadioSeed, ReleaseType, Report, Rule, RuleVocabulary, SUGGESTIONS,
     SavedArtist, SignInFailure, SignInProblem, SmartPlaylist, SmartPlaylistUpdate, SmartRules,
-    Track, TrackId, TrackMeta, UserProfile, distinct_covers, escape,
+    Track, TrackId, TrackMeta, UserProfile, distinct_covers, editions, escape,
 };
 use reqwest::Method;
 use reqwest::header::{ACCEPT, HeaderMap, HeaderValue};
@@ -29,11 +31,11 @@ const IDENTIFIER: &str = "com.plexapp.plugins.library";
 const TRANSCODE: &str = "/photo/:/transcode?width=";
 const FILLED: &str = "&minSize=1&upscale=1&url=";
 /// The numbers Plex gives the kinds of item a music library lists.
-const ARTISTS: &str = "8";
-const ALBUMS: &str = "9";
-const TRACKS: &str = "10";
+pub(crate) const ARTISTS: &str = "8";
+pub(crate) const ALBUMS: &str = "9";
+pub(crate) const TRACKS: &str = "10";
 /// A rating of five stars, which is what a favorite is.
-const FAVORITE: &str = "10";
+pub(crate) const FAVORITE: &str = "10";
 const JSON: &str = "application/json";
 /// What a request for a file or a lyrics sidecar accepts. Plex turns a lyrics stream into JSON
 /// when asked for JSON.
@@ -45,7 +47,14 @@ const RADIO_SIZE: usize = 25;
 const RADIO_COUNT: &str = "25";
 const HOME_SONGS: &str = "25";
 const HOME_ALBUMS: &str = "12";
+/// How many items one request asks for by id.
+const IDS: usize = 400;
 const SIMILAR_ARTISTS: &str = "10";
+/// Lists the songs of an artist by how often they were played, then newest album first and each
+/// album as it is heard. Among unplayed songs Plex puts one that was rated or marked unplayed first,
+/// and the ids settle every tie, so no song falls between two pages.
+const ARTIST_ORDER: &str = "viewCount:desc,album.year:desc,album.originallyAvailableAt:desc,\
+                            album.titleSort,album.id,track.absoluteIndex,track.id";
 /// How long an ordinary request waits for the server. A stream has no such limit.
 const TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT: Duration = Duration::from_secs(5);
@@ -70,18 +79,18 @@ pub struct Details {
 
 #[derive(Clone)]
 pub struct PlexClient {
-    inner: Arc<Inner>,
+    pub(crate) inner: Arc<Inner>,
 }
 
-struct Inner {
+pub(crate) struct Inner {
     http: reqwest::Client,
     /// Talks to plex.tv, which can take longer to connect to than a server on the same network.
-    tv: reqwest::Client,
-    client_id: String,
+    pub(crate) tv: reqwest::Client,
+    pub(crate) client_id: String,
     /// The slug of the account this client signs in as, which names the file a new address
     /// is kept in.
     slug: &'static str,
-    stored: Credentials,
+    pub(crate) stored: Credentials,
     /// The address of the server that last answered. It moves when the server does.
     uri: RwLock<String>,
     /// Set once the server refuses the token, so the session knows to sign in again.
@@ -96,6 +105,7 @@ impl PlexClient {
             .connect_timeout(CONNECT)
             .read_timeout(STALL)
             .https_only(true)
+            .redirect(music::link::same_host())
             .build()
             .context("cannot build the plex http client")?;
         let tv = reqwest::Client::builder()
@@ -237,13 +247,13 @@ impl PlexClient {
         let envelope: Envelope = self
             .request(Method::GET, path, query)
             .await?
-            .json()
+            .json_within()
             .await
             .with_context(|| format!("cannot read the plex answer for {path}"))?;
         Ok(envelope.container)
     }
 
-    async fn items(&self, path: &str, query: &[(&str, &str)]) -> Result<Vec<Item>> {
+    pub(crate) async fn items(&self, path: &str, query: &[(&str, &str)]) -> Result<Vec<Item>> {
         Ok(self.container(path, query).await?.metadata)
     }
 
@@ -279,8 +289,12 @@ impl PlexClient {
             let fetched = page.metadata.len();
             let total = page.total_size;
             items.extend(page.metadata);
-            if fetched == 0 || total.is_some_and(|total| items.len() >= total) {
+            let ended = fetched == 0 || total.is_some_and(|total| items.len() >= total);
+            if ended {
                 return Ok(items);
+            }
+            if items.len() >= MOST_ENTRIES {
+                return Err(answer::endless());
             }
         }
     }
@@ -321,7 +335,12 @@ impl PlexClient {
                     return;
                 }
                 start += fetched;
-                if fetched == 0 || total.is_some_and(|total| start >= total) {
+                let ended = fetched == 0 || total.is_some_and(|total| start >= total);
+                if ended {
+                    return;
+                }
+                if start >= MOST_ENTRIES {
+                    sender.send(Err(answer::endless())).await.ok();
                     return;
                 }
             }
@@ -329,7 +348,7 @@ impl PlexClient {
         receiver
     }
 
-    fn section(&self, tail: &str) -> String {
+    pub(crate) fn section(&self, tail: &str) -> String {
         format!("/library/sections/{}{tail}", self.inner.stored.section.key)
     }
 
@@ -363,7 +382,7 @@ impl PlexClient {
         ))
     }
 
-    fn track(&self, item: Item) -> Track {
+    pub(crate) fn track(&self, item: Item) -> Track {
         let album_artist = item.grandparent_title.clone().unwrap_or_default();
         let artist_refs = match album_artist.is_empty() {
             true => Vec::new(),
@@ -402,7 +421,7 @@ impl PlexClient {
                 .filter(|id| !id.is_empty())
                 .map(ItemId::provider),
             cover: cover.map(Into::into),
-            duration: Duration::from_millis(item.duration.unwrap_or(0)),
+            duration: music::length(Duration::from_millis(item.duration.unwrap_or(0))),
             added_at: item.added_at,
             popularity: 0,
             explicit: false,
@@ -415,9 +434,10 @@ impl PlexClient {
             .into(),
             ..Default::default()
         }
+        .fitted()
     }
 
-    fn album(&self, item: Item) -> Album {
+    pub(crate) fn album(&self, item: Item) -> Album {
         let artist = item.parent_title.clone().unwrap_or_default();
         let artist_refs = match artist.is_empty() {
             true => Vec::new(),
@@ -431,18 +451,12 @@ impl PlexClient {
                 channel: false,
             }],
         };
-        let formats: Vec<&str> = item.format.iter().map(|tag| tag.tag.as_str()).collect();
-        let compilation = formats
-            .iter()
-            .any(|format| format.eq_ignore_ascii_case("compilation"));
         let year = item.year.unwrap_or(0);
         Album {
+            explicit: false,
             cover: self.image(item.thumb.as_deref(), 300),
             cover_large: self.image(item.thumb.as_deref(), 600),
-            release_type: match formats.is_empty() {
-                true => ReleaseType::Album,
-                false => ReleaseType::from_musicbrainz(formats, compilation),
-            },
+            release_type: release_type(&item),
             release_date: item
                 .originally_available_at
                 .as_deref()
@@ -458,15 +472,17 @@ impl PlexClient {
             copyrights: Vec::new(),
             added_at: item.added_at,
         }
+        .fitted()
     }
 
-    fn artist_card(&self, item: Item) -> SavedArtist {
+    pub(crate) fn artist_card(&self, item: Item) -> SavedArtist {
         SavedArtist {
             cover: self.image(item.thumb.as_deref(), 300),
             id: ItemId::provider(item.rating_key),
             name: item.title,
             added_at: item.added_at,
         }
+        .fitted()
     }
 
     fn playlist_card(&self, item: Item) -> Playlist {
@@ -487,6 +503,7 @@ impl PlexClient {
             modified_at: item.updated_at,
             read_only: item.smart || item.content.is_some(),
         }
+        .fitted()
     }
 
     /// Sets how the listener rates an item. Five stars is a favorite, and `-1` takes a rating
@@ -533,9 +550,23 @@ impl PlexClient {
         Ok(tracks)
     }
 
-    /// The releases of an artist.
+    /// Every song on the releases of an artist in `ARTIST_ORDER`.
+    async fn songs_of(&self, artist_id: &str) -> Result<Vec<Track>> {
+        let query = [
+            ("type", TRACKS),
+            ("artist.id", artist_id),
+            ("sort", ARTIST_ORDER),
+        ];
+        let songs = self
+            .listing(&self.section("/all"), &query)
+            .await
+            .context("cannot load the songs of the artist")?;
+        Ok(songs.into_iter().map(|item| self.track(item)).collect())
+    }
+
+    /// The releases of an artist, with the kind and the number of tracks of each.
     async fn artist_albums(&self, artist_id: &str) -> Result<Vec<Album>> {
-        Ok(self
+        let mut items = self
             .listing(
                 &format!(
                     "/library/metadata/{}/children",
@@ -543,10 +574,35 @@ impl PlexClient {
                 ),
                 &[],
             )
-            .await?
-            .into_iter()
-            .map(|item| self.album(item))
-            .collect())
+            .await?;
+        if let Err(error) = self.complete(&mut items).await {
+            log::warn!("plex: cannot read the kinds of the artist's releases: {error:#}");
+        }
+        Ok(items.into_iter().map(|item| self.album(item)).collect())
+    }
+
+    /// Puts everything the server knows of `items` in their place. A listing leaves out how many
+    /// tracks an album has and whether it is a single, which Plex only says of items asked for by
+    /// their ids. Those go in batches, since a proxy in front of the server may refuse a long address.
+    async fn complete(&self, items: &mut [Item]) -> Result<()> {
+        for batch in items.chunks_mut(IDS) {
+            let ids: Vec<_> = batch
+                .iter()
+                .map(|item| escape::component(&item.rating_key))
+                .collect();
+            let mut whole: HashMap<String, Item> = self
+                .items(&format!("/library/metadata/{}", ids.join(",")), &[])
+                .await?
+                .into_iter()
+                .map(|item| (item.rating_key.clone(), item))
+                .collect();
+            for item in batch {
+                if let Some(found) = whole.remove(&item.rating_key) {
+                    *item = found;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The tracks of an artist that have been played the most.
@@ -557,7 +613,7 @@ impl PlexClient {
                 &[
                     ("type", TRACKS),
                     ("artist.id", artist_id),
-                    ("sort", "viewCount:desc"),
+                    ("sort", ARTIST_ORDER),
                     ("X-Plex-Container-Start", "0"),
                     ("X-Plex-Container-Size", "10"),
                 ],
@@ -568,15 +624,21 @@ impl PlexClient {
             .collect())
     }
 
-    /// Up to `SUGGESTIONS` of the artist's own releases other than the one the page is on.
-    async fn more_from_artist(&self, album_id: &str, artist_id: &str) -> Result<Vec<Album>> {
-        Ok(self
-            .artist_albums(artist_id)
-            .await?
-            .into_iter()
-            .filter(|album| album.id.as_str() != album_id)
-            .take(SUGGESTIONS)
-            .collect())
+    /// The other versions of the album the page is on, then up to `SUGGESTIONS` of the artist's
+    /// other releases, each album once.
+    async fn more_from_artist(
+        &self,
+        album_id: &str,
+        artist_id: &str,
+    ) -> Result<(Vec<Album>, Vec<Album>)> {
+        let mut releases = self.artist_albums(artist_id).await?;
+        let shown = ItemId::provider(album_id);
+        let versions = editions::versions(&releases, &shown);
+        releases
+            .retain(|album| album.id != shown && !versions.iter().any(|held| held.id == album.id));
+        let mut more = editions::distinct(releases);
+        more.truncate(SUGGESTIONS);
+        Ok((versions, more))
     }
 
     /// Artists the server lists as similar, when it has analysed the library.
@@ -613,7 +675,7 @@ impl PlexClient {
 
     /// A listing of the section's albums, tracks or artists, ordered by `sort`, that the
     /// listener has played, newest first when the order is by play.
-    async fn ordered(&self, kind: &str, sort: &str, count: &str) -> Result<Vec<Item>> {
+    pub(crate) async fn ordered(&self, kind: &str, sort: &str, count: &str) -> Result<Vec<Item>> {
         self.items(
             &self.section("/all"),
             &[
@@ -763,7 +825,7 @@ impl PlexClient {
                 ANY,
             )
             .await?
-            .text()
+            .text_within()
             .await
             .context("cannot read the lyrics")?;
         Ok(Some(text))
@@ -822,6 +884,7 @@ impl MusicApi for PlexClient {
         let user = &self.inner.stored.user;
         Ok(UserProfile {
             id: user.id.clone(),
+            page: Some(user.id.clone()),
             display_name: user.name.clone(),
             avatar: user.avatar.clone(),
         })
@@ -839,7 +902,10 @@ impl MusicApi for PlexClient {
             cover_large: self.image(item.thumb.as_deref(), 600),
             banner: None,
             followers: None,
-            biography: item.summary.filter(|text| !text.trim().is_empty()),
+            biography: item
+                .summary
+                .filter(|text| !text.trim().is_empty())
+                .map(fitted::prose),
             name: item.title,
             monthly_listeners: None,
             top_tracks: top_tracks.unwrap_or_default(),
@@ -855,6 +921,22 @@ impl MusicApi for PlexClient {
         Ok(ArtistCatalogue::default())
     }
 
+    /// Every song of the artist's releases in `ARTIST_ORDER`, so it begins with the popular ones the
+    /// artist page shows.
+    async fn artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
+        Ok(music::artist_songs(
+            self.songs_of(artist_id).await?,
+            artist_id,
+        ))
+    }
+
+    async fn all_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
+        let (songs, albums) =
+            tokio::try_join!(self.songs_of(artist_id), self.artist_albums(artist_id))
+                .context("cannot load the releases of the artist")?;
+        Ok(music::discography(songs, &music::newest_first(albums)))
+    }
+
     async fn artist_profile(&self, artist_id: &str) -> Result<ArtistProfile> {
         let item = self
             .metadata(artist_id)
@@ -862,7 +944,10 @@ impl MusicApi for PlexClient {
             .context("cannot load the artist")?;
         Ok(ArtistProfile {
             cover_large: self.image(item.thumb.as_deref(), 600),
-            biography: item.summary.filter(|text| !text.trim().is_empty()),
+            biography: item
+                .summary
+                .filter(|text| !text.trim().is_empty())
+                .map(fitted::prose),
             name: item.title,
         })
     }
@@ -1019,7 +1104,7 @@ impl MusicApi for PlexClient {
             )
             .await
             .context("cannot create the playlist")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the new playlist")?;
         let id = created
@@ -1204,13 +1289,9 @@ impl MusicApi for PlexClient {
         if let Err(error) = &similar {
             log::debug!("plex: no similar artists: {error:#}");
         }
-        let mut seen = HashSet::new();
-        let also_like = more_by
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|album| seen.insert(album.id.clone()))
-            .collect();
+        let (versions, also_like) = more_by.unwrap_or_default();
         Ok(AlbumCatalogue {
+            versions,
             also_like,
             similar: similar.unwrap_or_default(),
         })
@@ -1385,10 +1466,14 @@ impl MusicApi for PlexClient {
         Ok(genres
             .directory
             .into_iter()
-            .map(|genre| Genre {
-                id: ItemId::provider(genre.key),
-                name: genre.title,
-                cover: None,
+            .map(|genre| {
+                let mut name = genre.title;
+                fitted::name(&mut name);
+                Genre {
+                    id: ItemId::provider(genre.key),
+                    name,
+                    cover: None,
+                }
             })
             .collect())
     }
@@ -1583,7 +1668,7 @@ impl SmartPlaylists for PlexClient {
             )
             .await
             .context("cannot create the smart playlist")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the new smart playlist")?;
         created
@@ -1722,6 +1807,13 @@ impl PlexClient {
     }
 }
 
+/// The kind of an album. Plex tells an EP or a single by the format and a compilation by the
+/// subformat, and says neither of an album nobody gave a kind.
+fn release_type(item: &Item) -> ReleaseType {
+    let kinds = item.format.iter().chain(&item.subformat);
+    ReleaseType::from_musicbrainz(kinds.map(|kind| kind.tag.as_str()), false)
+}
+
 /// The length, loudness, file and label of a track, from what the server says about it.
 fn details_of(item: &Item) -> Details {
     let part = item.media.iter().flat_map(|media| &media.part).next();
@@ -1806,4 +1898,27 @@ pub fn thumbnail_at(url: &str, edge: u32) -> Option<String> {
     Some(format!(
         "{server}{TRANSCODE}{side}&height={side}{FILLED}{rest}"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_albums_kind_comes_from_its_format_and_its_subformat() {
+        let kind = |format: &str, subformat: &str| {
+            let item = serde_json::json!({
+                "ratingKey": "50",
+                "title": "MTV Unplugged in New York",
+                "leafCount": 14,
+                "Format": [{ "id": 52, "filter": "format=52", "tag": format }],
+                "Subformat": [{ "id": 53, "filter": "subformat=53", "tag": subformat }],
+            });
+            release_type(&serde_json::from_value(item).unwrap())
+        };
+        assert_eq!(kind("Album", "Live"), ReleaseType::Album);
+        assert_eq!(kind("Album", "Compilation"), ReleaseType::Compilation);
+        assert_eq!(kind("EP", "Live"), ReleaseType::Ep);
+        assert_eq!(release_type(&Item::default()), ReleaseType::Album);
+    }
 }

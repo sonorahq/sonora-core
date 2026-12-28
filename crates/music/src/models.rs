@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ItemId, ReleaseDate, TrackId};
+use crate::{Isrc, ItemId, ReleaseDate, TrackId};
 
 /// A size of the same cover that a provider can name without fetching anything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,21 +19,16 @@ pub enum CoverSize {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UserProfile {
+    /// What the listening history and other data kept for the account are filed under, so it
+    /// never changes for an account.
     pub id: String,
+    /// The id [`crate::features::Profiles`] opens the account's own page by, which is also the one
+    /// its playlists and comments carry. `None` for an account that has no page.
+    pub page: Option<String>,
     pub display_name: String,
     /// A picture for the account, when the provider hands one out. `None` falls back to the
     /// initials of `display_name`.
     pub avatar: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct UserDetail {
-    pub id: String,
-    pub name: String,
-    pub avatar: Option<String>,
-    pub followers: Option<u64>,
-    pub following: Option<u64>,
-    pub playlists: Vec<Playlist>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -510,6 +505,15 @@ fn share<T: Eq + Hash + ?Sized>(seen: &mut HashSet<Arc<T>>, value: &mut Arc<T>) 
     }
 }
 
+/// The longest a track may claim to be, 30 days. A server or another listener can name any length, and
+/// adding or converting a few absurd ones overflows.
+pub const LONGEST_TRACK: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// `claimed` as the length of a track, held to [`LONGEST_TRACK`].
+pub fn length(claimed: Duration) -> Duration {
+    claimed.min(LONGEST_TRACK)
+}
+
 /// An internet radio station: a name and the address of a stream that never ends. Sonora keeps
 /// stations of its own, and a server such as Navidrome can list more.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -542,6 +546,7 @@ impl RadioStation {
             playable: true,
             ..Track::default()
         }
+        .fitted()
     }
 
     /// The picture to draw for the station: the listener's own, else the server's.
@@ -747,6 +752,8 @@ pub struct Album {
     pub release_type: ReleaseType,
     pub year: i32,
     pub track_count: u32,
+    /// Whether the provider marks the release as explicit. False where it does not say.
+    pub explicit: bool,
     #[serde(deserialize_with = "crate::calendar::lenient")]
     pub release_date: Option<ReleaseDate>,
     pub label: String,
@@ -846,13 +853,16 @@ impl AlbumDetail {
 /// part alone.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AlbumCatalogue {
+    /// The other versions of the album, such as a deluxe edition or a remaster, plainest first, as
+    /// [`crate::editions::versions`] orders them. The lists below hold none of them.
+    pub versions: Vec<Album>,
     pub also_like: Vec<Album>,
     pub similar: Vec<SavedArtist>,
 }
 
 impl AlbumCatalogue {
     pub fn is_empty(&self) -> bool {
-        self.also_like.is_empty() && self.similar.is_empty()
+        self.versions.is_empty() && self.also_like.is_empty() && self.similar.is_empty()
     }
 }
 
@@ -1334,6 +1344,9 @@ impl LyricsLane {
 #[serde(default)]
 pub struct RomanizedText {
     pub text: String,
+    /// The parts of `text` in order and when each is sung, for a line whose own words are timed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<Vec<LyricsWord>>,
     pub writing_system: WritingSystem,
 }
 
@@ -1397,6 +1410,8 @@ pub struct LyricsQuery {
     pub artist: String,
     pub album: Option<String>,
     pub duration: Duration,
+    /// The recording's code, which a source that knows it answers for whatever the song is called.
+    pub isrc: Option<Isrc>,
     pub track: Option<TrackKey>,
 }
 
@@ -1421,6 +1436,13 @@ impl LyricsQuery {
             && self.album == other.album
             && self.track == other.track
             && self.fits_length(other.duration)
+            && self.fits_recording(other.isrc.as_ref())
+    }
+
+    /// Whether a song listed with `isrc` is the recording asked about. A listing that leaves the
+    /// code out still is, while a code learned where none was known is a new question.
+    pub fn fits_recording(&self, isrc: Option<&Isrc>) -> bool {
+        isrc.is_none() || self.isrc.as_ref() == isrc
     }
 
     /// Whether a song of `duration` is as long as the one asked about, give or take the rounding
@@ -1445,6 +1467,8 @@ pub struct LyricsHit {
     pub artist: String,
     pub album: Option<String>,
     pub duration: Option<Duration>,
+    /// The recording the source keeps the sheet under, where it says.
+    pub isrc: Option<Isrc>,
     pub writers: Vec<String>,
     /// The page and submitter a community source asks to be credited with for this one sheet,
     /// on top of its own name.
@@ -1792,5 +1816,12 @@ mod tests {
             ..listed.clone()
         };
         assert!(!unlisted.asks_same(&listed));
+        // so is a recording code, while a listing that drops the code asks nothing new
+        let coded = LyricsQuery {
+            isrc: Isrc::read("GBAAP0300011"),
+            ..listed.clone()
+        };
+        assert!(!listed.asks_same(&coded));
+        assert!(coded.asks_same(&listed));
     }
 }

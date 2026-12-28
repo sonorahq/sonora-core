@@ -5,7 +5,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use futures::StreamExt as _;
-use moka::{future::Cache, sync::Cache as SyncCache};
+use moka::{future::Cache, policy::EvictionPolicy, sync::Cache as SyncCache};
 use music::Features;
 use music::features::SongPages;
 use music::{
@@ -17,6 +17,8 @@ use tokio::sync::mpsc;
 use crate::playlist_pages::{self, PlaylistPages, Stamp};
 
 const ARTISTS: usize = 32;
+/// How many artists have every song of theirs at hand.
+const ARTIST_SONGS: usize = 8;
 const ARTIST_PROFILES: usize = 64;
 const ALBUMS: usize = 48;
 const ALBUM_CATALOGUES: usize = 48;
@@ -54,6 +56,10 @@ trait CatalogBackend: Send + Sync {
         _preview: mpsc::Sender<ArtistCatalogue>,
     ) -> Result<ArtistCatalogue> {
         self.artist_catalogue(id, known).await
+    }
+
+    async fn artist_songs(&self, id: &str) -> Result<Vec<Track>> {
+        Ok(self.artist(id).await?.top_tracks)
     }
 
     async fn artist_profile(&self, id: &str) -> Result<ArtistProfile>;
@@ -126,6 +132,11 @@ impl CatalogBackend for ApiBackend {
             .artist_catalogue_with_preview(id, known, preview)
             .await
     }
+    async fn artist_songs(&self, id: &str) -> Result<Vec<Track>> {
+        let mut songs = self.0.all_artist_tracks(id).await?;
+        music::share_text(&mut songs);
+        Ok(songs)
+    }
     async fn artist_profile(&self, id: &str) -> Result<ArtistProfile> {
         self.0.artist_profile(id).await
     }
@@ -189,7 +200,8 @@ impl CatalogBackend for ApiBackend {
     }
 }
 
-/// The latest answers of one kind. Several callers asking for the same id share one read.
+/// The latest answers of one kind. Several callers asking for the same id share one read, and the
+/// answer asked for longest ago makes room for a new one.
 pub struct CatalogCache<T> {
     cache: Cache<String, Arc<T>>,
     ready: SyncCache<String, Weak<T>>,
@@ -198,8 +210,14 @@ pub struct CatalogCache<T> {
 impl<T: Send + Sync + 'static> CatalogCache<T> {
     pub fn new(capacity: usize) -> Self {
         Self {
-            cache: Cache::new(capacity as u64),
-            ready: SyncCache::new(capacity as u64),
+            cache: Cache::builder()
+                .max_capacity(capacity as u64)
+                .eviction_policy(EvictionPolicy::lru())
+                .build(),
+            ready: SyncCache::builder()
+                .max_capacity(capacity as u64)
+                .eviction_policy(EvictionPolicy::lru())
+                .build(),
         }
     }
 
@@ -245,16 +263,35 @@ pub struct SongPage {
     pub playcount: Option<u64>,
 }
 
+/// The part of a [`SongPage`] that tells what the song is, which is ready before its people are.
+pub struct SongHead {
+    pub track: Track,
+    pub album: Option<Arc<AlbumDetail>>,
+    pub playcount: Option<u64>,
+}
+
+/// The part of a [`SongPage`] that tells who made the song.
+pub struct SongPeople {
+    pub credits: Vec<Credit>,
+    /// The profile of the artist the track names first.
+    pub artist: Option<Arc<ArtistProfile>>,
+    /// The pictures of everyone credited, by their id.
+    pub portraits: HashMap<String, String>,
+}
+
 /// The pages of one account's provider, kept for the session so one opened again costs no request.
 /// It lives as long as the session it was made for.
 pub struct CatalogSource {
     backend: Arc<dyn CatalogBackend>,
     artists: CatalogCache<Artist>,
     catalogues: CatalogCache<ArtistCatalogue>,
+    artist_songs: CatalogCache<Vec<Track>>,
     artist_profiles: CatalogCache<ArtistProfile>,
     albums: CatalogCache<AlbumDetail>,
     album_catalogues: CatalogCache<AlbumCatalogue>,
     songs: CatalogCache<SongPage>,
+    song_heads: CatalogCache<SongHead>,
+    song_people: CatalogCache<SongPeople>,
     /// Where every whole playlist read is kept, for a provider whose playlists are worth it.
     pages: Option<PlaylistPages>,
     /// Whole playlists read while the pointer rested on a link to them, each handed to the one
@@ -307,10 +344,13 @@ impl CatalogSource {
             backend,
             artists: CatalogCache::new(ARTISTS),
             catalogues: CatalogCache::new(ARTISTS),
+            artist_songs: CatalogCache::new(ARTIST_SONGS),
             artist_profiles: CatalogCache::new(ARTIST_PROFILES),
             albums: CatalogCache::new(ALBUMS),
             album_catalogues: CatalogCache::new(ALBUM_CATALOGUES),
             songs: CatalogCache::new(SONGS),
+            song_heads: CatalogCache::new(SONGS),
+            song_people: CatalogCache::new(SONGS),
             pages: None,
             ahead: Cache::builder()
                 .max_capacity(AHEAD)
@@ -349,6 +389,30 @@ impl CatalogSource {
     pub async fn invalidate_artist(&self, id: &str) {
         self.artists.invalidate(id).await;
         self.catalogues.invalidate(id).await;
+        self.artist_songs.invalidate(id).await;
+    }
+
+    /// The releases of the artist as far as their page has read them.
+    pub fn peek_artist_releases(&self, id: &str) -> Vec<Album> {
+        let whole = self.catalogues.peek(id).map(|whole| whole.albums.clone());
+        whole
+            .filter(|albums| !albums.is_empty())
+            .or_else(|| Some(self.artists.peek(id)?.albums.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Every song of the artist once [`Self::artist_songs`] has read them.
+    pub fn peek_artist_songs(&self, id: &str) -> Option<Arc<Vec<Track>>> {
+        self.artist_songs.peek(id)
+    }
+
+    /// Every song of the artist, newest release first and each release in its own order. Reading
+    /// them takes some providers a request for every album, so it is asked for only by a page that
+    /// lists them all.
+    pub async fn artist_songs(&self, id: &str) -> Result<Arc<Vec<Track>>> {
+        self.artist_songs
+            .load(id, self.backend.artist_songs(id))
+            .await
     }
 
     pub fn peek_artist_catalogue(&self, id: &str) -> Option<Arc<ArtistCatalogue>> {
@@ -625,12 +689,15 @@ impl CatalogSource {
     /// Drops the cached song page, with the album and artist it was built from, so the next
     /// read asks the provider for all three.
     pub async fn invalidate_song(&self, id: &str) {
-        if let Some(page) = self.songs.peek(id) {
-            if let Some(album) = page.track.album_id.as_ref().map(ItemId::as_str) {
+        let track = match self.songs.peek(id) {
+            Some(page) => Some(page.track.clone()),
+            None => self.song_heads.peek(id).map(|head| head.track.clone()),
+        };
+        if let Some(track) = track {
+            if let Some(album) = track.album_id.as_ref().map(ItemId::as_str) {
                 self.albums.invalidate(album).await;
             }
-            if let Some(artist) = page
-                .track
+            if let Some(artist) = track
                 .artist_refs
                 .first()
                 .and_then(|first| first.id.as_ref().map(ItemId::as_str))
@@ -639,119 +706,28 @@ impl CatalogSource {
             }
         }
         self.songs.invalidate(id).await;
+        self.song_heads.invalidate(id).await;
+        self.song_people.invalidate(id).await;
     }
 
     pub async fn song(&self, id: &str) -> Result<Arc<SongPage>> {
         self.songs
             .load(id, async {
-                // The credits are extra, so a provider that never answers for them only costs
-                // the page its credits, and the page then credits the track's artists alone.
-                let credits = async {
-                    tokio::time::timeout(CREDITS_DEADLINE, self.backend.credits(id))
-                        .await
-                        .unwrap_or_else(|_| Err(anyhow!("timed out")))
-                        .unwrap_or_else(|error| {
-                            log::warn!("catalog: cannot load the credits of {id}: {error:#}");
-                            Vec::new()
-                        })
-                };
-                let (mut track, credits) =
-                    tokio::try_join!(self.backend.song_track(id), async { Ok(credits.await) })?;
-                let album_id = track.album_id.clone();
-                let artist_id = track
-                    .artist_refs
-                    .first()
-                    .and_then(|artist| artist.id.clone());
-                // The track's artists first, then the performers, so a sheet of dozens of
-                // engineers never asks the provider for dozens of portraits.
-                let mut seen = HashSet::new();
-                let mut credited = credits.iter().collect::<Vec<_>>();
-                credited.sort_by_key(|credit| credit.section());
-                let credit_ids = track
-                    .artist_refs
-                    .iter()
-                    .filter_map(|artist| artist.id.clone())
-                    .chain(credited.into_iter().filter_map(|credit| credit.id.clone()))
-                    .filter(|id| artist_id.as_ref() != Some(id))
-                    .filter(|id| seen.insert(id.clone()))
-                    .take(PORTRAITS)
-                    .map(|id| ItemId::to_string(&id))
-                    .collect::<Vec<String>>();
-                let primary_artist = artist_id.clone();
-                let album = async {
-                    match album_id {
-                        Some(album_id) => self.song_album(album_id.as_str()).await.ok(),
-                        None => None,
-                    }
-                };
-                let artist = async {
-                    match artist_id {
-                        Some(artist_id) => self.artist_profile(artist_id.as_str()).await.ok(),
-                        None => None,
-                    }
-                };
-                let portraits = async {
-                    match credit_ids.is_empty() {
-                        true => HashMap::new(),
-                        false => self
-                            .backend
-                            .artist_images(credit_ids)
-                            .await
-                            .unwrap_or_default(),
-                    }
-                };
-                let (album, artist, mut portraits) = tokio::join!(album, artist, portraits);
-                if let (Some(id), Some(cover)) = (
-                    primary_artist,
-                    artist
-                        .as_ref()
-                        .and_then(|artist| artist.cover_large.clone()),
-                ) {
-                    portraits.insert(id.to_string(), cover);
-                }
-                let found = album.as_ref().and_then(|album| {
-                    album
-                        .tracks
-                        .iter()
-                        .enumerate()
-                        .find(|(_, album_track)| album_track.id == track.id)
-                });
-                let album_track = found.map(|(_, album_track)| album_track);
-                // a track that came without its number takes the album's, else its place there
-                if track.track_number == 0
-                    && let Some((place, album_track)) = found
-                {
-                    track.track_number = match album_track.track_number {
-                        0 => place as u32 + 1,
-                        number => number,
-                    };
-                    track.disc_number = track.disc_number.max(album_track.disc_number);
-                }
-                let playcount = album_track
-                    .and_then(|track| track.meta.playcount)
-                    .or(track.meta.playcount);
-                if let Some(album_track) = album_track {
-                    if track.genres.is_empty() {
-                        track.genres.clone_from(&album_track.genres);
-                    }
-                    track.meta.edit(|meta| {
-                        if meta.tags.is_empty() {
-                            meta.tags.clone_from(&album_track.meta.tags);
-                        }
-                        if meta.moods.is_empty() {
-                            meta.moods.clone_from(&album_track.meta.moods);
-                        }
-                        meta.bpm = meta.bpm.or(album_track.meta.bpm);
-                    });
-                    if track.album_artist.is_empty() {
-                        track.album_artist.clone_from(&album_track.album_artist);
-                    }
-                }
-                if track.album_artist.is_empty()
-                    && let Some(album) = &album
-                {
-                    track.album_artist = album.album.artists.as_str().into();
-                }
+                let (track, credits) = tokio::try_join!(self.backend.song_track(id), async {
+                    Ok(self.credited(id).await)
+                })?;
+                let (album, people) =
+                    tokio::join!(self.album_of(&track), self.people_of(&track, credits));
+                let SongHead {
+                    track,
+                    album,
+                    playcount,
+                } = SongHead::of(track, album);
+                let SongPeople {
+                    credits,
+                    artist,
+                    portraits,
+                } = people;
                 Ok(SongPage {
                     track,
                     credits,
@@ -762,6 +738,164 @@ impl CatalogSource {
                 })
             })
             .await
+    }
+
+    pub fn peek_song_head(&self, id: &str) -> Option<Arc<SongHead>> {
+        self.song_heads.peek(id)
+    }
+
+    /// The track and its album alone, for an app that shows a song's page before its credits
+    /// are in.
+    pub async fn song_head(&self, id: &str) -> Result<Arc<SongHead>> {
+        self.song_heads
+            .load(id, async {
+                let track = self.backend.song_track(id).await?;
+                let album = self.album_of(&track).await;
+                Ok(SongHead::of(track, album))
+            })
+            .await
+    }
+
+    pub fn peek_song_people(&self, id: &str) -> Option<Arc<SongPeople>> {
+        self.song_people.peek(id)
+    }
+
+    /// Who made the song `id`, which goes with [`Self::song_head`]. Both can be asked for at
+    /// once and read the track a single time.
+    pub async fn song_people(&self, id: &str) -> Result<Arc<SongPeople>> {
+        self.song_people
+            .load(id, async {
+                let (head, credits) =
+                    tokio::try_join!(self.song_head(id), async { Ok(self.credited(id).await) })?;
+                Ok(self.people_of(&head.track, credits).await)
+            })
+            .await
+    }
+
+    /// Everyone credited on the song `id`. The credits are extra, so a provider that never
+    /// answers for them only costs the page its credits, and the page then credits the track's
+    /// artists alone.
+    async fn credited(&self, id: &str) -> Vec<Credit> {
+        tokio::time::timeout(CREDITS_DEADLINE, self.backend.credits(id))
+            .await
+            .unwrap_or_else(|_| Err(anyhow!("timed out")))
+            .unwrap_or_else(|error| {
+                log::warn!("catalog: cannot load the credits of {id}: {error:#}");
+                Vec::new()
+            })
+    }
+
+    async fn album_of(&self, track: &Track) -> Option<Arc<AlbumDetail>> {
+        self.song_album(track.album_id.as_ref()?.as_str())
+            .await
+            .ok()
+    }
+
+    /// The profile of the lead artist of `track` and the portraits of everybody credited.
+    async fn people_of(&self, track: &Track, credits: Vec<Credit>) -> SongPeople {
+        let artist_id = track
+            .artist_refs
+            .first()
+            .and_then(|artist| artist.id.clone());
+        // The track's artists first, then the performers, so a sheet of dozens of
+        // engineers never asks the provider for dozens of portraits.
+        let mut seen = HashSet::new();
+        let mut credited = credits.iter().collect::<Vec<_>>();
+        credited.sort_by_key(|credit| credit.section());
+        let credit_ids = track
+            .artist_refs
+            .iter()
+            .filter_map(|artist| artist.id.clone())
+            .chain(credited.into_iter().filter_map(|credit| credit.id.clone()))
+            .filter(|id| artist_id.as_ref() != Some(id))
+            .filter(|id| seen.insert(id.clone()))
+            .take(PORTRAITS)
+            .map(|id| ItemId::to_string(&id))
+            .collect::<Vec<String>>();
+        let artist = async {
+            match &artist_id {
+                Some(artist_id) => self.artist_profile(artist_id.as_str()).await.ok(),
+                None => None,
+            }
+        };
+        let portraits = async {
+            match credit_ids.is_empty() {
+                true => HashMap::new(),
+                false => self
+                    .backend
+                    .artist_images(credit_ids)
+                    .await
+                    .unwrap_or_default(),
+            }
+        };
+        let (artist, mut portraits) = tokio::join!(artist, portraits);
+        if let (Some(id), Some(cover)) = (
+            &artist_id,
+            artist
+                .as_ref()
+                .and_then(|artist| artist.cover_large.clone()),
+        ) {
+            portraits.insert(id.to_string(), cover);
+        }
+        SongPeople {
+            credits,
+            artist,
+            portraits,
+        }
+    }
+}
+
+impl SongHead {
+    /// `track` with what only its `album` tells about it filled in.
+    fn of(mut track: Track, album: Option<Arc<AlbumDetail>>) -> Self {
+        let found = album.as_ref().and_then(|album| {
+            album
+                .tracks
+                .iter()
+                .enumerate()
+                .find(|(_, album_track)| album_track.id == track.id)
+        });
+        let album_track = found.map(|(_, album_track)| album_track);
+        // a track that came without its number takes the album's, else its place there
+        if track.track_number == 0
+            && let Some((place, album_track)) = found
+        {
+            track.track_number = match album_track.track_number {
+                0 => place as u32 + 1,
+                number => number,
+            };
+            track.disc_number = track.disc_number.max(album_track.disc_number);
+        }
+        let playcount = album_track
+            .and_then(|track| track.meta.playcount)
+            .or(track.meta.playcount);
+        if let Some(album_track) = album_track {
+            if track.genres.is_empty() {
+                track.genres.clone_from(&album_track.genres);
+            }
+            track.meta.edit(|meta| {
+                if meta.tags.is_empty() {
+                    meta.tags.clone_from(&album_track.meta.tags);
+                }
+                if meta.moods.is_empty() {
+                    meta.moods.clone_from(&album_track.meta.moods);
+                }
+                meta.bpm = meta.bpm.or(album_track.meta.bpm);
+            });
+            if track.album_artist.is_empty() {
+                track.album_artist.clone_from(&album_track.album_artist);
+            }
+        }
+        if track.album_artist.is_empty()
+            && let Some(album) = &album
+        {
+            track.album_artist = album.album.artists.as_str().into();
+        }
+        Self {
+            track,
+            album,
+            playcount,
+        }
     }
 }
 
@@ -945,6 +1079,18 @@ mod tests {
         }
     }
 
+    /// A cache that weighs how often an answer is asked for turns new ones away once it is full.
+    #[tokio::test]
+    async fn a_full_cache_holds_what_was_read_last() {
+        let cache = CatalogCache::new(2);
+        for id in ["a", "b", "c", "d", "e"] {
+            cache.load(id, async { Ok(id.to_owned()) }).await.unwrap();
+            cache.cache.run_pending_tasks().await;
+            cache.ready.run_pending_tasks();
+            assert!(cache.peek(id).is_some(), "{id}");
+        }
+    }
+
     #[tokio::test]
     async fn hits_and_retries_errors() {
         let cache = CatalogCache::new(2);
@@ -1039,6 +1185,22 @@ mod tests {
                 assert_eq!(api.called("album", id), 0);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn the_two_halves_of_a_song_page_read_its_track_once() {
+        let api = Arc::new(FakeBackend::new("remote"));
+        let catalog = CatalogSource::test(api.clone());
+        let (head, people) = tokio::join!(catalog.song_head("song"), catalog.song_people("song"));
+        assert_eq!(head.unwrap().track.album_artist, "".into());
+        assert_eq!(
+            people.unwrap().artist.as_ref().unwrap().name,
+            "remote:artist"
+        );
+        assert_eq!(api.called("track", "song"), 1);
+
+        catalog.invalidate_song("song").await;
+        assert!(catalog.peek_song_head("song").is_none());
     }
 
     #[tokio::test]

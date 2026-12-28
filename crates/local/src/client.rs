@@ -1,6 +1,8 @@
 use std::borrow::Borrow;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -8,13 +10,13 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use music::cover::{self, CoverLimits};
 use music::features::{FileDeletion, PlaylistCovers, PlaylistFiles, PlaylistOrder, TagEditing};
-use music::order;
 use music::{
-    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, CoverOrigin, Genre,
-    GenreDetail, GenreItem, GenreSection, HomeFeed, ImportedPlaylist, ItemId, LOCAL_GENRE_PREFIX,
-    MediaKind, MusicApi, Playlist, PlaylistDetail, SavedArtist, ScanReport, Track, TrackId,
-    TrackTags, UserProfile, distinct_covers,
+    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, ArtistRef,
+    CoverOrigin, Genre, GenreDetail, GenreItem, GenreSection, HomeFeed, ImportedPlaylist, ItemId,
+    LOCAL_GENRE_PREFIX, MediaKind, MusicApi, Playlist, PlaylistDetail, SavedArtist, ScanReport,
+    Track, TrackId, TrackTags, UserProfile, distinct_covers,
 };
+use music::{editions, order};
 use storage::Database;
 use tokio::sync::watch;
 
@@ -239,6 +241,16 @@ impl LocalClient {
             .map(|&at| &self.scanned.tracks[at])
     }
 
+    /// The MusicBrainz release group of an album, which all editions of it share. `None` unless
+    /// every track names the same one.
+    fn release_group(&self, album_id: &str) -> Option<&str> {
+        let mut groups = self
+            .tracks_of(album_id)
+            .map(|track| track.meta.musicbrainz.group.as_str());
+        let first = groups.next().filter(|group| !group.is_empty())?;
+        groups.all(|group| group == first).then_some(first)
+    }
+
     /// Resolves a known move only while the old path has no current indexed track.
     fn current_id(&self, id: &str) -> String {
         self.local_track(id)
@@ -350,7 +362,9 @@ impl LocalClient {
 
     /// The library tracks `paths` name, each once and in order, and how many paths named a file
     /// the library does not hold. A path is matched as written first, then by where it really
-    /// leads, so a `..` or a folder reached through a link still finds its file.
+    /// leads, so a `..` or a folder reached through a link still finds its file. A path on a
+    /// network share the library has nothing on is never touched, since Windows would sign in to
+    /// whatever server it names.
     fn find_files(&self, paths: &[PathBuf]) -> (Vec<String>, usize) {
         let known: HashSet<&Path> = self
             .scanned
@@ -361,11 +375,25 @@ impl LocalClient {
         // Resolving every library path costs a disk lookup each, so it waits for an entry that
         // the cheaper matches miss.
         let mut resolved: Option<HashMap<PathBuf, &Path>> = None;
+        let mut shares: Option<HashSet<Share>> = None;
         let mut found = Vec::new();
         let mut seen = HashSet::new();
         let mut skipped = 0;
         for path in paths {
             let id = known.get(path.as_path()).copied().or_else(|| {
+                if let Some(share) = share_of(path) {
+                    // a library on a drive letter shows its share only once it is resolved
+                    let library = resolved.get_or_insert_with(|| resolve(&known));
+                    let ours = shares.get_or_insert_with(|| {
+                        let real = library.keys().map(PathBuf::as_path);
+                        real.chain(known.iter().copied())
+                            .filter_map(share_of)
+                            .collect()
+                    });
+                    if !ours.contains(&share) {
+                        return None;
+                    }
+                }
                 let real = std::fs::canonicalize(path).ok()?;
                 known.get(real.as_path()).copied().or_else(|| {
                     resolved
@@ -389,13 +417,48 @@ impl LocalClient {
     /// folders were walked, which is not the order an album is meant to be heard in.
     fn album_songs(&self, album_id: &str) -> Vec<Track> {
         let mut tracks: Vec<Track> = self.tracks_of(album_id).cloned().collect();
-        tracks.sort_by(|a, b| {
-            (a.disc_number, a.track_number)
-                .cmp(&(b.disc_number, b.track_number))
-                .then_with(|| a.name.cmp(&b.name))
-        });
+        tracks.sort_by(in_album);
         tracks
     }
+
+    /// Every song on the artist's own albums, whoever the song itself credits, then their songs on
+    /// other albums. Both parts go from the newest album to the undated ones, each in playing
+    /// order. A song kept in several files is listed once for each.
+    fn songs_by(&self, artist_id: &str) -> Vec<Track> {
+        let mut songs: Vec<_> = self
+            .scanned
+            .tracks
+            .iter()
+            .filter_map(|track| {
+                let at = track
+                    .album_id
+                    .as_ref()
+                    .and_then(|id| self.lookup.albums.get(id.as_str()).copied());
+                let album = at.map(|at| &self.scanned.albums[at]);
+                let own = album.is_some_and(|album| credits(&album.artist_refs, artist_id));
+                if !own && !credits(&track.artist_refs, artist_id) {
+                    return None;
+                }
+                let date = album.and_then(|album| album.release_date);
+                // the album's place keeps two albums of one day apart
+                Some(((!own, Reverse(date), at), track))
+            })
+            .collect();
+        songs.sort_by(|(one, a), (other, b)| one.cmp(other).then_with(|| in_album(a, b)));
+        songs.into_iter().map(|(_, track)| track.clone()).collect()
+    }
+}
+
+/// Whether `artists` name the artist `id`.
+fn credits(artists: &[ArtistRef], id: &str) -> bool {
+    artists
+        .iter()
+        .any(|artist| artist.id.as_ref().map(ItemId::as_str) == Some(id))
+}
+
+/// The playing order of two songs of one album.
+fn in_album(a: &Track, b: &Track) -> Ordering {
+    (a.disc_number, a.track_number, &a.name).cmp(&(b.disc_number, b.track_number, &b.name))
 }
 
 /// A stored playlist as the app shows it. Its cover is the picture the listener gave it, or
@@ -454,11 +517,12 @@ impl MusicApi for LocalClient {
         Ok(UserProfile {
             id: "local".to_owned(),
             display_name: "Local Files".to_owned(),
-            avatar: None,
+            ..UserProfile::default()
         })
     }
 
-    /// The artist's songs and their own albums, newest album first.
+    /// The artist's songs as [`LocalClient::songs_by`] orders them, since no file tells how popular
+    /// it is, and their own albums, newest first.
     async fn artist(&self, artist_id: &str) -> Result<Artist> {
         let scanned = &self.scanned;
         let artist = self
@@ -468,12 +532,7 @@ impl MusicApi for LocalClient {
         let albums: Vec<Album> = scanned
             .albums
             .iter()
-            .filter(|album| {
-                album
-                    .artist_refs
-                    .iter()
-                    .any(|artist_ref| artist_ref.id.as_ref().map(ItemId::as_str) == Some(artist_id))
-            })
+            .filter(|album| credits(&album.artist_refs, artist_id))
             .cloned()
             .collect();
         Ok(Artist {
@@ -484,38 +543,38 @@ impl MusicApi for LocalClient {
             biography: None,
             monthly_listeners: None,
             followers: None,
-            top_tracks: scanned
-                .tracks
-                .iter()
-                .filter(|track| {
-                    track.artist_refs.iter().any(|artist_ref| {
-                        artist_ref.id.as_ref().map(ItemId::as_str) == Some(artist_id)
-                    })
-                })
-                .cloned()
-                .collect(),
+            top_tracks: self.songs_by(artist_id),
             albums: music::newest_first(albums),
         })
+    }
+
+    /// Every file of the artist's songs, a guest song among the albums of its year as well.
+    async fn all_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
+        let mut songs = self.songs_by(artist_id);
+        songs.sort_by_key(|song| {
+            let at = song.album_id.as_ref();
+            let at = at.and_then(|id| self.lookup.albums.get(id.as_str()));
+            Reverse(at.and_then(|&at| self.scanned.albums[at].release_date))
+        });
+        Ok(songs)
     }
 
     /// The albums the artist only appears on: a track of theirs sits on it, but the album is
     /// credited to someone else. Newest first.
     async fn artist_catalogue(&self, artist_id: &str, _known: &[Track]) -> Result<ArtistCatalogue> {
         let scanned = &self.scanned;
-        let credits = |refs: &[music::ArtistRef]| {
-            refs.iter()
-                .any(|artist_ref| artist_ref.id.as_ref().map(ItemId::as_str) == Some(artist_id))
-        };
         let guested: HashSet<&str> = scanned
             .tracks
             .iter()
-            .filter(|track| credits(&track.artist_refs))
+            .filter(|track| credits(&track.artist_refs, artist_id))
             .filter_map(|track| track.album_id.as_ref().map(ItemId::as_str))
             .collect();
         let appears_on: Vec<Album> = scanned
             .albums
             .iter()
-            .filter(|album| guested.contains(album.id.as_str()) && !credits(&album.artist_refs))
+            .filter(|album| {
+                guested.contains(album.id.as_str()) && !credits(&album.artist_refs, artist_id)
+            })
             .cloned()
             .collect();
         Ok(ArtistCatalogue {
@@ -727,39 +786,73 @@ impl MusicApi for LocalClient {
         Ok(self.album_songs(&self.current_album_id(album_id)))
     }
 
-    /// Every other album by any of the page's artists, one artist after another in the
-    /// order the album credits them, and each artist's albums newest first. Nothing here knows
-    /// one artist from another beyond the tags, so similarity stays out.
+    /// The versions the MusicBrainz tags or the names tell, then every other album by any of the
+    /// page's artists, one artist after another in the order the album credits them, and each
+    /// artist's albums newest first. Nothing here knows one artist from another beyond the tags,
+    /// so similarity stays out.
     async fn album_catalogue(
         &self,
         album_id: &str,
         _artist_id: Option<&str>,
     ) -> Result<AlbumCatalogue> {
         let album_id = self.current_album_id(album_id);
-        let scanned = &self.scanned;
         let Some(page) = self.album_by_id(&album_id) else {
             return Ok(AlbumCatalogue::default());
         };
-        let mut seen = HashSet::from([album_id.as_str()]);
-        let mut also_like = Vec::new();
-        for artist in page
+        let artists: Vec<&str> = page
             .artist_refs
             .iter()
             .filter_map(|artist| artist.id.as_ref().map(ItemId::as_str))
-        {
-            let from = also_like.len();
-            for album in &scanned.albums {
-                let theirs = album
-                    .artist_refs
+            .collect();
+        let listing: Vec<Album> = self
+            .scanned
+            .albums
+            .iter()
+            .filter(|album| {
+                artists
                     .iter()
-                    .any(|credit| credit.id.as_ref().map(ItemId::as_str) == Some(artist));
-                if theirs && seen.insert(album.id.as_str()) {
-                    also_like.push(album.clone());
-                }
-            }
-            also_like[from..].sort_by_key(|album| std::cmp::Reverse(album.release_date));
+                    .any(|artist| credits(&album.artist_refs, artist))
+            })
+            .cloned()
+            .collect();
+        // Names tie albums of these artists alone, while a release group reaches past them.
+        let groups: HashSet<&str> = listing
+            .iter()
+            .chain([page])
+            .filter_map(|album| self.release_group(album.id.as_str()))
+            .collect();
+        let listed: HashSet<&ItemId> = listing
+            .iter()
+            .chain([page])
+            .map(|album| &album.id)
+            .collect();
+        let grouped: Vec<_> = self
+            .scanned
+            .albums
+            .iter()
+            .filter_map(|album| {
+                let group = self.release_group(album.id.as_str());
+                let near = group.is_some_and(|group| groups.contains(group));
+                (near || listed.contains(&album.id))
+                    .then(|| (group.map(str::to_owned), album.clone()))
+            })
+            .collect();
+        let versions = editions::grouped_versions(&grouped, &page.id);
+
+        let mut others = editions::distinct(listing);
+        others.retain(|album| {
+            album.id != page.id && versions.iter().all(|version| version.id != album.id)
+        });
+        let mut also_like = Vec::new();
+        for artist in artists {
+            let (theirs, rest) = others
+                .into_iter()
+                .partition(|album| credits(&album.artist_refs, artist));
+            also_like.extend(music::newest_first(theirs));
+            others = rest;
         }
         Ok(AlbumCatalogue {
+            versions,
             also_like,
             similar: Vec::new(),
         })
@@ -1226,14 +1319,14 @@ impl PlaylistFiles for LocalClient {
 /// scan left out rather than one this walk invented.
 fn audio_files(folder: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    gather(folder, &mut found);
+    gather(folder, &mut scan::Links::default(), &mut found);
     found
 }
 
 /// Adds the music files of `folder`, and of every folder inside it, to `found`. A folder that
 /// cannot be read contributes nothing and is logged: a playlist of what was reachable is worth
 /// more than no playlist at all.
-fn gather(folder: &Path, found: &mut Vec<PathBuf>) {
+fn gather(folder: &Path, links: &mut scan::Links, found: &mut Vec<PathBuf>) {
     let listing = match std::fs::read_dir(folder) {
         Ok(listing) => listing,
         Err(error) => {
@@ -1252,10 +1345,31 @@ fn gather(folder: &Path, found: &mut Vec<PathBuf>) {
     here.sort();
     for (path, folder) in here {
         match folder {
-            true => gather(&path, found),
+            true if links.opens(&path) => gather(&path, links, found),
+            true => {}
             false if scan::is_audio_file(&path) => found.push(path),
             false => {}
         }
+    }
+}
+
+/// The server and the name of a Windows network share, in lowercase.
+pub(super) type Share = (String, String);
+
+/// The network share `path` lies on. Only Windows reads one out of a path, so it is `None`
+/// anywhere else.
+pub(super) fn share_of(path: &Path) -> Option<Share> {
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return None;
+    };
+    let lower = |part: &OsStr| part.to_string_lossy().to_lowercase();
+    match prefix.kind() {
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+            Some((lower(server), lower(share)))
+        }
+        // `\\?\` and `\\.\` reach a share by more names than can be listed here
+        Prefix::DeviceNS(name) | Prefix::Verbatim(name) => Some((String::new(), lower(name))),
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => None,
     }
 }
 
@@ -1287,9 +1401,17 @@ fn holds(text: &str, query: &str, folded: &mut String) -> bool {
 mod tests {
     use std::time::Duration;
 
-    use music::ArtistRef;
-
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_share_is_told_by_its_server_and_name_however_it_is_written() {
+        let nas = Some(("nas".to_owned(), "music".to_owned()));
+        assert_eq!(share_of(Path::new(r"\\NAS\Music\a.flac")), nas);
+        assert_eq!(share_of(Path::new(r"\\?\UNC\nas\music\a.flac")), nas);
+        assert_eq!(share_of(Path::new(r"C:\Music\a.flac")), None);
+        assert_ne!(share_of(Path::new(r"\\evil.example\music\a.flac")), nas);
+    }
 
     fn test_track(id: &str, name: &str, artists: &str, album: &str) -> Track {
         Track {
@@ -1629,6 +1751,125 @@ mod tests {
         assert_eq!(
             names(&more_by.also_like),
             ["Epsilon", "Beta", "Zeta", "Alpha", "Gamma"]
+        );
+    }
+
+    /// Editions the names tell apart and one only its MusicBrainz tags tie to the album all show as
+    /// versions, under ids that open their own pages, and stay out of the artist's other albums.
+    #[tokio::test]
+    async fn an_albums_versions_open_and_stay_out_of_the_other_albums() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("music");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, album: &str, year: &str, group: &str| {
+            let comments = [
+                "ARTIST=Artist".to_owned(),
+                "ALBUMARTIST=Artist".to_owned(),
+                format!("TITLE={name}"),
+                format!("ALBUM={album}"),
+                format!("DATE={year}"),
+                format!("MUSICBRAINZ_RELEASEGROUPID={group}"),
+            ];
+            let comments: Vec<&str> = comments.iter().map(String::as_str).collect();
+            tags::tests::flac(&dir.join(format!("{name}.flac")), &comments);
+        };
+        file("1", "Sweet", "2024", "sweet");
+        file("2", "Sweet (Deluxe)", "2025", "");
+        file("3", "sweet fwd:", "2025", "sweet");
+        file("4", "Other", "2020", "other");
+        file("5", "Other (Live)", "2021", "");
+        file("6", "Sweet - Single", "2024", "");
+        // songs of several releases under one name are no version of any of them
+        file("7", "Mix", "2019", "sweet");
+        file("8", "Mix", "2019", "other");
+
+        let index = Index::new(storage::Cache::at(root.path().join("cache.sqlite")));
+        let scanned = {
+            let _scanning = scan::tests::alone();
+            scan::scan(std::slice::from_ref(&dir), root.path(), &index)
+        };
+        let db = Database::at(root.path().join("state.sqlite"));
+        let client = LocalClient::new(scanned, db, index);
+        let named = |name: &str| {
+            let album = client.scanned.albums.iter().find(|it| it.name == name);
+            album.unwrap().id.to_string()
+        };
+        let names = |albums: &[Album]| -> Vec<String> {
+            albums.iter().map(|album| album.name.clone()).collect()
+        };
+
+        let page = client.album_catalogue(&named("Sweet"), None).await.unwrap();
+        let versions = names(&page.versions);
+        assert_eq!(versions, ["Sweet (Deluxe)", "sweet fwd:"]);
+        assert_eq!(names(&page.also_like), ["Sweet - Single", "Other", "Mix"]);
+        // every version leads to all the others, whatever ties it to them
+        let deluxe = client
+            .album_catalogue(&named("Sweet (Deluxe)"), None)
+            .await
+            .unwrap();
+        assert_eq!(names(&deluxe.versions), ["Sweet", "sweet fwd:"]);
+        for version in &page.versions {
+            let opened = client.album(version.id.as_str()).await.unwrap();
+            assert_eq!(opened.album, *version);
+            assert_eq!(opened.tracks.len(), 1);
+        }
+    }
+
+    /// A song of an artist's own album stays with them when its file credits "Artist feat. Guest"
+    /// as one name, and a second take of a title is not left out.
+    #[tokio::test]
+    async fn an_artist_has_every_song_of_their_albums_and_the_guest_songs() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("music");
+        std::fs::create_dir_all(&dir).unwrap();
+        let song = |file_name: &str, title: &str, artist: &str, album: &str, date: &str| {
+            let (album, owner) = album.split_once('/').unwrap();
+            let number = file_name.trim_start_matches(char::is_alphabetic);
+            tags::tests::flac(
+                &dir.join(format!("{file_name}.flac")),
+                &[
+                    &format!("TITLE={title}"),
+                    &format!("ARTIST={artist}"),
+                    &format!("ALBUM={album}"),
+                    &format!("ALBUMARTIST={owner}"),
+                    &format!("DATE={date}"),
+                    &format!("TRACKNUMBER={number}"),
+                ],
+            );
+        };
+        song("a2", "Second", "Artist", "Old/Artist", "2001");
+        song("a10", "Tenth", "ARTIST", "Old/Artist", "2001");
+        song("b1", "Second", "artist", "Stage/Artist", "2019-03-01");
+        song(
+            "b2",
+            "Duet",
+            "Artist feat. Guest",
+            "Stage/Artist",
+            "2019-03-01",
+        );
+        song("c1", "Same Day", "Artist", "Annex/Artist", "2019-03-01");
+        song("d1", "Undated", "Artist", "Lost/Artist", "");
+        song("e7", "Visit", "Artist", "Mix/Various Artists", "2024");
+        song("e8", "Stranger", "Guest", "Mix/Various Artists", "2024");
+
+        let index = Index::new(storage::Cache::at(root.path().join("cache.sqlite")));
+        let scanned = {
+            let _scanning = scan::tests::alone();
+            scan::scan(std::slice::from_ref(&dir), root.path(), &index)
+        };
+        let db = Database::at(root.path().join("state.sqlite"));
+        let client = LocalClient::new(scanned, db, index);
+
+        let songs = client
+            .all_artist_tracks(&wire::artist_id("Artist"))
+            .await
+            .unwrap();
+        let titles: Vec<&str> = songs.iter().map(|song| song.name.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Visit", "Second", "Duet", "Same Day", "Second", "Tenth", "Undated"
+            ]
         );
     }
 }

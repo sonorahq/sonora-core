@@ -35,6 +35,8 @@
   let lined = null;
   // The lined up song once MusicKit went on to it before the core asked.
   let ahead = null;
+  // Whether a lined up song was taken back, which MusicKit may go on to all the same.
+  let withdrawn = false;
   let turns = Promise.resolve();
   let sound = null;
   let base = 0;
@@ -103,6 +105,7 @@
       const joining = seamless && !joined && lined === id;
       ahead = null;
       lined = null;
+      withdrawn = false;
       const mine = { serial, id, at, wants, item: null, started: false, queued: false, over: false };
       now = mine;
       if (joined) {
@@ -149,6 +152,7 @@
       });
     },
     unline() {
+      withdrawn ||= lined !== null;
       lined = null;
       music.queue?.clearAfterCurrent?.();
     },
@@ -173,6 +177,10 @@
         ahead = { id: lined, item };
         lined = null;
         finish();
+      } else if (withdrawn) {
+        withdrawn = false;
+        finish();
+        music.pause();
       }
     });
     music.addEventListener(kit.Events.playbackStateDidChange, ({ state }) => {

@@ -5,6 +5,7 @@ pub mod auth;
 mod client;
 mod lyrics;
 mod playback;
+mod profiles;
 mod wire;
 
 use std::sync::Arc;
@@ -13,8 +14,8 @@ use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use music::features::{
     ArtistBios, CollectionRadio, Downloads, Keeps, PlainDownloads, Playcounts, PlaylistArrival,
-    PlaylistCovers, PlaylistOrder, PlaylistVisibility, Radio, RadioStations, ServerShares,
-    SmartPlaylists, Transcodes,
+    PlaylistCovers, PlaylistOrder, PlaylistVisibility, Profiles, Radio, RadioStations,
+    ServerShares, SmartPlaylists, Transcodes,
 };
 use music::{
     Arrival, Catalog, Connection, Features, Libraries, Library, MusicApi as _, MusicProvider,
@@ -179,6 +180,7 @@ fn features(client: &Arc<SubsonicClient>, covers: bool, smart: bool, shares: boo
         .with::<dyn CollectionRadio>(client.clone())
         .with::<dyn PlaylistOrder>(client.clone())
         .with::<dyn PlaylistVisibility>(client.clone())
+        .with::<dyn Profiles>(client.clone())
         .fact(PlaylistArrival(Arrival::OldestFirst))
         .with::<dyn RadioStations>(client.clone())
         .with_if::<dyn PlaylistCovers>(covers, || client.clone())

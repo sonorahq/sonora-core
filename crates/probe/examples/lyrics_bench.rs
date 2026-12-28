@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use lyric_sources::{kugou, lrclib, lrcred, netease};
-use music::{Lyrics, LyricsHit, LyricsProvider, LyricsQuery, MusicApi, Track, TrackKey};
+use music::{Isrc, Lyrics, LyricsHit, LyricsProvider, LyricsQuery, MusicApi, Track, TrackKey};
 use spotify::{AuthConfig, SpotifyClient, auth};
 
 const SOURCES: [&str; 6] = [
@@ -130,6 +130,7 @@ async fn measure(track: &Track, providers: &[Arc<dyn LyricsProvider>]) -> Row {
         artist: track.artists.to_string(),
         album: (!track.album.is_empty()).then(|| track.album.to_string()),
         duration: track.duration,
+        isrc: track.meta.isrc.as_deref().and_then(Isrc::read),
         track: Some(TrackKey {
             provider: "spotify",
             kind: "spotify",

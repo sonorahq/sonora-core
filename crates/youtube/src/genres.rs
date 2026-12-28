@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use music::{
-    Feed, Genre, GenreDetail, GenreItem, GenreSection, HomeFeed, ItemId, SavedArtist, Track,
+    Contributor, Feed, Genre, GenreDetail, GenreItem, GenreSection, HomeFeed, ItemId, SavedArtist,
+    Track,
 };
 use serde_json::{Value, json};
 use ytmusic::nav::Nav as _;
@@ -44,7 +45,7 @@ const SEPARATOR: &str = " • ";
 /// "From your library" is among the last shelves YouTube sends, yet it opens the page, so
 /// the first lot carries a stand-in built from the library's own playlists, fetched beside
 /// the first page; YouTube's shelf takes its place when it comes.
-pub(crate) fn home(api: Arc<YtMusic>, account: String) -> Feed {
+pub(crate) fn home(api: Arc<YtMusic>, account: Contributor) -> Feed {
     let (sink, feed) = tokio::sync::mpsc::channel(PAGES);
     tokio::spawn(async move {
         let (first, playlists) = tokio::join!(
@@ -133,7 +134,7 @@ fn place(feed: &mut HomeFeed, section: GenreSection) {
 
 /// The library's first playlists as the `FROM_LIBRARY` shelf, the way `playlists` lists them:
 /// YouTube's own shelf is those and the saved albums, so this is close until it arrives.
-fn stand_in(playlists: Vec<ytmusic::Playlist>, account: &str) -> Option<GenreSection> {
+fn stand_in(playlists: Vec<ytmusic::Playlist>, account: &Contributor) -> Option<GenreSection> {
     let items: Vec<GenreItem> = playlists
         .into_iter()
         .filter_map(|playlist| library_playlist(playlist, account))
@@ -229,7 +230,7 @@ fn items(shelf: &Value) -> Vec<GenreItem> {
     shelf.items(&["contents"]).iter().filter_map(item).collect()
 }
 
-fn shelf_title(shelf: &Value) -> Option<String> {
+pub(crate) fn shelf_title(shelf: &Value) -> Option<String> {
     shelf.run_text(&["header", "musicCarouselShelfBasicHeaderRenderer", "title"])
 }
 
@@ -303,15 +304,15 @@ fn item(node: &Value) -> Option<GenreItem> {
         let thumb = thumb(&source.thumbnails);
         let mut playlist = wire::playlist(source, false, true);
         playlist.cover = thumb;
-        if let Some(owner) = playlist_owner(node) {
+        if playlist.owner_id.is_empty()
+            && let Some(owner) = playlist_owner(node)
+        {
             playlist.owner = owner;
         }
         return Some(GenreItem::Playlist(playlist));
     }
-    if let Some(source) = parse::two_row_album(node) {
-        let thumb = thumb(&source.thumbnails);
-        let mut album = wire::album(source);
-        album.cover = thumb;
+    if let Some(mut album) = wire::album_card(node) {
+        album.cover = thumb(&parse::thumbnails(node));
         return Some(GenreItem::Album(album));
     }
     if let Some(artist) = artist(node) {
@@ -370,7 +371,7 @@ fn counted(part: &str) -> bool {
         && part.starts_with(|c: char| c.is_ascii_digit())
 }
 
-fn artist(node: &Value) -> Option<SavedArtist> {
+pub(crate) fn artist(node: &Value) -> Option<SavedArtist> {
     let renderer = node.at(&["musicTwoRowItemRenderer"])?;
     if page_type(renderer) != Some(ARTIST_PAGE) {
         return None;

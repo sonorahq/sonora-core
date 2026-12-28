@@ -9,6 +9,7 @@ use music::features::{EditorsPicks, NewReleases, ShelfPages};
 use music::{GenreDetail, GenreItem};
 
 use crate::models::{Copier, Genre, Item, Shelf};
+use crate::opened::{Read, Recent};
 use crate::session::Signed;
 use crate::{CoreError, Sonora};
 
@@ -24,6 +25,20 @@ pub enum BrowsePage {
     Picks,
     /// A shelf of the home page in full, by the service's own id of it.
     Shelf { id: String },
+}
+
+impl BrowsePage {
+    /// What the page is held under.
+    fn key(&self) -> String {
+        match self {
+            // A service that does not name its genres gives the page the title it was asked with.
+            Self::Genre { id, title } => {
+                format!("genre {id} {}", title.as_deref().unwrap_or_default())
+            }
+            Self::Picks => "picks".to_owned(),
+            Self::Shelf { id } => format!("shelf {id}"),
+        }
+    }
 }
 
 /// What there is of new music on a service.
@@ -62,20 +77,36 @@ pub trait BrowseSink: Send + Sync {
     fn page(&self, page: BrowseDetail);
 }
 
-/// The genres each account lists, kept while its session lasts.
+/// The genres each account lists, kept while its session lasts, and the pages opened last.
 #[derive(Default)]
-pub(crate) struct Browsed(Mutex<Listed>);
+pub(crate) struct Browsed {
+    listed: Mutex<Listed>,
+    pages: Recent<Read<Arc<GenreDetail>>>,
+}
 
 /// The genres by the slug of the account, with the session that listed them.
 type Listed = HashMap<String, (Arc<Signed>, Vec<music::Genre>)>;
 
 impl Browsed {
     fn held(&self) -> MutexGuard<'_, Listed> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.listed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn forget(&self, slug: &str) {
         self.held().remove(slug);
+        self.pages.forget(slug);
+    }
+
+    /// A page `signed` read a short while ago.
+    fn page(
+        &self,
+        slug: &str,
+        signed: &Arc<Signed>,
+        page: &BrowsePage,
+    ) -> Option<Arc<GenreDetail>> {
+        self.pages.look(slug, &page.key(), |read| {
+            read.stands(signed).then(|| read.value.clone())
+        })?
     }
 
     async fn genres(&self, slug: &str, signed: &Arc<Signed>) -> Result<Vec<music::Genre>> {
@@ -156,7 +187,15 @@ impl Sonora {
         .await
     }
 
-    /// Reads a page of shelves. What is ready before the rest lands in `sink`.
+    /// A page of shelves that was read a short while ago, or nothing. It asks nobody, so a page can
+    /// call it before it draws.
+    pub fn kept_browse(&self, provider: String, page: BrowsePage) -> Option<BrowseDetail> {
+        let signed = self.accounts.signed(&provider).ok()?;
+        let read = self.pages.browsed.page(&provider, &signed, &page)?;
+        Some(detail(&self.accounts.copier(&provider), &read))
+    }
+
+    /// Reads a page of shelves anew. What is ready before the rest lands in `sink`.
     pub async fn browse(
         &self,
         provider: String,
@@ -201,7 +240,15 @@ impl Sonora {
                     whole
                 }
             };
-            Ok(detail(&accounts.copier(&provider), &read))
+            let answer = detail(&accounts.copier(&provider), &read);
+            match answer.featured.is_empty() && answer.shelves.is_empty() {
+                true => drop(browsed.pages.take(&provider, &page.key())),
+                false => {
+                    let read = Read::new(&signed, Arc::new(read));
+                    browsed.pages.put(&provider, &page.key(), read);
+                }
+            }
+            Ok(answer)
         })
         .await
     }

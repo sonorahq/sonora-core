@@ -10,10 +10,13 @@ uniffi::setup_scaffolding!();
 mod android;
 mod apple;
 mod arrange;
+mod artist_songs;
 mod borrowed;
 mod browse;
 mod catalogue;
+mod checks;
 mod collections;
+mod comments;
 mod connect;
 mod covers;
 mod downloads;
@@ -33,14 +36,19 @@ mod opened;
 mod pages;
 mod player;
 mod playlists;
+mod profile;
 mod ranking;
 mod releases;
 mod reports;
+mod reposts;
 mod retiring;
 mod scrobbling;
 mod search;
 mod session;
 mod settings;
+mod shelved;
+mod song;
+mod spectrum;
 mod streams;
 mod systemplayer;
 mod webplayer;
@@ -56,7 +64,9 @@ use tokio::task::{AbortHandle, JoinHandle};
 pub use arrange::{Arrangement, Choices, Sieve, SortChoice, SortField, Sorting, Span};
 pub use browse::{BrowseDetail, BrowsePage, BrowseSink, Featured};
 pub use catalogue::ArtistSink;
+pub use checks::BrowserCheck;
 pub use collections::{Abilities, LibraryIds, QueueAnswer, QueuePlace, SongCredit};
+pub use comments::{CommentSheet, CommentThread, SongComment, SongComments, TimedComment};
 pub use connect::{DeviceWatcher, PlaybackDevice, PlaybackDeviceKind};
 pub use covers::cover_key;
 pub use downloads::{
@@ -73,13 +83,14 @@ pub use lyrics::{
     Lyrics, LyricsAnswer, LyricsLane, LyricsLine, LyricsListener, LyricsSubmitter, LyricsWord,
 };
 pub use models::*;
-pub use opened::ReleasePage;
+pub use opened::{DiscographyKind, DiscographyList, ReleasePage};
 pub use player::{
     Listener, Origin, OriginKind, Playback, PlayerNotice, Problem, Queue, Queued, QueuedAs, Repeat,
     SessionMember, SessionNotice, SessionServerAnswer, SessionWait, SharedSession, SkippedPart,
     SleepTimer, Status, Together,
 };
 pub use playlists::{CoverChange, EditedPlaylist, PlaylistError, PlaylistRights};
+pub use profile::{PeoplePage, ProfileCircle, ProfileDetail, ProfileSink};
 pub use releases::{
     ReleaseFeed, ReleaseFilter, ReleaseGroup, ReleaseListener, ReleasePeriod, ReleaseStep,
 };
@@ -93,6 +104,11 @@ pub use session::{
 pub use settings::{
     EqualizerPreset, EqualizerSound, LyricsSource, Preferences, SessionServer, StreamAsk,
     StreamChoice, StreamFormat, StreamLevel, StreamNetwork, StreamOffer,
+};
+pub use song::{
+    CreditGroup, CreditedPerson, DescriptionPart, KeptSong, Person, SongArtist, SongAudience,
+    SongCounts, SongDate, SongDetail, SongFan, SongFeatures, SongListening, SongNotes, SongPeople,
+    SongPlace,
 };
 pub use systemplayer::{
     SystemPlayer, SystemPlayerReport, SystemPlayerStanding, SystemPlayerState, SystemPlayerTrouble,
@@ -248,15 +264,20 @@ impl Sonora {
     }
 
     async fn answer<T>(&self, task: JoinHandle<anyhow::Result<T>>) -> Result<T, CoreError> {
-        match task.await {
-            Ok(answer) => answer.map_err(|error| {
-                log::warn!("core: a call failed: {error:#}");
-                CoreError::from(error)
-            }),
-            Err(error) => Err(CoreError::Failed {
-                message: format!("the call was cut short: {error}"),
-            }),
-        }
+        answered(task).await
+    }
+}
+
+/// What a call that ran on the core's own runtime tells the app.
+pub(crate) async fn answered<T>(task: JoinHandle<anyhow::Result<T>>) -> Result<T, CoreError> {
+    match task.await {
+        Ok(answer) => answer.map_err(|error| {
+            log::warn!("core: a call failed: {error:#}");
+            CoreError::from(error)
+        }),
+        Err(error) => Err(CoreError::Failed {
+            message: format!("the call was cut short: {error}"),
+        }),
     }
 }
 
@@ -473,8 +494,9 @@ impl Sonora {
         if let Some((_, search)) = search {
             search.abort();
         }
-        self.pages.forget(&slug);
+        // Whatever reads for the account ends up nowhere once it is gone, so the pages go after it.
         self.accounts.sign_out(&slug);
+        self.pages.forget(&slug);
         self.covers.forget(&slug);
     }
 

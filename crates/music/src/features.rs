@@ -17,10 +17,10 @@ use async_trait::async_trait;
 use jiff::civil::Date;
 
 use crate::{
-    Arrival, ArtistCatalogue, Comment, Filed, GenreDetail, ImportedPlaylist, Isrc, ItemId,
-    MediaKind, MusicApi, Offer, OutlineEntry, Pages, PinOutcome, PinTarget, PinTargetKind,
-    RadioSeed, RadioStation, RuleVocabulary, SkipSegment, SmartPlaylist, SmartPlaylistUpdate,
-    SmartRules, Station, StationDraft, Track, TrackId, TrackTags,
+    Arrival, ArtistCatalogue, Circle, Comment, Contributor, Filed, Follower, GenreDetail,
+    ImportedPlaylist, Isrc, ItemId, MediaKind, MusicApi, Offer, OutlineEntry, Pages, PinOutcome,
+    PinTarget, PinTargetKind, RadioSeed, RadioStation, RuleVocabulary, SkipSegment, SmartPlaylist,
+    SmartPlaylistUpdate, SmartRules, Station, StationDraft, Track, TrackId, TrackTags, UserDetail,
 };
 
 /// A type that can sit in [`Features`]. Only the feature traits and facts of this module
@@ -414,6 +414,40 @@ pub trait Reposts: Send + Sync {
     async fn set_reposted(&self, track_id: &str, reposted: bool) -> Result<()>;
 }
 
+/// Accounts have a page of their own, the listener's and anyone else's. Without it a name the
+/// provider shows, such as a playlist's owner, opens nothing.
+#[async_trait]
+pub trait Profiles: Send + Sync {
+    /// The page of `user_id`. A shelf that cannot be read is logged and left out, so only an
+    /// account that cannot be read at all is an error.
+    async fn user(&self, user_id: &str) -> Result<UserDetail>;
+
+    /// The name and picture of `user_id` alone. A provider whose page takes several requests
+    /// answers this with one.
+    async fn account(&self, user_id: &str) -> Result<Contributor> {
+        Ok(self.user(user_id).await?.who)
+    }
+
+    /// The artist page that stands for `user_id` where only music can be opened, as in a search
+    /// or the queue. A provider whose accounts are never artists leaves the default.
+    async fn artist_page(&self, _user_id: &str) -> Result<Option<ItemId>> {
+        Ok(None)
+    }
+}
+
+/// The accounts that follow an account, and those it follows, can be listed.
+#[async_trait]
+pub trait Circles: Send + Sync {
+    /// The accounts on the `circle` side of `user_id` a page at a time, in the provider's order.
+    async fn circle(&self, user_id: &str, circle: Circle) -> Result<Pages<Follower>>;
+}
+
+/// The listener can follow another account, or stop following it.
+#[async_trait]
+pub trait AccountFollows: Send + Sync {
+    async fn set_user_followed(&self, user_id: &str, followed: bool) -> Result<()>;
+}
+
 /// The provider draws how loud a track is along its length, as SoundCloud does under its
 /// player.
 #[async_trait]
@@ -492,16 +526,6 @@ pub enum ServiceIds {
 /// remove it. Only meaningful beside [`PlaylistCovers`].
 pub struct FixedCovers;
 
-/// Where an account's page is, so the listener's own account and a commenter's open like anyone
-/// else's. A provider without it gives accounts no page of their own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AccountPages {
-    /// A profile with the account's playlists, read through `MusicApi::user`.
-    Profiles,
-    /// The account's artist page, where anyone can upload and so every account is an artist.
-    Artists,
-}
-
 /// The width and height the provider's artist banners share, whose shape the artist page keeps
 /// when it draws one. A provider without it has banners of [`BannerShape::USUAL`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -554,6 +578,9 @@ impl Feature for dyn CommentLikes {}
 impl Feature for dyn CommentWriting {}
 impl Feature for dyn Reposts {}
 impl Feature for dyn Waveforms {}
+impl Feature for dyn Profiles {}
+impl Feature for dyn Circles {}
+impl Feature for dyn AccountFollows {}
 impl Feature for dyn SongPages {}
 impl Feature for Playcounts {}
 impl Feature for Transcodes {}
@@ -566,7 +593,6 @@ impl Feature for SongArrival {}
 impl Feature for PlaylistArrival {}
 impl Feature for PublicService {}
 impl Feature for FixedCovers {}
-impl Feature for AccountPages {}
 impl Feature for BannerShape {}
 impl Feature for TrackOpensDetails {}
 impl Feature for ArtistBios {}

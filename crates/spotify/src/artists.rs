@@ -5,14 +5,14 @@ use anyhow::{Context as _, Result};
 use futures::{StreamExt as _, stream};
 use jiff::civil::Date;
 use spotiffi::proto::extended_metadata::{
-    Album as AlbumMessage, AlbumGroup, AlbumType, Artist as ArtistMessage, ArtistHeadline, Image,
+    Album as AlbumMessage, AlbumGroup, Artist as ArtistMessage, ArtistHeadline, Image,
     RelatedCreators, RelatedEntities, Reputation, VisualIdentity,
 };
 
 use crate::{albums, collection, collection::take, wire};
 use music::{
     Album, AlbumCatalogue, Artist, ArtistCatalogue, ArtistProfile, ItemId, ReleaseDate,
-    SUGGESTIONS, SavedArtist, Track, UpcomingRelease,
+    SUGGESTIONS, SavedArtist, Track, UpcomingRelease, editions,
 };
 use spotiffi::proto::extended_metadata::{ExtensionKind, MetadataKey, MetadataPayload};
 
@@ -20,6 +20,12 @@ const ARTIST_PREFIX: &str = "spotify:artist:";
 const ALBUM_PREFIX: &str = "spotify:album:";
 const UNKNOWN: &str = "Unknown";
 const OVERVIEW_RELEASES: usize = 24;
+/// How many related releases an album page reads for each one it shows, since several of them can
+/// be one album.
+const RELATED_SPARE: usize = 3;
+/// The most of an artist's releases an album page looks for versions among. Each comes with its
+/// whole track list, so a long discography would hold the page up.
+const VERSION_LISTING: usize = 100;
 /// How many releases of each own group a feed read hydrates in its first round.
 const FEED_HEAD: usize = 8;
 const ARTIST_OVERVIEW: &[ExtensionKind] = &[
@@ -281,19 +287,45 @@ fn catalogue_from(
     }
 }
 
-/// Keeps Spotify's ranked tracks first, then adds the artist's playable discography.
+/// The songs Play on an artist starts with. When the releases cannot be read, Spotify's ranked
+/// tracks alone are enough.
 pub async fn tracks(session: &Session, artist_id: &str) -> Result<Vec<Track>> {
+    let (tracks, _, release_error) = songs(session, artist_id).await?;
+    let tracks = music::artist_songs(tracks, artist_id);
+    if let Some(error) = release_error {
+        if tracks.is_empty() {
+            return Err(error);
+        }
+        log::warn!("artists: cannot read releases for {artist_id}: {error:#}");
+    }
+    Ok(tracks)
+}
+
+/// Every song of the artist, or an error when the releases cannot be read, so a page never takes
+/// the ranked tracks for all of them.
+pub async fn all_tracks(session: &Session, artist_id: &str) -> Result<Vec<Track>> {
+    match songs(session, artist_id).await? {
+        (tracks, releases, None) => Ok(music::discography(
+            music::credited(tracks, artist_id),
+            &music::newest_first(releases),
+        )),
+        (.., Some(error)) => Err(error),
+    }
+}
+
+/// Keeps Spotify's ranked tracks first, then adds the artist's playable discography, each song as
+/// often as it was released. The releases come beside the tracks, or else an error that says they
+/// are missing from them.
+async fn songs(
+    session: &Session,
+    artist_id: &str,
+) -> Result<(Vec<Track>, Vec<Album>, Option<anyhow::Error>)> {
     let artist = metadata(session, artist_id).await?;
     let mut ranked = ranked_tracks(session, &artist).await;
     let uris = release_uris(&artist);
-    let (mut known, mut release_error) = match albums::project(session, &uris, |_, album| {
-        let group = match album.album_type() {
-            AlbumType::Album | AlbumType::Ep => 0,
-            AlbumType::Single => 1,
-            _ => 2,
-        };
-        let order = (group, std::cmp::Reverse(albums::release_date(album)));
-        (order, albums::track_uris(album).collect::<Vec<_>>())
+    let (mut known, mut release_error) = match albums::project(session, &uris, |uri, album| {
+        let songs: Vec<_> = albums::track_uris(album).collect();
+        (albums::album_from(uri, album), songs)
     })
     .await
     {
@@ -301,15 +333,15 @@ pub async fn tracks(session: &Session, artist_id: &str) -> Result<Vec<Track>> {
         Err(error) if !ranked.is_empty() => (Default::default(), Some(error)),
         Err(error) => return Err(error),
     };
-    let mut releases: Vec<_> = uris.iter().filter_map(|uri| known.remove(uri)).collect();
-    releases.sort_by_key(|(order, _)| *order);
+    let (releases, listed): (Vec<Album>, Vec<Vec<String>>) =
+        uris.iter().filter_map(|uri| known.remove(uri)).unzip();
 
     let mut seen: HashSet<_> = ranked.iter().cloned().collect();
     let ranked_count = ranked.len();
     ranked.extend(
-        releases
+        listed
             .into_iter()
-            .flat_map(|(_, tracks)| tracks)
+            .flatten()
             .filter(|uri| seen.insert(uri.clone())),
     );
     let mut known = collection::metadata(session, &ranked)
@@ -327,14 +359,7 @@ pub async fn tracks(session: &Session, artist_id: &str) -> Result<Vec<Track>> {
         .collect();
     other.sort_by_key(|track| std::cmp::Reverse(track.popularity));
     ranked.extend(other);
-    let tracks = music::artist_songs(ranked, artist_id);
-    if let Some(error) = release_error {
-        if tracks.is_empty() {
-            return Err(error);
-        }
-        log::warn!("artists: cannot read releases for {artist_id}: {error:#}");
-    }
-    Ok(tracks)
+    Ok((ranked, releases, release_error))
 }
 
 pub async fn profile(session: &Session, artist_id: &str) -> Result<ArtistProfile> {
@@ -433,7 +458,9 @@ fn audience_count(value: Option<i64>) -> Option<u64> {
     value.and_then(|value| u64::try_from(value).ok())
 }
 
-/// Loads Spotify’s related releases and creators, then hydrates both in one batch.
+/// Loads Spotify’s related releases and creators with the artist's own listing, then hydrates them.
+/// The listing tells the versions of the album and is read apart from the rest, so a failure there
+/// only costs that shelf, which also stays empty without an artist or its record.
 pub(super) async fn album_catalogue(
     session: &Session,
     album_id: &str,
@@ -443,7 +470,13 @@ pub(super) async fn album_catalogue(
     let artist_uri = artist_id.map(|id| format!("{ARTIST_PREFIX}{id}"));
     let mut requests = vec![(album_uri.as_str(), &[ExtensionKind::RelatedReleases][..])];
     if let Some(uri) = artist_uri.as_deref() {
-        requests.push((uri, &[ExtensionKind::RelatedCreatorsSection]));
+        requests.push((
+            uri,
+            &[
+                ExtensionKind::RelatedCreatorsSection,
+                ExtensionKind::ArtistV4,
+            ],
+        ));
     }
     let mut data = collection::extended_batch(session, &requests).await?;
     let mut seen = HashSet::from([album_uri.clone()]);
@@ -454,7 +487,27 @@ pub(super) async fn album_catalogue(
         .flat_map(|related| related.entities)
         .map(|entry| entry.uri)
         .filter(|uri| uri.starts_with(ALBUM_PREFIX) && seen.insert(uri.clone()))
-        .take(SUGGESTIONS)
+        .take(SUGGESTIONS * RELATED_SPARE)
+        .collect();
+    let artist: Option<ArtistMessage> = artist_uri
+        .as_deref()
+        .and_then(|uri| take(&mut data, ExtensionKind::ArtistV4, uri));
+    let siblings = artist
+        .as_ref()
+        .map(|artist| siblings(artist, &album_uri))
+        .unwrap_or_default();
+    // The album's own group comes first, so the cap on a large listing never cuts it off.
+    let mut seen = HashSet::new();
+    let listed: Vec<_> = std::iter::once(album_uri.clone())
+        .chain(siblings.iter().cloned())
+        .chain(
+            artist
+                .as_ref()
+                .map(|artist| beside(artist, &album_uri))
+                .unwrap_or_default(),
+        )
+        .filter(|uri| seen.insert(uri.clone()))
+        .take(VERSION_LISTING)
         .collect();
     let mut seen: HashSet<_> = artist_id.into_iter().collect();
     let creators = artist_uri.as_deref().and_then(|uri| {
@@ -471,17 +524,39 @@ pub(super) async fn album_catalogue(
         })
         .take(SUGGESTIONS)
         .collect::<Vec<_>>();
+    // Without a listing the album still has to be there for its versions among the related ones.
+    let alone = (listed.len() == 1).then_some(&album_uri);
     let requests: Vec<_> = artist_uris
         .iter()
         .map(|&uri| (uri, &[ExtensionKind::ArtistV4][..]))
         .chain(
             related
                 .iter()
+                .chain(alone)
                 .map(|uri| (uri.as_str(), &[ExtensionKind::AlbumV4][..])),
         )
         .collect();
-    let mut data = collection::extended_batch(session, &requests).await?;
-    let also_like = release_cards(&related, &mut data).collect();
+    let (data, mut own) = tokio::join!(collection::extended_batch(session, &requests), async {
+        match listed.len() {
+            1 => HashMap::new(),
+            _ => albums::metadata(session, &listed)
+                .await
+                .unwrap_or_else(|error| {
+                    log::warn!("spotify: cannot read the versions of {album_id}: {error:#}");
+                    HashMap::new()
+                }),
+        }
+    });
+    let mut data = data?;
+    own.extend(alone.and_then(|uri| {
+        let album = release_cards(std::slice::from_ref(uri), &mut data).next()?;
+        Some((uri.clone(), album))
+    }));
+    let mut releases: Vec<_> = listed.iter().filter_map(|uri| own.remove(uri)).collect();
+    let mut seen: HashSet<_> = releases.iter().map(|album| album.id.clone()).collect();
+    releases
+        .extend(release_cards(&related, &mut data).filter(|album| seen.insert(album.id.clone())));
+    let (versions, also_like) = album_shelves(&releases, &album_uri, &siblings, &related);
     let similar = artist_uris
         .into_iter()
         .filter_map(|uri| {
@@ -489,7 +564,79 @@ pub(super) async fn album_catalogue(
             artist_card(uri, &artist)
         })
         .collect();
-    Ok(AlbumCatalogue { also_like, similar })
+    Ok(AlbumCatalogue {
+        versions,
+        also_like,
+        similar,
+    })
+}
+
+/// The releases Spotify puts into one group with `album_uri` in the artist's own listing.
+fn siblings(artist: &ArtistMessage, album_uri: &str) -> Vec<String> {
+    artist
+        .album_group
+        .iter()
+        .chain(&artist.single_group)
+        .chain(&artist.compilation_group)
+        .map(|group| group_uris([group]).collect::<Vec<_>>())
+        .find(|uris| uris.iter().any(|uri| uri == album_uri))
+        .into_iter()
+        .flatten()
+        .filter(|uri| uri != album_uri)
+        .collect()
+}
+
+/// The artist's releases of the kind `album_uri` is of, since a version of an album is seldom filed
+/// under singles. All of them when the artist's own listing does not hold it.
+fn beside(artist: &ArtistMessage, album_uri: &str) -> Vec<String> {
+    [
+        &artist.album_group,
+        &artist.single_group,
+        &artist.compilation_group,
+    ]
+    .into_iter()
+    .map(|groups| group_uris(groups).collect::<Vec<_>>())
+    .find(|uris| uris.iter().any(|uri| uri == album_uri))
+    .unwrap_or_else(|| release_uris(artist))
+}
+
+/// The versions of an album and the related releases beside them, both picked out of the hydrated
+/// `releases`. The `siblings` Spotify groups with the album join the versions the names tell, and
+/// the plainest version of a related album stands in for it.
+fn album_shelves(
+    releases: &[Album],
+    album_uri: &str,
+    siblings: &[String],
+    related: &[String],
+) -> (Vec<Album>, Vec<Album>) {
+    let known: HashMap<_, _> = releases.iter().map(|album| (&album.id, album)).collect();
+    let album_id = release_id(album_uri);
+    let own = siblings
+        .iter()
+        .filter_map(|uri| known.get(&release_id(uri)).copied().cloned())
+        .collect();
+    let name = known.get(&album_id).map_or("", |album| album.name.as_str());
+    let versions = editions::merged(name, own, editions::versions(releases, &album_id));
+    let mut seen: HashSet<_> = versions.iter().map(|album| album.id.clone()).collect();
+    seen.insert(album_id);
+    let repeats = editions::repeats(releases);
+    let also_like = related
+        .iter()
+        .filter_map(|uri| {
+            let id = release_id(uri);
+            match repeats.contains(&id) {
+                true => editions::versions(releases, &id).into_iter().next(),
+                false => known.get(&id).copied().cloned(),
+            }
+        })
+        .filter(|album| seen.insert(album.id.clone()))
+        .take(SUGGESTIONS)
+        .collect();
+    (versions, also_like)
+}
+
+fn release_id(uri: &str) -> ItemId {
+    ItemId::provider(uri.strip_prefix(ALBUM_PREFIX).unwrap_or(uri))
 }
 
 /// Keeps one edition per title and release type, in newest-first order.
@@ -564,9 +711,7 @@ pub(super) async fn cards(
 
 pub(super) fn artist_card(uri: &str, message: &ArtistMessage) -> Option<SavedArtist> {
     let id = uri.strip_prefix(ARTIST_PREFIX)?;
-    let cover = portraits(message)
-        .min_by_key(|image| wire::image_width(image))
-        .and_then(|image| wire::image_url(image.file_id()));
+    let cover = wire::listed(portraits(message)).and_then(|image| wire::image_url(image.file_id()));
     let name = match message.name() {
         "" => UNKNOWN,
         name => name,
@@ -652,7 +797,7 @@ fn group_uris<'a>(
         .map(|id| format!("{ALBUM_PREFIX}{id}"))
 }
 
-fn portraits(artist: &ArtistMessage) -> impl Iterator<Item = &Image> {
+fn portraits(artist: &ArtistMessage) -> impl Iterator<Item = &Image> + Clone {
     artist
         .portrait_group
         .iter()
@@ -688,5 +833,59 @@ mod tests {
             [2022, 2021, 2020]
         );
         assert_eq!(plain_text("A &amp; B<br>Live"), "A & B Live");
+    }
+
+    #[test]
+    fn an_album_page_shows_each_album_once() {
+        let names = [
+            ("page", "Sweet"),
+            ("tour", "Sweet Tour"),
+            ("deluxe", "Sweet (Deluxe)"),
+            ("other", "Other"),
+            ("other-deluxe", "Other (Deluxe)"),
+        ];
+        let releases = names.map(|(id, name)| Album {
+            id: ItemId::provider(id),
+            name: name.into(),
+            ..Album::default()
+        });
+        let uris = |ids: &[&str]| -> Vec<_> {
+            ids.iter().map(|id| format!("{ALBUM_PREFIX}{id}")).collect()
+        };
+        let (versions, also_like) = album_shelves(
+            &releases,
+            &uris(&["page"])[0],
+            &uris(&["tour", "deluxe"]),
+            &uris(&["tour", "other-deluxe", "deluxe", "other"]),
+        );
+        assert_eq!(versions, [releases[1].clone(), releases[2].clone()]);
+        assert_eq!(also_like, [releases[3].clone()]);
+    }
+
+    #[test]
+    fn siblings_are_the_rest_of_the_albums_own_group() {
+        let group = |gids: &[u8]| AlbumGroup {
+            album: gids
+                .iter()
+                .map(|&gid| AlbumMessage {
+                    gid: Some(vec![gid; 16].into()),
+                    ..AlbumMessage::default()
+                })
+                .collect(),
+        };
+        let uri = |gid: u8| {
+            let id = spotiffi::id::base62(&[gid; 16]).unwrap();
+            format!("{ALBUM_PREFIX}{id}")
+        };
+        let artist = ArtistMessage {
+            album_group: vec![group(&[1]), group(&[2, 3, 4])],
+            appears_on_group: vec![group(&[5, 6])],
+            ..ArtistMessage::default()
+        };
+        assert_eq!(siblings(&artist, &uri(3)), [uri(2), uri(4)]);
+        assert!(siblings(&artist, &uri(1)).is_empty());
+        assert!(siblings(&artist, &uri(5)).is_empty());
+        assert_eq!(beside(&artist, &uri(3)), [uri(1), uri(2), uri(3), uri(4)]);
+        assert_eq!(beside(&artist, &uri(5)).len(), 4);
     }
 }

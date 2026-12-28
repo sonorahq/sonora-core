@@ -4,21 +4,27 @@
 //! one, so `state` and `views` depend on the contract and never on a provider.
 
 pub mod ai_lists;
+pub mod answer;
 pub mod calendar;
 pub mod cenc;
 pub mod challenge;
 pub mod connect;
 pub mod cover;
 pub mod credentials;
+mod discography;
 pub mod drm;
+pub mod editions;
 pub mod escape;
 pub mod features;
+pub mod fitted;
 pub mod hls;
 mod item_id;
 pub mod link;
 mod models;
 pub mod order;
+pub mod picture;
 pub mod potoken;
+mod profile;
 pub mod progress;
 mod redact;
 pub mod smart;
@@ -43,19 +49,21 @@ use async_trait::async_trait;
 use jiff::fmt::temporal::DateTimeParser;
 
 pub use calendar::ReleaseDate;
+pub use discography::{artist_songs, credited, discography, same_song, with_favorites};
 pub use features::{Feature, Features};
 pub use models::SearchPart;
 pub use models::{
     Album, AlbumCatalogue, AlbumDetail, Arrival, Artist, ArtistCatalogue, ArtistProfile, ArtistRef,
     Comment, Contributor, CoverOrigin, CoverSize, Credit, CreditSection, Engagement, Fan, Fans,
     Featured, Filed, Found, Genre, GenreDetail, GenreItem, GenreSection, HomeFeed,
-    ImportedPlaylist, Lyrics, LyricsAttribution, LyricsHit, LyricsLane, LyricsLine, LyricsQuery,
-    LyricsSubmitter, LyricsWord, Meta, Mixed, MusicBrainzRelease, OutlineEntry, PinOutcome,
-    PinTarget, PinTargetKind, Playlist, PlaylistDetail, PlaylistFolder, Plays, RadioStation,
-    ReleaseType, RomanizedText, SavedArtist, ScanDepth, ScanReport, SectionLink, SkipSegment,
-    Station, StationDraft, Track, TrackKey, TrackMeta, TrackNotes, TrackTags, UpcomingRelease,
-    UserDetail, UserProfile, Voice, WritingSystem, newest_first, share_text,
+    ImportedPlaylist, LONGEST_TRACK, Lyrics, LyricsAttribution, LyricsHit, LyricsLane, LyricsLine,
+    LyricsQuery, LyricsSubmitter, LyricsWord, Meta, Mixed, MusicBrainzRelease, OutlineEntry,
+    PinOutcome, PinTarget, PinTargetKind, Playlist, PlaylistDetail, PlaylistFolder, Plays,
+    RadioStation, ReleaseType, RomanizedText, SavedArtist, ScanDepth, ScanReport, SectionLink,
+    SkipSegment, Station, StationDraft, Track, TrackKey, TrackMeta, TrackNotes, TrackTags,
+    UpcomingRelease, UserProfile, Voice, WritingSystem, length, newest_first, share_text,
 };
+pub use profile::{Circle, Follower, SHELF, UserDetail, UserShelf, UserShelfKind};
 pub use redact::redact;
 pub use smart::{
     Condition, FieldKind, Operand, OperandShape, Operator, Problem, Rule, RuleGroup, RuleProblem,
@@ -80,9 +88,6 @@ pub const STATION_PREFIX: &str = "station:";
 /// The most recommendations a provider hands one list of an album or artist page, so a
 /// rail never asks for or draws more than this many releases or artists.
 pub const SUGGESTIONS: usize = 10;
-
-/// The duration tolerance for recognizing the same recording across releases.
-const SAME_SONG: Duration = Duration::from_secs(5);
 
 pub fn distinct_covers<'a>(
     tracks: impl IntoIterator<Item = &'a Track>,
@@ -185,6 +190,16 @@ pub struct Stream {
     pub shuffle: bool,
 }
 
+impl Stream {
+    /// How long a track has to play to count as a listen, unless it ran to its end before that.
+    const LISTENED: Duration = Duration::from_secs(30);
+
+    /// Whether the stream is long enough to count as a listen where a provider lists plays.
+    pub fn counts(&self) -> bool {
+        self.played >= Self::LISTENED || self.stopped == Cause::Finished
+    }
+}
+
 #[async_trait]
 pub trait MusicApi: Send + Sync {
     /// Diagnostics and reconciled moves from the last local scan, empty for streaming sources.
@@ -231,10 +246,6 @@ pub trait MusicApi: Send + Sync {
     }
 
     async fn profile(&self) -> Result<UserProfile>;
-
-    async fn user(&self, _user_id: &str) -> Result<UserDetail> {
-        anyhow::bail!("user profiles are not supported")
-    }
 
     /// How listeners took to the track `track_id`. A provider that counts nothing answers
     /// nothing known.
@@ -301,6 +312,13 @@ pub trait MusicApi: Send + Sync {
     /// Providers extend the overview's tracks with their ranked catalogue or release order.
     async fn artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
         Ok(self.artist(artist_id).await?.top_tracks)
+    }
+
+    /// Every song of the artist's releases for a page that lists them all, in the order
+    /// [`discography`] gives. It fails rather than answer with a part of them, since the answer is
+    /// kept as complete.
+    async fn all_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
+        Ok(discography(self.artist_tracks(artist_id).await?, &[]))
     }
 
     async fn artist_profile(&self, artist_id: &str) -> Result<ArtistProfile>;
@@ -1008,7 +1026,8 @@ pub trait Player: Send + Sync {
     fn preload(&self, track_id: &TrackId, segue: bool) -> Result<()>;
 
     /// Takes back what `preload` lined up behind the current track, as when a change of repeat
-    /// altered what follows it. An engine that cannot is left as it is.
+    /// altered what follows it. It is not heard after this unless it is loaded or lined up again,
+    /// even when the engine had gone on to it. An engine that cannot is left as it is.
     fn unline(&self) {}
 
     /// Names the collection the next `load` or `load_paused_at` plays inside, given only while
@@ -1675,83 +1694,6 @@ pub fn iso_8601_to_epoch(value: Option<&str>) -> Option<i64> {
         })
         .ok()?;
     Some(timestamp.as_second())
-}
-
-/// Keeps playable songs credited to the artist in their supplied order, collapsing repeat
-/// ids and matching titles of similar duration across releases. Remaster labels do not
-/// distinguish songs.
-pub fn artist_songs(tracks: Vec<Track>, artist_id: &str) -> Vec<Track> {
-    let mut kept: HashMap<String, Vec<Duration>> = HashMap::new();
-    let mut ids = HashSet::new();
-    tracks
-        .into_iter()
-        .filter(|track| {
-            if !track.playable {
-                return false;
-            }
-            let named = track
-                .artist_refs
-                .iter()
-                .filter_map(|artist| artist.id.as_ref().map(ItemId::as_str));
-            named.clone().next().is_none() || named.into_iter().any(|id| id == artist_id)
-        })
-        .filter(|track| {
-            if let Some(id) = &track.id
-                && !ids.insert(id.clone())
-            {
-                return false;
-            }
-            let lengths = kept.entry(song_title(&track.name)).or_default();
-            let repeat = lengths.iter().any(|length| {
-                !length.is_zero()
-                    && !track.duration.is_zero()
-                    && length.abs_diff(track.duration) <= SAME_SONG
-            });
-            if !repeat {
-                lengths.push(track.duration);
-            }
-            !repeat
-        })
-        .collect()
-}
-
-/// A track title reduced to what tells songs apart: lowercase, without a remaster note in
-/// brackets or after a dash, and with its spacing collapsed.
-fn song_title(name: &str) -> String {
-    let lower = name.to_lowercase();
-    let mut rest = match lower.rsplit_once(" - ") {
-        Some((head, tail)) if remaster_note(tail) => head,
-        _ => lower.as_str(),
-    };
-    let mut title = String::with_capacity(rest.len());
-    while let Some(open) = rest.find(['(', '[']) {
-        let close = match rest.as_bytes()[open] {
-            b'(' => ')',
-            _ => ']',
-        };
-        let Some(length) = rest[open..].find(close) else {
-            break;
-        };
-        let end = open + length + 1;
-        title.push_str(&rest[..open]);
-        if !remaster_note(&rest[open + 1..end - 1]) {
-            title.push_str(&rest[open..end]);
-        }
-        rest = &rest[end..];
-    }
-    title.push_str(rest);
-    title.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Recognizes remaster labels without discarding version names such as live or acoustic.
-fn remaster_note(note: &str) -> bool {
-    note.contains("remaster")
-        && note.split_whitespace().all(|word| {
-            matches!(
-                word,
-                "remaster" | "remastered" | "digitally" | "digital" | "version"
-            ) || word.chars().all(|character| character.is_ascii_digit())
-        })
 }
 
 #[cfg(test)]

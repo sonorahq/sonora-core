@@ -1,14 +1,16 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result};
-use roxmltree::{Document, Node};
+use anyhow::{Context as _, Result, bail};
+use roxmltree::{Document, Node, NodeId};
 
 use music::{Lyrics, LyricsLane, LyricsLine, LyricsWord, Voice};
 
 const META: &str = "http://www.w3.org/ns/ttml#metadata";
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
 const BACKGROUND: &str = "x-bg";
+/// How deep a sheet may nest its elements. Real ones stay under ten.
+const DEEPEST: usize = 64;
 const ASIDES: [&str; 2] = ["x-translation", "x-roman"];
 
 pub struct Sheet {
@@ -16,8 +18,16 @@ pub struct Sheet {
     pub writers: Vec<String>,
 }
 
+/// Reads a TTML sheet, and refuses one larger than [`LARGEST_SHEET`](crate::LARGEST_SHEET) or nested
+/// deeper than any song needs.
 pub fn parse(xml: &str) -> Result<Sheet> {
+    if xml.len() > crate::LARGEST_SHEET {
+        bail!("the ttml is too large");
+    }
     let document = Document::parse(xml).context("cannot read the ttml")?;
+    if !is_shallow(&document) {
+        bail!("the ttml nests too deep");
+    }
     let singers = singers(&document);
     let lead = lead(&document, &singers);
     let mut lines: Vec<LyricsLine> = paragraphs(&document)
@@ -46,6 +56,22 @@ pub fn parse(xml: &str) -> Result<Sheet> {
     Ok(Sheet {
         lyrics,
         writers: writers(&document),
+    })
+}
+
+/// Whether no element sits deeper than [`DEEPEST`], since spans are read by recursion. Nodes come in
+/// document order, so a parent's depth is known before its children ask for it.
+fn is_shallow(document: &Document) -> bool {
+    let mut depths: HashMap<NodeId, usize> = HashMap::new();
+    document.descendants().all(|node| {
+        let depth = node
+            .parent()
+            .and_then(|parent| depths.get(&parent.id()))
+            .map_or(0, |above| above + 1);
+        if node.has_children() {
+            depths.insert(node.id(), depth);
+        }
+        depth <= DEEPEST
     })
 }
 
@@ -235,5 +261,22 @@ fn stamp(node: Node, name: &str) -> Option<Duration> {
     if !seconds.is_finite() {
         return None;
     }
-    Duration::try_from_secs_f64(seconds.max(0.)).ok()
+    super::lrc::within_reach(seconds.max(0.))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Spans are read by recursion, and a stack that runs out takes the app with it.
+    #[test]
+    fn a_sheet_nested_without_end_is_refused() {
+        let deep = 100_000;
+        let xml = format!(
+            "<tt><body><p begin=\"1\" end=\"2\">{}la{}</p></body></tt>",
+            "<span>".repeat(deep),
+            "</span>".repeat(deep)
+        );
+        assert!(parse(&xml).is_err());
+    }
 }

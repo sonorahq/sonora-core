@@ -6,7 +6,6 @@ use crate::session::Session;
 use anyhow::{Context as _, Result};
 use futures::{Stream, StreamExt as _, TryStreamExt as _, stream};
 use spotiffi::id::{base62, raw_id};
-use spotiffi::proto::extended_metadata::ImageSize;
 use spotiffi::proto::extended_metadata::{
     Album as AlbumMessage, Artist as ArtistMessage, Track as TrackMessage,
 };
@@ -382,7 +381,9 @@ pub(super) fn track_from(uri: &str, track: &TrackMessage) -> Track {
             .and_then(|album| base62(album.gid()))
             .map(ItemId::provider),
         cover: track.album.as_ref().and_then(cover_url).map(Into::into),
-        duration: Duration::from_millis(track.duration_ms.unwrap_or_default().max(0) as u64),
+        duration: music::length(Duration::from_millis(
+            track.duration_ms.unwrap_or_default().max(0) as u64,
+        )),
         added_at: None,
         release_date: track
             .album
@@ -431,20 +432,14 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 }
 
 fn cover_url(album: &AlbumMessage) -> Option<String> {
-    let smallest = album
+    let images = album
         .cover_group
         .as_ref()?
         .image
         .iter()
-        .filter(|image| image.file_id.is_some())
-        .min_by_key(|image| match image.size() {
-            ImageSize::Small => 0,
-            ImageSize::Default => 1,
-            ImageSize::Large => 2,
-            ImageSize::Xlarge => 3,
-        })?;
+        .filter(|image| image.file_id.is_some());
 
-    wire::image_url(smallest.file_id())
+    wire::image_url(wire::listed(images)?.file_id())
 }
 
 /// Pins or unpins an item in the set Spotify's own apps keep library pins in.

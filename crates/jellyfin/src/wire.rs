@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use music::escape;
+use music::fitted;
 use music::{
     Album, ArtistRef, CoverSize, Credit, Encoding, Genre, ItemId, LyricsLine, LyricsWord, Playlist,
     ReleaseType, SavedArtist, Track, TrackId, TrackMeta, UserProfile, Voice, iso_8601_to_epoch,
@@ -21,6 +22,8 @@ pub const COVER: u32 = 300;
 pub const COVER_LARGE: u32 = 1200;
 /// The album artist Jellyfin and most taggers credit a compilation to.
 const VARIOUS: &str = "Various Artists";
+/// What Jellyfin calls the MusicBrainz release group among an item's ids.
+const RELEASE_GROUP: &str = "MusicBrainzReleaseGroup";
 
 /// The answer to `POST /Users/AuthenticateByName` and `POST /Users/AuthenticateWithQuickConnect`.
 #[derive(Debug, Default, Deserialize)]
@@ -81,6 +84,8 @@ pub struct Item {
     pub studios: Vec<NameId>,
     pub people: Vec<Person>,
     pub media_streams: Vec<MediaStream>,
+    /// The item's ids on other services, by the name of the service.
+    pub provider_ids: HashMap<String, Option<String>>,
     pub container: Option<String>,
 }
 
@@ -231,6 +236,15 @@ impl Item {
         )
     }
 
+    /// The MusicBrainz release group of an album, which its editions and remasters share.
+    pub fn release_group(&self) -> Option<String> {
+        self.provider_ids
+            .get(RELEASE_GROUP)
+            .cloned()
+            .flatten()
+            .filter(|group| !group.is_empty())
+    }
+
     fn primary_tag(&self) -> Option<&str> {
         self.image_tags
             .get("Primary")
@@ -344,6 +358,7 @@ impl Covers {
             .into(),
             ..Track::default()
         }
+        .fitted()
     }
 
     /// An album as Sonora shows it. A tag that holds only a year reaches Jellyfin as the first
@@ -362,6 +377,7 @@ impl Covers {
             false => ReleaseType::Album,
         };
         Album {
+            explicit: false,
             id: ItemId::provider(item.id),
             name: item.name.unwrap_or_default(),
             artists,
@@ -386,6 +402,7 @@ impl Covers {
             copyrights: Vec::new(),
             added_at: iso_8601_to_epoch(item.date_created.as_deref()),
         }
+        .fitted()
     }
 
     pub fn artist(&self, item: Item) -> SavedArtist {
@@ -395,6 +412,7 @@ impl Covers {
             name: item.name.unwrap_or_default(),
             added_at: None,
         }
+        .fitted()
     }
 
     pub fn artist_large(&self, item: &Item) -> Option<String> {
@@ -420,13 +438,16 @@ impl Covers {
             modified_at: None,
             read_only: false,
         }
+        .fitted()
     }
 
     pub fn genre(&self, item: Item) -> Genre {
+        let mut name = item.name.clone().unwrap_or_default();
+        fitted::name(&mut name);
         Genre {
             cover: self.of(&item, COVER),
             id: ItemId::provider(item.id),
-            name: item.name.unwrap_or_default(),
+            name,
         }
     }
 }
@@ -434,6 +455,7 @@ impl Covers {
 pub fn profile(user_id: &str, username: &str, avatar: Option<String>) -> UserProfile {
     UserProfile {
         id: user_id.to_owned(),
+        page: Some(user_id.to_owned()),
         display_name: username.to_owned(),
         avatar,
     }
@@ -446,7 +468,7 @@ pub fn is_various(name: &str) -> bool {
 
 /// A span of ticks as a duration.
 pub fn ticks(ticks: u64) -> Duration {
-    Duration::from_micros(ticks / TICKS_PER_MICRO)
+    music::length(Duration::from_micros(ticks / TICKS_PER_MICRO))
 }
 
 /// A duration as ticks, the unit every position sent to the server is in.

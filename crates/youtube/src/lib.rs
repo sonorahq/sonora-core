@@ -14,12 +14,15 @@ mod links;
 mod lounge;
 mod lyrics;
 mod playback;
+mod profiles;
 mod radio;
 mod releases;
 mod search;
 mod segments;
+mod songs;
 mod sponsorblock;
 mod subscriptions;
+mod versions;
 mod wire;
 
 use std::path::PathBuf;
@@ -29,9 +32,9 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use music::features::{
-    AiMarks, ArtistBios, CollectionRadio, Comments, Downloads, Keeps, NewReleases, PlaylistArrival,
-    PlaylistCovers, PlaylistOrder, PlaylistVisibility, PublicService, Qualities, Radio, ServiceIds,
-    SkipSegments, SongArrival, SongPages,
+    AccountFollows, AiMarks, ArtistBios, CollectionRadio, Comments, Downloads, Keeps, NewReleases,
+    PlaylistArrival, PlaylistCovers, PlaylistOrder, PlaylistVisibility, Profiles, PublicService,
+    Qualities, Radio, ServiceIds, SkipSegments, SongArrival, SongPages,
 };
 use music::{
     AccountChoices, AccountKind, Arrival, Features, Identity, InputSource, MusicProvider,
@@ -186,7 +189,7 @@ impl YouTubeProvider {
         let since = self.rotated_at().unwrap_or_else(SystemTime::now);
         keep_fresh(Arc::downgrade(&api), since);
         let client = YouTubeClient::new(api.clone())
-            .owned_by(profile.display_name.clone())
+            .owned_by(&profile)
             .with_remote(cast::start(
                 self.remote_id(),
                 Some(lounge::Account {
@@ -207,6 +210,7 @@ impl YouTubeProvider {
                 .with::<dyn PlaylistCovers>(client.clone())
                 .with::<dyn PlaylistOrder>(client.clone())
                 .with::<dyn NewReleases>(client.clone())
+                .with::<dyn AccountFollows>(client.clone())
                 .fact(PlaylistArrival(Arrival::OldestFirst)),
             api: client,
         }
@@ -220,7 +224,7 @@ impl YouTubeProvider {
             profile: UserProfile {
                 id: GUEST_ID.to_string(),
                 display_name: "YouTube Music".to_string(),
-                avatar: None,
+                ..UserProfile::default()
             },
             features: features(&client),
             api: client,
@@ -246,16 +250,23 @@ impl YouTubeProvider {
         };
 
         let page_id = account.identity.page_id.clone();
-        let profile = wire::profile(account.identity.profile.clone());
         credentials::remove(&self.cookies);
         let api = self.cookie_client(&cookies, account.index, page_id.as_deref());
         let channels = found.iter().map(accounts::Account::channel).collect();
         self.store_cookies(&cookies, account.index, page_id.clone(), channels)?;
+        // the switcher the account was picked from leaves out its channel
+        let profile = match api.profile().await {
+            Ok(profile) => profile,
+            Err(error) => {
+                log::warn!("youtube: cannot read the channel of the account: {error:#}");
+                account.identity.profile.clone()
+            }
+        };
         log::debug!(
             "youtube: cookie sign-in succeeded for authuser {} page {page_id:?}",
             account.index
         );
-        Ok(self.authenticated_session(api, profile, &cookies))
+        Ok(self.authenticated_session(api, wire::profile(profile), &cookies))
     }
 
     fn store_cookies(
@@ -392,6 +403,7 @@ fn features(client: &Arc<YouTubeClient>) -> Features {
         .with::<dyn AiMarks>(Arc::new(ai::Marks::default()))
         .with::<dyn Comments>(client.clone())
         .with::<dyn SongPages>(client.clone())
+        .with::<dyn Profiles>(client.clone())
         .fact(Keeps)
         .fact(Downloads)
         .fact(Qualities(playback::QUALITIES))

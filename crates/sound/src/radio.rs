@@ -14,8 +14,9 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use reqwest::header::CONTENT_TYPE;
-use reqwest::{Response, Url};
+use futures::future::BoxFuture;
+use reqwest::header::{CONTENT_TYPE, HeaderValue};
+use reqwest::{Client, ClientBuilder, Method, Request, Response, Url};
 use tokio::sync::watch;
 
 use crate::decode::{self, Decoded, Media};
@@ -41,19 +42,25 @@ const TUNE: Duration = Duration::from_secs(30);
 const SILENT: Duration = Duration::from_secs(20);
 /// The header that asks a station to weave what it plays into the audio, and the one that says
 /// how many bytes of audio come between two such notes.
-const ICY_ASK: &str = "Icy-MetaData";
+const ICY_ASK: &str = "icy-metadata";
 const ICY_EVERY: &str = "icy-metaint";
 
 /// The client every station is reached through. A station is somebody else's server, so it is
 /// sent no credentials and no cookies.
-static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
+static HTTP: LazyLock<Client> =
+    LazyLock::new(|| patient(Client::builder()).build().unwrap_or_default());
+
+/// Gives `client` the patience a station needs and the name Sonora goes by.
+pub fn patient(client: ClientBuilder) -> ClientBuilder {
+    client
         .connect_timeout(CONNECT)
         .read_timeout(SILENT)
         .user_agent(format!("Sonora/{}", agent::version()))
-        .build()
-        .unwrap_or_default()
-});
+}
+
+/// Sends every request of a station that may not reach everywhere, its redirects included, and
+/// refuses an address the station may not reach.
+pub type Fence = fn(Request) -> BoxFuture<'static, Result<Response>>;
 
 /// A station tuned in to: its stream as it arrives, the media type it was labelled with, and
 /// what it says it plays now.
@@ -84,17 +91,18 @@ enum Woven {
 }
 
 /// Opens the station at `address`, follows any listing that names its stream, and waits for the
-/// short preroll. The stream then keeps arriving until the station or the connection ends.
-pub async fn tune(address: &str) -> Result<Tuned> {
-    tokio::time::timeout(TUNE, tune_in(address))
+/// short preroll. The stream then keeps arriving until the station or the connection ends. A
+/// station the listener did not pick is tuned in to behind a `fence`.
+pub async fn tune(address: &str, fence: Option<Fence>) -> Result<Tuned> {
+    tokio::time::timeout(TUNE, tune_in(address, fence))
         .await
         .context("the radio station did not start in time")?
 }
 
-async fn tune_in(address: &str) -> Result<Tuned> {
+async fn tune_in(address: &str, fence: Option<Fence>) -> Result<Tuned> {
     let mut address = Url::parse(address.trim()).context("the station address is no url")?;
     for _ in 0..=HOPS {
-        let response = open(&address).await?;
+        let response = open(&address, fence).await?;
         if !lists_streams(&response) {
             let kind = media_type(&response);
             let every = response
@@ -224,12 +232,19 @@ fn text(note: &[u8]) -> String {
 
 /// Sends the request for `address` and answers once the headers are in. A failure leaves the
 /// address out of the error, since it can carry a listener's token.
-async fn open(address: &Url) -> Result<Response> {
-    HTTP.get(address.clone())
-        .header(ICY_ASK, "1")
-        .send()
-        .await
-        .map_err(reqwest::Error::without_url)
+async fn open(address: &Url, fence: Option<Fence>) -> Result<Response> {
+    let mut request = Request::new(Method::GET, address.clone());
+    request
+        .headers_mut()
+        .insert(ICY_ASK, HeaderValue::from_static("1"));
+    let answer = match fence {
+        Some(fence) => fence(request).await,
+        None => HTTP
+            .execute(request)
+            .await
+            .map_err(|error| error.without_url().into()),
+    };
+    answer
         .context("cannot reach the radio station")?
         .error_for_status()
         .map_err(reqwest::Error::without_url)

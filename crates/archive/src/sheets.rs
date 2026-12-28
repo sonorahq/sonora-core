@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use music::{Lyrics as Sheet, LyricsAttribution, LyricsHit};
+use music::{Isrc, Lyrics as Sheet, LyricsAttribution, LyricsHit};
 use serde::{Deserialize, Serialize};
 
 const VERSION: u32 = 7;
@@ -40,6 +40,8 @@ struct Held {
     album: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     duration: Option<Duration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    isrc: Option<Isrc>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     writers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -153,6 +155,7 @@ impl Held {
             artist: hit.artist.clone(),
             album: hit.album.clone(),
             duration: hit.duration,
+            isrc: hit.isrc.clone(),
             writers: hit.writers.clone(),
             attribution: hit.attribution.clone(),
         }
@@ -169,6 +172,7 @@ impl Held {
             artist: self.artist,
             album: self.album,
             duration: self.duration,
+            isrc: self.isrc,
             writers: self.writers,
             attribution: self.attribution,
         })

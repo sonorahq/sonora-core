@@ -4,12 +4,18 @@
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use music::answer::Bounded as _;
 use music::escape;
 use reqwest::header::{ACCEPT, HeaderMap, HeaderName, HeaderValue};
 
 use crate::wire::{Account, Connection, Pin, Resource};
 
 const API: &str = "https://plex.tv/api/v2";
+/// The accounts of Plex's own community of viewers, which Plex Web reads profiles from.
+const COMMUNITY: &str = "https://community.plex.tv/api";
+/// Asks the community for what an account wrote about itself.
+const ABOUT: &str =
+    "query GetUserDetails($username: ID!) { userByUsername(username: $username) { bio } }";
 const AUTH: &str = "https://app.plex.tv/auth";
 const PRODUCT: &str = "Sonora";
 /// How long one connection gets to answer before the next is tried.
@@ -49,7 +55,7 @@ pub async fn create_pin(http: &reqwest::Client, client_id: &str) -> Result<Pin> 
         .context("cannot reach plex.tv")?
         .error_for_status()
         .context("plex.tv refused to start a sign-in")?
-        .json()
+        .json_within()
         .await
         .context("cannot read the plex.tv pin")
 }
@@ -75,7 +81,7 @@ pub async fn claimed(http: &reqwest::Client, client_id: &str, pin: &Pin) -> Resu
         .context("cannot reach plex.tv")?
         .error_for_status()
         .context("plex.tv no longer knows the sign-in")?
-        .json()
+        .json_within()
         .await
         .context("cannot read the plex.tv pin")?;
     Ok(answer.auth_token.filter(|token| !token.is_empty()))
@@ -92,9 +98,43 @@ pub async fn account(http: &reqwest::Client, client_id: &str, token: &str) -> Re
         .context("cannot reach plex.tv")?
         .error_for_status()
         .context("plex.tv refused the account")?
-        .json()
+        .json_within()
         .await
         .context("cannot read the plex.tv account")
+}
+
+/// What the account `username` wrote about itself on its Plex profile, as plain text. `None`
+/// when it wrote nothing or has no profile, as a managed user of a Plex Home has none.
+pub async fn about(
+    http: &reqwest::Client,
+    client_id: &str,
+    token: &str,
+    username: &str,
+) -> Result<Option<String>> {
+    let mut headers = identity(client_id);
+    headers.insert("x-plex-token", HeaderValue::from_str(token)?);
+    let answer: serde_json::Value = http
+        .post(COMMUNITY)
+        .headers(headers)
+        .json(&serde_json::json!({
+            "query": ABOUT,
+            "variables": { "username": username },
+        }))
+        .timeout(TIMEOUT)
+        .send()
+        .await
+        .context("cannot reach the plex community")?
+        .error_for_status()
+        .context("the plex community refused the profile")?
+        .json_within()
+        .await
+        .context("cannot read the plex profile")?;
+    Ok(answer
+        .pointer("/data/userByUsername/bio")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|bio| !bio.is_empty())
+        .map(str::to_owned))
 }
 
 /// The media servers the account can use, its own and the ones shared with it.
@@ -115,7 +155,7 @@ pub async fn servers(
         .context("cannot reach plex.tv")?
         .error_for_status()
         .context("plex.tv refused to list the servers")?
-        .json()
+        .json_within()
         .await
         .context("cannot read the plex.tv servers")?;
     Ok(resources
