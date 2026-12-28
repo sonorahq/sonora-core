@@ -175,7 +175,7 @@ impl LyricsProvider for LrcRed {
     }
 
     async fn search(&self, query: &LyricsQuery) -> Result<Vec<LyricsHit>> {
-        let (mut found, failed) = match self.recording(query).await {
+        let (mut found, mut failed) = match self.recording(query).await {
             Ok(found) => (found, None),
             Err(error) => (Vec::new(), Some(error)),
         };
@@ -199,6 +199,7 @@ impl LyricsProvider for LrcRed {
                         Err(error) if found.is_empty() => return Err(error),
                         Err(error) => {
                             log::debug!("lyrics: cannot look the song up by name: {error:#}");
+                            failed = Some(error);
                             break;
                         }
                     }
