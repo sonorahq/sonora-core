@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use music::{Isrc, Lyrics as Sheet, LyricsAttribution, LyricsHit};
 use serde::{Deserialize, Serialize};
 
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 const PASSING: bool = cfg!(debug_assertions);
 const CAPACITY: usize = 500;
 
@@ -121,7 +121,8 @@ impl Sheets {
 
     /// Deletes the token file of a lyrics source Sonora no longer asks, in every build. Release
     /// builds also delete the old `lyrics.json` and every sheet stored by an older format, since
-    /// sheets from before version 6 can hold lyrics from that source.
+    /// sheets from before version 6 can hold lyrics from that source and those from before version 8
+    /// can hold what lrc.red copied from Kugou.
     pub fn migrate(&self) {
         remove(&dropped_token_path());
         if PASSING {

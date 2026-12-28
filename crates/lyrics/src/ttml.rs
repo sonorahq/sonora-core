@@ -8,6 +8,8 @@ use music::{Lyrics, LyricsLane, LyricsLine, LyricsWord, Voice};
 
 const META: &str = "http://www.w3.org/ns/ttml#metadata";
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
+/// The namespace lrc.red names the origin of a copied sheet in.
+const ORIGIN: &str = "https://lrc.red/ns/src";
 const BACKGROUND: &str = "x-bg";
 /// How deep a sheet may nest its elements. Real ones stay under ten.
 const DEEPEST: usize = 64;
@@ -16,6 +18,8 @@ const ASIDES: [&str; 2] = ["x-translation", "x-roman"];
 pub struct Sheet {
     pub lyrics: Lyrics,
     pub writers: Vec<String>,
+    /// The service lrc.red copied the sheet from, when the sheet names one.
+    pub origin: Option<String>,
 }
 
 /// Reads a TTML sheet, and refuses one larger than [`LARGEST_SHEET`](crate::LARGEST_SHEET) or nested
@@ -56,6 +60,10 @@ pub fn parse(xml: &str) -> Result<Sheet> {
     Ok(Sheet {
         lyrics,
         writers: writers(&document),
+        origin: document
+            .root_element()
+            .attribute((ORIGIN, "src"))
+            .map(str::to_owned),
     })
 }
 
@@ -278,5 +286,19 @@ mod tests {
             "</span>".repeat(deep)
         );
         assert!(parse(&xml).is_err());
+    }
+
+    #[test]
+    fn a_copied_sheet_names_its_origin() {
+        let sheet = |attributes: &str| {
+            let xml = format!(
+                r#"<tt xmlns="http://www.w3.org/ns/ttml" {attributes}><body>
+                <p begin="0.150" end="0.750">la</p></body></tt>"#
+            );
+            parse(&xml).unwrap()
+        };
+        let copied = sheet(r#"xmlns:lrcsrc="https://lrc.red/ns/src" lrcsrc:src="kugou""#);
+        assert_eq!(copied.origin.as_deref(), Some("kugou"));
+        assert_eq!(sheet("").origin, None);
     }
 }
