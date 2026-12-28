@@ -41,7 +41,8 @@ static GUARDED: LazyLock<Option<Client>> = LazyLock::new(|| {
 });
 
 /// Whether the station at `address` can play for people elsewhere. One on this machine, on the
-/// network around it or on a server the listener signed in to cannot.
+/// network around it or on a server the listener signed in to cannot, and neither can one whose
+/// address carries a username or password, since sharing it would hand the sign-in out.
 pub fn is_open(address: &str) -> bool {
     let address = address.trim();
     address.len() <= picture::LONGEST
@@ -51,7 +52,8 @@ pub fn is_open(address: &str) -> bool {
                 Some((_, last)) => HOME_NAMES.contains(&last),
                 None => !host.starts_with('['),
             };
-            !home && picture::is_foreign(&url)
+            let signed = !url.username().is_empty() || url.password().is_some();
+            !home && !signed && picture::is_foreign(&url)
         })
 }
 
@@ -100,7 +102,8 @@ pub fn read_list(text: &str) -> Vec<StationDraft> {
 /// The host of a web address without its `www.`, which is all a station's card has room for.
 pub fn host(address: &str) -> Option<&str> {
     let rest = address.split_once("://").map_or(address, |(_, rest)| rest);
-    let host = rest.split(['/', '?', '#', ':']).next()?.trim();
+    let named = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?;
+    let host = named.split(':').next()?.trim();
     let host = host.strip_prefix("www.").unwrap_or(host);
     (!host.is_empty()).then_some(host)
 }
@@ -211,9 +214,21 @@ pub fn on_web(address: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
+/// `address` without the username, password, query and fragment, any of which can hold the
+/// listener's own key, for a name others get to see.
+fn without_keys(address: &str) -> String {
+    let address = address.split(['?', '#']).next().unwrap_or_default();
+    let Some((scheme, rest)) = address.split_once("://") else {
+        return address.to_owned();
+    };
+    let (named, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = named.rsplit('@').next().unwrap_or_default();
+    format!("{scheme}://{host}{path}")
+}
+
 fn draft(name: String, address: &str, cover: Option<String>) -> StationDraft {
     let mut name = match name.is_empty() {
-        true => address.to_owned(),
+        true => without_keys(address),
         false => name,
     };
     fitted::name(&mut name);
@@ -276,11 +291,23 @@ mod tests {
             "http://nas:8000/live",
             "http://radio.lan/live",
             "http://radio.home.arpa./live",
+            "https://listener:secret@radio.example/live",
+            "https://key@radio.example/live",
+            "https://:secret@radio.example/live",
             "file:///etc/passwd",
             "",
         ] {
             assert!(!is_open(shut), "{shut}");
         }
+    }
+
+    #[test]
+    fn a_station_without_a_name_is_not_named_after_its_keys() {
+        let address = "https://listener:secret@radio.example:8000/live?key=secret#secret";
+        let stations = read_list(address);
+        assert_eq!(stations[0].name, "https://radio.example:8000/live");
+        assert_eq!(stations[0].address, address);
+        assert_eq!(host(address), Some("radio.example"));
     }
 
     #[tokio::test]
