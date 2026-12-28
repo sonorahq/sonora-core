@@ -238,21 +238,18 @@ impl MusicProvider for LocalProvider {
     fn sign_out(&self) {}
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
     /// A playlist someone sent can name a pipe, and opening one waits for a writer that never
     /// comes.
-    #[cfg(unix)]
     #[test]
     fn a_pipe_does_not_open_as_a_song() {
         let folder = tempfile::tempdir().unwrap();
         let pipe = folder.path().join("song.mp3");
-        std::process::Command::new("mkfifo")
-            .arg(&pipe)
-            .status()
-            .unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
         let provider = LocalProvider::new(
             folder.path().join("covers"),
             Database::at(folder.path().join("state.sqlite")),
