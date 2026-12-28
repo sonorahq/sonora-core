@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use crate::{Album, ArtistRef, Playlist, SavedArtist, Track};
+use crate::{Album, ArtistRef, Credit, Playlist, SavedArtist, Track};
 
 /// The most bytes a name keeps, as the official session server allows.
 const LONGEST: usize = 1024;
@@ -104,6 +104,15 @@ impl SavedArtist {
     }
 }
 
+impl Credit {
+    /// The credit with its texts cut to a length that can be drawn.
+    pub fn fitted(mut self) -> Self {
+        name(&mut self.name);
+        name(&mut self.role);
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,12 +129,19 @@ mod tests {
             subtitle_len: 40_000,
             artists: endless.as_str().into(),
             artist_refs: vec![artist; 500].into(),
-            genres: vec![endless; 500],
+            genres: vec![endless.clone(); 500],
             ..Track::default()
         }
         .fitted();
         assert!(track.name.len() <= LONGEST && track.artists.len() <= LONGEST);
         assert_eq!(track.subtitle_len, 0);
+        let credit = Credit {
+            name: endless.clone(),
+            role: endless,
+            ..Credit::default()
+        }
+        .fitted();
+        assert!(credit.name.len() <= LONGEST && credit.role.len() <= LONGEST);
         assert_eq!((track.artist_refs.len(), track.genres.len()), (MOST, MOST));
         assert!(
             track

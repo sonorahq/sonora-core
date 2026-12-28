@@ -132,6 +132,10 @@ impl MusicProvider for LocalProvider {
     }
 
     fn track_from_path(&self, path: &Path) -> Option<Track> {
+        // opening a pipe waits for a writer that may never come
+        if !path.is_file() {
+            return None;
+        }
         let tagged = wire::track_from_file(path, None, None, &self.cache_dir)?;
         if !tagged.readable || !tagged.track.playable {
             return None;
@@ -232,4 +236,32 @@ impl MusicProvider for LocalProvider {
     }
 
     fn sign_out(&self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A playlist someone sent can name a pipe, and opening one waits for a writer that never
+    /// comes.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_does_not_open_as_a_song() {
+        let folder = tempfile::tempdir().unwrap();
+        let pipe = folder.path().join("song.mp3");
+        std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap();
+        let provider = LocalProvider::new(
+            folder.path().join("covers"),
+            Database::at(folder.path().join("state.sqlite")),
+            Cache::at(folder.path().join("cache.sqlite")),
+        );
+
+        let (done, opened) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(provider.track_from_path(&pipe).is_some()));
+        let opened = opened.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(opened, Ok(false));
+    }
 }

@@ -11,7 +11,7 @@ use music::answer::Bounded as _;
 use music::features::Profiles;
 use music::{
     Album, Contributor, GenreItem, MusicApi as _, SHELF, Track, UserDetail, UserShelf,
-    UserShelfKind, escape, picture,
+    UserShelfKind, escape, fitted, picture,
 };
 use opensubsonic::AlbumListOptions;
 use opensubsonic::api::lists::AlbumListType;
@@ -193,7 +193,9 @@ impl SubsonicClient {
                 .ok()??,
             false => return None,
         };
-        Some(name.trim().to_owned()).filter(|name| !name.is_empty())
+        let mut name = name.trim().to_owned();
+        fitted::name(&mut name);
+        Some(name).filter(|name| !name.is_empty())
     }
 
     /// The name of a user in the list Navidrome keeps for admins.

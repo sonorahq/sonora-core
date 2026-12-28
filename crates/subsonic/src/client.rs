@@ -407,9 +407,12 @@ impl SubsonicClient {
             .map_err(bare)
             .context("cannot load the libraries")?
             .into_iter()
-            .map(|folder| Library {
-                id: folder.id,
-                name: folder.name,
+            .map(|mut folder| {
+                folder.name.iter_mut().for_each(fitted::name);
+                Library {
+                    id: folder.id,
+                    name: folder.name,
+                }
             })
             .collect::<Vec<_>>();
         folders.sort_by_key(|folder| folder.name.clone().unwrap_or_default().to_lowercase());
@@ -2501,6 +2504,7 @@ impl SubsonicClient {
                     .map(|(album, _)| self.convert_album(album)),
             );
             match turn {
+                Turn::More if albums.len() >= MOST_ENTRIES => return Err(answer::endless()),
                 Turn::More => {}
                 Turn::End => return Ok(albums),
                 Turn::Stalled => {
@@ -2528,6 +2532,7 @@ impl SubsonicClient {
                     .map(|(song, _)| self.song(song)),
             );
             match turn {
+                Turn::More if songs.len() >= MOST_ENTRIES => return Err(answer::endless()),
                 Turn::More => {}
                 Turn::End => return Ok(songs),
                 Turn::Stalled => {

@@ -231,10 +231,12 @@ pub(crate) fn account(
     ) else {
         anyhow::bail!("the jellyfin sign-in answered without a user id or access token");
     };
+    let mut username = user.name.unwrap_or_else(|| username.to_owned());
+    fitted::name(&mut username);
     Ok(Credentials {
         server: server.to_owned(),
         user_id,
-        username: user.name.unwrap_or_else(|| username.to_owned()),
+        username,
         token,
         device_id: device_id.to_owned(),
         server_name: None,
@@ -254,11 +256,9 @@ pub async fn server_name(server: &str) -> Option<String> {
         .json_within()
         .await
         .ok()?;
-    answer["ServerName"]
-        .as_str()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned)
+    let mut name = answer["ServerName"].as_str()?.trim().to_owned();
+    fitted::name(&mut name);
+    Some(name).filter(|name| !name.is_empty())
 }
 
 impl JellyfinClient {
@@ -854,7 +854,8 @@ impl MusicApi for JellyfinClient {
             .get("/Users/Me", &Query::default())
             .await
             .context("cannot reach the jellyfin account")?;
-        let name = user.name.unwrap_or_else(|| self.username.clone());
+        let mut name = user.name.unwrap_or_else(|| self.username.clone());
+        fitted::name(&mut name);
         let avatar = self
             .covers
             .avatar(&self.user_id, user.primary_image_tag.as_deref());

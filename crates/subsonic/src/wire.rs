@@ -92,6 +92,7 @@ pub fn credits(contributors: &[Contributor]) -> Vec<Credit> {
             id: Some(ItemId::provider(&person.artist.id)).filter(|id| !id.is_empty()),
             section: None,
         })
+        .map(Credit::fitted)
         .collect()
 }
 

@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use music::features::Profiles;
 use music::{
     Contributor, GenreItem, MusicApi as _, SHELF, UserDetail, UserShelf, UserShelfKind, escape,
+    fitted,
 };
 
 use crate::client::{JellyfinClient, Query};
@@ -78,9 +79,11 @@ impl Profiles for JellyfinClient {
             .get(&path, &Query::default())
             .await
             .context("cannot read a jellyfin user")?;
+        let mut name = user.name.context("the jellyfin user has no name")?;
+        fitted::name(&mut name);
         Ok(Contributor {
             id: user_id.to_owned(),
-            name: user.name.context("the jellyfin user has no name")?,
+            name,
             avatar: self
                 .covers
                 .avatar(user_id, user.primary_image_tag.as_deref()),

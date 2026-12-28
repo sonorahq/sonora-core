@@ -216,7 +216,9 @@ fn sylt_lines(content: Vec<(u32, String)>) -> Vec<LyricsLine> {
         if let Some(previous) = groups.iter_mut().rev().find_map(|words| words.last_mut()) {
             previous.end = start.max(previous.start);
         }
-        if !open || text.starts_with(BREAKS) {
+        // an empty line takes the next word itself, so a run of breaks never piles up empty lines
+        let filled = groups.last().is_none_or(|words| !words.is_empty());
+        if filled && (!open || text.starts_with(BREAKS)) {
             groups.push(Vec::new());
         }
         open = !text.ends_with(BREAKS);
@@ -638,6 +640,15 @@ pub(super) mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].text, "a b");
         assert_eq!(lines[1].start, Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn a_frame_of_nothing_but_breaks_is_read_at_once() {
+        let started = std::time::Instant::now();
+        let breaks: Vec<(u32, String)> = (0..60_000).map(|at| (at, "\n".to_owned())).collect();
+
+        assert!(sylt_lines(breaks).is_empty());
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     /// Writes a FLAC file holding no audio and the Vorbis comments given, each as `KEY=value`.

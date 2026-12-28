@@ -1212,6 +1212,7 @@ pub fn credits(path: &Path) -> Vec<Credit> {
                 section: None,
             }
         })
+        .map(Credit::fitted)
         .collect()
 }
 

@@ -492,11 +492,14 @@ pub fn synced(answer: &LyricsAnswer) -> Option<Vec<LyricsLine>> {
             .iter()
             .map(|line| {
                 let units: Vec<u16> = line.text.encode_utf16().collect();
+                // each cue copies its text, so a server repeating one range could fill the memory
+                let mut left = units.len();
                 let words: Vec<LyricsWord> = line
                     .cues
                     .iter()
                     .filter_map(|cue| {
                         let text = units.get(cue.position..cue.end_position.min(units.len()))?;
+                        left = left.checked_sub(text.len())?;
                         Some(LyricsWord {
                             start: shift(cue.start),
                             end: shift(cue.end.unwrap_or(cue.start)),
@@ -579,6 +582,7 @@ pub fn credits(item: &Item) -> Vec<Credit> {
                 section: None,
             })
         })
+        .map(Credit::fitted)
         .collect()
 }
 
@@ -592,4 +596,37 @@ pub fn thumbnail_at(url: &str, edge: u32) -> Option<String> {
     }
     let side = music::cover::fitted_thumbnail_side(edge, width.parse().ok()?)?;
     Some(format!("{base}&maxWidth={side}&maxHeight={side}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_never_hold_more_text_than_their_line() {
+        let cue = |position, end_position| Cue {
+            position,
+            end_position,
+            ..Cue::default()
+        };
+        let sung = |cues| {
+            let answer = LyricsAnswer {
+                lyrics: vec![LyricLine {
+                    text: "one two".to_owned(),
+                    start: Some(0),
+                    cues,
+                }],
+                ..LyricsAnswer::default()
+            };
+            synced(&answer).unwrap().remove(0).words.unwrap()
+        };
+
+        let words = sung(vec![cue(0, 4), cue(4, 7)]);
+        assert_eq!(words[0].text, "one ");
+        assert_eq!(words[1].text, "two");
+
+        let repeated = sung((0..1_000).map(|_| cue(0, 7)).collect());
+        let kept: usize = repeated.iter().map(|word| word.text.len()).sum();
+        assert_eq!(kept, 7);
+    }
 }
