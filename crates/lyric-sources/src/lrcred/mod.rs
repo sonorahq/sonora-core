@@ -41,31 +41,11 @@ impl LrcRed {
         Ok(found)
     }
 
-    /// Looks the song up by its names, on its album first and on any album after that. The sheets
-    /// in `copied` do not count as found.
-    async fn named(&self, query: &LyricsQuery, copied: &[String]) -> Result<Vec<Match>> {
-        let album = query.album.as_deref().filter(|album| !album.is_empty());
-        let found = self.find(query, album, copied).await?;
-        if !found.is_empty() || album.is_none() {
-            return Ok(found);
-        }
-        log::debug!(
-            "lyrics: apple catalogue found no album match for {}, retrying without the album",
-            query.title
-        );
-        self.find(query, None, copied).await
-    }
-
     /// Searches the catalogue by title, artist and length, narrowed to `album` when given, and
     /// keeps the results for the queried song. The catalogue may name an album edition
     /// differently or answer with another artist's song from that album, so a caller can retry
     /// without it.
-    async fn find(
-        &self,
-        query: &LyricsQuery,
-        album: Option<&str>,
-        copied: &[String],
-    ) -> Result<Vec<Match>> {
+    async fn find(&self, query: &LyricsQuery, album: Option<&str>) -> Result<Vec<Match>> {
         let duration = query.duration.as_secs().to_string();
         let mut params = vec![
             ("track", query.title.as_str()),
@@ -85,7 +65,7 @@ impl LrcRed {
                 &found.track_name,
                 &found.artist_name,
                 found.duration(),
-            ) && !found.among(copied)
+            )
         });
         Ok(found)
     }
@@ -199,15 +179,29 @@ impl LyricsProvider for LrcRed {
             Ok(found) => (found, None),
             Err(error) => (Vec::new(), Some(error)),
         };
+        // The names are looked up on the song's album first and on any album after that.
+        let album = query.album.as_deref().filter(|album| !album.is_empty());
+        let mut scopes = album.map(Some).into_iter().chain([None]);
         let mut copied: Vec<String> = Vec::new();
         loop {
             // Over half the catalogue has no timing, so an untimed sheet of the recording only
             // stands when the names find no timed one.
             if found.iter().all(|found| found.timing() == Timing::Untimed) {
-                match self.named(query, &copied).await {
-                    Ok(named) => found.extend(named),
-                    Err(error) if found.is_empty() => return Err(error),
-                    Err(error) => log::debug!("lyrics: cannot look the song up by name: {error:#}"),
+                for album in scopes.by_ref() {
+                    match self.find(query, album).await {
+                        Ok(mut named) => {
+                            named.retain(|named| !named.among(&copied));
+                            if !named.is_empty() {
+                                found.extend(named);
+                                break;
+                            }
+                        }
+                        Err(error) if found.is_empty() => return Err(error),
+                        Err(error) => {
+                            log::debug!("lyrics: cannot look the song up by name: {error:#}");
+                            break;
+                        }
+                    }
                 }
             }
             found.sort_by_key(Match::timing);
