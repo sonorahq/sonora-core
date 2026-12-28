@@ -5,14 +5,15 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context as _, Result};
-use music::features::Stations;
+use music::features::{Profiles, Stations};
 use music::link::Linked;
 use music::{
-    Album, ArtistRef, ItemId, Mixed, MusicApi, Playlist, RadioStation, SavedArtist, SearchPart,
-    Station, Track, TrackId,
+    Album, ArtistRef, Contributor, Features, ItemId, Mixed, MusicApi, Playlist, RadioStation,
+    SavedArtist, SearchPart, Station, Track, TrackId,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::links;
 use crate::pages::Peek;
 
 /// How many hits of each kind a search shows.
@@ -38,16 +39,18 @@ pub enum Kind {
     Playlist,
     Radio,
     Station,
+    Account,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [
+    pub const ALL: [Kind; 7] = [
         Kind::Song,
         Kind::Artist,
         Kind::Album,
         Kind::Playlist,
         Kind::Radio,
         Kind::Station,
+        Kind::Account,
     ];
 }
 
@@ -91,6 +94,8 @@ pub enum Hit {
     /// A station of the provider's own, which only a link to it finds.
     #[serde(rename = "ProviderStation")]
     Station(Box<Station>),
+    /// Someone on the provider, whom only a link to their page finds.
+    Account(Contributor),
 }
 
 impl Hit {
@@ -100,7 +105,7 @@ impl Hit {
             Hit::Artist(artist) => artist.id.clone().map(Peek::Artist),
             Hit::Album(album) => Some(Peek::Album(album.id.clone())),
             Hit::Playlist(list) => Some(Peek::Playlist(list.id.clone(), 0)),
-            Hit::Song(_) | Hit::Radio(_) | Hit::Station(_) => None,
+            Hit::Song(_) | Hit::Radio(_) | Hit::Station(_) | Hit::Account(_) => None,
         }
     }
 
@@ -112,6 +117,7 @@ impl Hit {
             Hit::Playlist(_) => Kind::Playlist,
             Hit::Radio(_) => Kind::Radio,
             Hit::Station(_) => Kind::Station,
+            Hit::Account(_) => Kind::Account,
         }
     }
 
@@ -125,6 +131,7 @@ impl Hit {
             Hit::Album(album) => Some(Cow::Borrowed(album.id.as_str())),
             Hit::Playlist(list) => Some(Cow::Borrowed(list.id.as_str())),
             Hit::Station(station) => Some(Cow::Borrowed(station.id.as_str())),
+            Hit::Account(account) => Some(Cow::Borrowed(&account.id)),
             Hit::Radio(_) => None,
         }
     }
@@ -136,7 +143,7 @@ impl Hit {
             Hit::Artist(artist) => artist.id.as_ref().is_some_and(ItemId::is_local),
             Hit::Album(album) => album.id.is_local(),
             Hit::Playlist(list) => list.id.is_local(),
-            Hit::Radio(_) | Hit::Station(_) => false,
+            Hit::Radio(_) | Hit::Station(_) | Hit::Account(_) => false,
         }
     }
 
@@ -156,6 +163,7 @@ impl Hit {
             Hit::Album(album) => ("album", &album.name),
             Hit::Playlist(list) => ("playlist", &list.name),
             Hit::Station(station) => ("provider-station", &station.name),
+            Hit::Account(account) => ("account", &account.name),
         };
         format!("{kind}:{}", self.id().unwrap_or(Cow::Borrowed(name)))
     }
@@ -276,13 +284,9 @@ pub struct SearchRows<'a> {
 }
 
 /// Loads the linked item's metadata without changing the active provider or playback. A station
-/// is read through `stations`, the provider's own.
-pub async fn linked_hit(
-    client: &dyn MusicApi,
-    stations: Option<&dyn Stations>,
-    linked: Linked,
-) -> Result<Hit> {
-    match linked {
+/// or an account is read through the provider's `features`.
+pub async fn linked_hit(client: &dyn MusicApi, features: &Features, linked: Linked) -> Result<Hit> {
+    match links::as_music(linked, features).await? {
         Linked::Track(id) => Ok(Hit::Song(Box::new(client.track(&id).await?))),
         Linked::Artist(id) => {
             let artist = client.artist(&id).await?;
@@ -314,10 +318,18 @@ pub async fn linked_hit(
             }))
         }
         Linked::Station(id) => {
-            let stations = stations.context("the provider plays no stations")?;
+            let stations = features
+                .get::<dyn Stations>()
+                .context("the provider plays no stations")?;
             Ok(Hit::Station(Box::new(stations.station(&id).await?)))
         }
-        _ => anyhow::bail!("link has no searchable metadata"),
+        Linked::User(id) => {
+            let profiles = features
+                .get::<dyn Profiles>()
+                .context("the provider keeps no account pages")?;
+            Ok(Hit::Account(profiles.account(&id).await?))
+        }
+        Linked::Jam(_) | Linked::Short => anyhow::bail!("link has no searchable metadata"),
     }
 }
 
@@ -330,6 +342,7 @@ pub fn hit_name(hit: &Hit) -> &str {
         Hit::Playlist(playlist) => &playlist.name,
         Hit::Radio(station) => &station.name,
         Hit::Station(station) => &station.name,
+        Hit::Account(account) => &account.name,
     }
 }
 
@@ -343,6 +356,7 @@ pub fn same_hit(left: &Hit, right: &Hit) -> bool {
         (Hit::Playlist(left), Hit::Playlist(right)) => left.id == right.id,
         (Hit::Radio(left), Hit::Radio(right)) => left.address == right.address,
         (Hit::Station(left), Hit::Station(right)) => left.id == right.id,
+        (Hit::Account(left), Hit::Account(right)) => left.id == right.id,
         _ => false,
     }
 }

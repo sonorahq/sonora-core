@@ -102,12 +102,12 @@ fn page(segments: &[&str]) -> Option<Linked> {
     }
 }
 
-/// What a kind of item and its id link to. A user is opened as an artist.
+/// What a kind of item and its id link to.
 fn linked(kind: &str, id: String) -> Option<Linked> {
     match kind {
         "tracks" | "sounds" => Some(Linked::Track(id)),
         "playlists" => Some(Linked::Playlist(id)),
-        "users" => Some(Linked::Artist(id)),
+        "users" => Some(Linked::User(id)),
         _ => None,
     }
 }

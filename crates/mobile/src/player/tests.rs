@@ -129,6 +129,8 @@ pub(crate) struct NoCatalogue {
     pub reports: Calls,
     /// The answers to a playlist that is opened, in the order it is asked for.
     pub lists: Lists,
+    /// The songs that are liked, by their ids.
+    pub favorites: Arc<Mutex<Vec<&'static str>>>,
 }
 
 /// Answers a test sends when it wants to.
@@ -186,7 +188,7 @@ impl MusicApi for NoCatalogue {
         unreachable!()
     }
     async fn saved_tracks(&self) -> Result<Vec<music::Track>> {
-        unreachable!()
+        Ok(songs(&self.favorites.lock().unwrap()))
     }
     async fn set_track_saved(&self, _: &str, _: bool) -> Result<()> {
         unreachable!()
@@ -530,6 +532,7 @@ impl Rig {
                     name: slug.into(),
                     avatar: None,
                     profile: Some("ada".into()),
+                    page: None,
                     authenticated: true,
                     away: false,
                     opening: false,
@@ -1766,6 +1769,27 @@ async fn similar_songs_follow_the_queue_and_go_with_the_switch() {
     assert_eq!(rig.upcoming(), "b");
 }
 
+/// The engine may have gone on to the similar song by the time it hears that the song is taken back.
+#[tokio::test]
+async fn a_queue_that_ends_leaves_a_silent_engine() {
+    let mut rig = Rig::with_radio(Some(vec!["s1"]));
+    rig.album(&["a"], 0).similar().await;
+    rig.reaches(175);
+    assert!(rig.calls().ends_with("queue s1"));
+    rig.send(Command::Autoplay(false)).ends();
+    assert_eq!(
+        (rig.current(), rig.deck.status, rig.calls()),
+        ("a".into(), Status::Paused, "unline, pause".into())
+    );
+    rig.event(PlaybackEvent::Playing {
+        id: Some(TrackId::from("s1")),
+        at: Duration::ZERO,
+    });
+    assert_eq!(rig.deck.status, Status::Paused);
+    rig.send(Command::Resume);
+    assert_eq!(rig.calls(), "load a");
+}
+
 #[tokio::test]
 async fn a_queue_that_runs_out_waits_for_the_similar_songs_under_way() {
     let mut rig = Rig::with_radio(Some(vec!["s1", "s2"]));
@@ -1952,7 +1976,7 @@ async fn a_pause_while_a_song_loads_holds_and_a_late_end_does_not_play_on() {
     });
     assert_eq!(
         (rig.current(), rig.deck.status, rig.calls()),
-        ("b".into(), Status::Paused, String::new())
+        ("b".into(), Status::Paused, "pause".into())
     );
 }
 

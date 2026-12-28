@@ -97,7 +97,7 @@ impl LocalProvider {
             profile: UserProfile {
                 id: "local".to_owned(),
                 display_name: "Local Files".to_owned(),
-                avatar: None,
+                ..UserProfile::default()
             },
             // Files on disk: favorites are kept here, but nothing suggests a station and
             // nothing counts a play. A song's date is its file's, which says nothing about when
@@ -176,7 +176,19 @@ impl MusicProvider for LocalProvider {
         }
         let bytes = std::fs::read(path).ok()?;
         let beside = path.parent().unwrap_or_else(|| Path::new(""));
-        Some(m3u::read(&bytes, beside))
+        let mut files = m3u::read(&bytes, beside);
+        // Windows signs in to a network share as soon as a file on it is opened, so a playlist
+        // someone sent may only name files on the share it lies on itself
+        let real = path.canonicalize().ok();
+        let shares = [
+            client::share_of(path),
+            real.as_deref().and_then(client::share_of),
+        ];
+        files.retain(|file| {
+            let share = client::share_of(file);
+            share.is_none() || shares.contains(&share)
+        });
+        Some(files)
     }
 
     fn listening_to(&self) -> &'static str {

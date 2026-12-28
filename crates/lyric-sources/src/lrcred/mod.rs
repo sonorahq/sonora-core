@@ -5,7 +5,8 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use lyrics::ttml;
-use music::{LyricsHit, LyricsProvider, LyricsQuery};
+use music::answer::Bounded as _;
+use music::{Isrc, LyricsHit, LyricsProvider, LyricsQuery};
 
 const SOURCE: &str = lyrics::LRC_RED;
 const SEARCH: &str = "https://lrc.red/api/v1";
@@ -21,6 +22,34 @@ impl LrcRed {
     /// Sends every request through `http`, which the app shares between its lyrics sources.
     pub fn new(http: reqwest::Client) -> Self {
         Self { http }
+    }
+
+    /// The catalogue's entry for the queried recording, looked up by its ISRC. The catalogue
+    /// ignores every other parameter next to a code, so the names are never sent along.
+    async fn recording(&self, query: &LyricsQuery) -> Result<Vec<Match>> {
+        let Some(isrc) = &query.isrc else {
+            return Ok(Vec::new());
+        };
+        let mut found = self.list(&[("isrc", isrc.as_str())]).await?;
+        found.retain(|found| {
+            let isrc = found.isrc.as_deref().and_then(Isrc::read);
+            lyrics::same_recording(query, isrc.as_ref(), found.duration())
+        });
+        Ok(found)
+    }
+
+    /// Looks the song up by its names, on its album first and on any album after that.
+    async fn named(&self, query: &LyricsQuery) -> Result<Vec<Match>> {
+        let album = query.album.as_deref().filter(|album| !album.is_empty());
+        let found = self.find(query, album).await?;
+        if !found.is_empty() || album.is_none() {
+            return Ok(found);
+        }
+        log::debug!(
+            "lyrics: apple catalogue found no album match for {}, retrying without the album",
+            query.title
+        );
+        self.find(query, None).await
     }
 
     /// Searches the catalogue by title, artist and length, narrowed to `album` when given, and
@@ -40,10 +69,24 @@ impl LrcRed {
             params.push(("duration", duration.as_str()));
         }
 
+        let mut found = self.list(&params).await?;
+        found.retain(|found| {
+            lyrics::matches(
+                query,
+                &found.track_name,
+                &found.artist_name,
+                found.duration(),
+            )
+        });
+        Ok(found)
+    }
+
+    /// What the catalogue lists for `params`, unfiltered.
+    async fn list(&self, params: &[(&str, &str)]) -> Result<Vec<Match>> {
         let response = self
             .http
             .get(SEARCH)
-            .query(&params)
+            .query(params)
             .header("User-Agent", agent::reachable())
             .send()
             .await
@@ -56,17 +99,10 @@ impl LrcRed {
             anyhow::bail!("the apple lyrics catalogue answered with status {status}");
         }
         let found: Found = response
-            .json()
+            .json_within()
             .await
             .context("cannot read the apple lyrics catalogue response")?;
-        Ok(found
-            .results
-            .into_iter()
-            .filter(|found| {
-                let duration = (found.duration > 0).then(|| Duration::from_secs(found.duration));
-                lyrics::matches(query, &found.track_name, &found.artist_name, duration)
-            })
-            .collect())
+        Ok(found.results)
     }
 
     async fn sheet(&self, url: &str) -> Result<String> {
@@ -85,7 +121,7 @@ impl LrcRed {
             anyhow::bail!("the apple lyrics sheet answered with status {status}");
         }
         response
-            .text()
+            .text_within()
             .await
             .context("cannot read the apple lyrics sheet")
     }
@@ -103,19 +139,36 @@ struct Match {
     track_name: String,
     #[serde(default)]
     artist_name: String,
-    #[serde(default)]
-    album_name: String,
+    /// Null for a recording the catalogue files under no album.
+    album_name: Option<String>,
     #[serde(default)]
     duration: u64,
+    isrc: Option<String>,
     #[serde(default)]
     timing_type: String,
     #[serde(rename = "lyricsUrl")]
     lyrics_url: Option<String>,
 }
 
+/// How closely a sheet follows the song, the best kind first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Timing {
+    Words,
+    Lines,
+    Untimed,
+}
+
 impl Match {
-    fn worded(&self) -> bool {
-        self.timing_type == "word" || self.timing_type == "syllable"
+    fn timing(&self) -> Timing {
+        match self.timing_type.as_str() {
+            "word" | "syllable" => Timing::Words,
+            "line" => Timing::Lines,
+            _ => Timing::Untimed,
+        }
+    }
+
+    fn duration(&self) -> Option<Duration> {
+        (self.duration > 0).then(|| Duration::from_secs(self.duration))
     }
 }
 
@@ -126,16 +179,26 @@ impl LyricsProvider for LrcRed {
     }
 
     async fn search(&self, query: &LyricsQuery) -> Result<Vec<LyricsHit>> {
-        let album = query.album.as_deref().filter(|album| !album.is_empty());
-        let mut found = self.find(query, album).await?;
-        if found.is_empty() && album.is_some() {
-            log::debug!(
-                "lyrics: apple catalogue found no album match for {}, retrying without the album",
-                query.title
-            );
-            found = self.find(query, None).await?;
+        let (mut found, failed) = match self.recording(query).await {
+            Ok(found) => (found, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        // Over half the catalogue has no timing, so an untimed sheet of the recording only stands
+        // when the names find no timed one.
+        if found.iter().all(|found| found.timing() == Timing::Untimed) {
+            match self.named(query).await {
+                Ok(named) => found.extend(named),
+                Err(error) if found.is_empty() => return Err(error),
+                Err(error) => log::debug!("lyrics: cannot look the song up by name: {error:#}"),
+            }
         }
-        found.sort_by_key(|found| !found.worded());
+        // An empty answer is remembered, so a lookup that broke off must not pass for one.
+        if found.is_empty()
+            && let Some(error) = failed
+        {
+            return Err(error);
+        }
+        found.sort_by_key(Match::timing);
         let Some((best, url)) = found
             .iter()
             .find_map(|found| Some((found, found.lyrics_url.as_deref()?)))
@@ -155,10 +218,28 @@ impl LyricsProvider for LrcRed {
             instrumental: false,
             title: best.track_name.clone(),
             artist: best.artist_name.clone(),
-            album: (!best.album_name.is_empty()).then(|| best.album_name.clone()),
-            duration: (best.duration > 0).then(|| Duration::from_secs(best.duration)),
+            album: best.album_name.clone().filter(|album| !album.is_empty()),
+            duration: best.duration(),
+            isrc: best.isrc.as_deref().and_then(Isrc::read),
             writers: sheet.writers,
             attribution: None,
         }])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_song_without_an_album_does_not_spoil_the_answer() {
+        let found: Found = serde_json::from_str(
+            r#"{"results":[{"album_name":null,"artist_name":"Lil Nas X, Jack Harlow",
+            "duration":214,"id":"US23A1904684","isrc":"US23A1904684",
+            "lyricsUrl":"https://lrc.red/s/US23A1904684.ttml","timing_type":"line",
+            "track_name":"Industry Baby (Mixed)"}],"source":"HIT-LRC-RED","total":1}"#,
+        )
+        .unwrap();
+        assert_eq!(found.results[0].album_name, None);
     }
 }

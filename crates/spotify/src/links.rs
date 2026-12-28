@@ -2,6 +2,7 @@
 
 use crate::connect::INVITE;
 use music::link::{self, Linked};
+use percent_encoding::percent_decode_str;
 
 const SCHEME: &str = "spotify:";
 const HOST: &str = "open.spotify.com";
@@ -58,7 +59,9 @@ fn route(kind: &str, id: &str) -> Option<Linked> {
         "album" => Some(Linked::Album(id)),
         "playlist" => Some(Linked::Playlist(id)),
         "artist" => Some(Linked::Artist(id)),
-        "user" => Some(Linked::User(id)),
+        "user" => Some(Linked::User(
+            percent_decode_str(&id).decode_utf8_lossy().into_owned(),
+        )),
         "socialsession" => Some(Linked::Jam(format!("{INVITE}{id}"))),
         _ => None,
     }
@@ -77,6 +80,10 @@ mod tests {
                 Some(Linked::Track("t".into())),
             ),
             ("https://spotify.link/a", Some(Linked::Short)),
+            (
+                "https://open.spotify.com/user/old%20name",
+                Some(Linked::User("old name".into())),
+            ),
             ("https://open.spotify.com.example.org/track/t", None),
             (
                 "spotify:user:u:playlist:p",

@@ -90,6 +90,7 @@ struct Rig {
     network: Arc<Network>,
     folder: Arc<Folder>,
     lists: Lists,
+    favorites: Arc<Mutex<Vec<&'static str>>>,
 }
 
 /// The playlist `p` as its service lists it.
@@ -114,11 +115,13 @@ impl Rig {
         let accounts = Arc::new(Accounts::of(vec![Arc::new(FakeProvider::default())]));
         let fetcher = Fetcher::default();
         let lists = Lists::default();
+        let favorites = Arc::<Mutex<Vec<_>>>::default();
         accounts.put(
             "one",
             Signed {
                 api: Arc::new(NoCatalogue {
                     lists: lists.clone(),
+                    favorites: favorites.clone(),
                     ..Default::default()
                 }),
                 playback: Arc::new(Factory(fetcher.clone())),
@@ -131,6 +134,7 @@ impl Rig {
                     name: "one".into(),
                     avatar: None,
                     profile: Some("ada".into()),
+                    page: None,
                     authenticated: true,
                     away: false,
                     opening: false,
@@ -168,6 +172,7 @@ impl Rig {
             network,
             folder,
             lists,
+            favorites,
         };
         rig.until(|rig| rig.downloads.state().lines.contains_key("one"))
             .await;
@@ -437,6 +442,31 @@ async fn a_change_during_the_listing_brings_another_one() {
     first.send(detail(&["a"])).unwrap();
     second.send(detail(&["a", "b"])).unwrap();
     rig.until(|rig| rig.state("b").is_some()).await;
+}
+
+#[tokio::test]
+async fn the_favorites_follow_the_likes_and_leave_what_a_playlist_keeps() {
+    let rig = Rig::new().await;
+    let kind = CollectionKind::Favorites;
+    rig.keep("p", &["b"]);
+    *rig.favorites.lock().unwrap() = vec!["a", "b"];
+    rig.downloads.download_set("one", kind, "").await.unwrap();
+    assert!(rig.state("a").is_some());
+    assert_eq!(rig.underway().active.len(), 1, "only the playlist is told");
+
+    *rig.favorites.lock().unwrap() = vec!["c", "b"];
+    rig.downloads.sync("one", true);
+    rig.until(|rig| rig.state("c").is_some() && rig.state("a").is_none())
+        .await;
+
+    let folder = rig.folder.clone();
+    drop(rig);
+    let rig = Rig::in_folder(folder).await;
+    let kept = rig.downloads.set("one", kind, "any id").unwrap();
+    assert_eq!(kept.ids().collect::<Vec<_>>(), ["c", "b"]);
+    rig.downloads.remove_set("one", kind, "");
+    assert_eq!(rig.state("c"), None);
+    assert!(rig.state("b").is_some());
 }
 
 #[tokio::test]

@@ -45,6 +45,7 @@ async fn main() {
             artist: artist.to_owned(),
             album: (!album.is_empty()).then(|| album.to_owned()),
             duration: Duration::from_secs(seconds),
+            isrc: None,
             track: None,
         };
         println!("\n== {title} — {artist}");

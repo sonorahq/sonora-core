@@ -65,7 +65,7 @@ pub(crate) fn rank_kept(
             search::Hit::Playlist(hit) => {
                 playlist(&hit, playlists, catalog).map(|list| Hit::Playlist(Box::new(list)))
             }
-            search::Hit::Radio(_) | search::Hit::Station(_) => None,
+            search::Hit::Radio(_) | search::Hit::Station(_) | search::Hit::Account(_) => None,
         })
         .collect()
 }

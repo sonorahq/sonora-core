@@ -27,7 +27,7 @@ fn a_first_launch_has_the_desktops_defaults() {
     assert_eq!(settings.sound().preset, Some(EqualizerPreset::Flat));
     let lyrics = settings.lyrics();
     assert!(lyrics.on && lyrics.karaoke && lyrics.worded_first);
-    let read = WritingSystem::ALL.map(|system| lyrics.scripts.contains(system.into()));
+    let read = WritingSystem::ALL.map(|system| lyrics.reading.scripts.contains(system.into()));
     assert_eq!(read, [true, true, true, false, false, false, false]);
     settings.read(|Values { lyrics, .. }| {
         assert!(lyrics.blur && lyrics.scroll_plain && lyrics.scale == 100)
@@ -90,7 +90,7 @@ fn a_file_of_the_first_version_is_still_read_and_a_bad_part_leaves_the_rest() {
             (vec!["LrcLib".to_owned()], false)
         );
         assert!(
-            lyrics.on && lyrics.karaoke && lyrics.scripts != Scripts::NONE,
+            lyrics.on && lyrics.karaoke && lyrics.reading.scripts != Scripts::NONE,
             "what came later has its default"
         );
         assert!(settings.tuning("tidal").gapless);
@@ -259,9 +259,9 @@ fn a_choice_of_writing_systems_outlives_a_launch_and_the_switch_over_it() {
     settings.change(|values| *values.lyrics.romanization.of(WritingSystem::Greek) = true);
     settings.change(|values| values.lyrics.romanized = false);
     let settings = again(&settings, &file);
-    assert_eq!(settings.lyrics().scripts, Scripts::NONE);
+    assert_eq!(settings.lyrics().reading.scripts, Scripts::NONE);
     settings.change(|values| values.lyrics.romanized = true);
-    let scripts = settings.lyrics().scripts;
+    let scripts = settings.lyrics().reading.scripts;
     assert!(
         scripts.contains(music::WritingSystem::Greek)
             && !scripts.contains(music::WritingSystem::Cyrillic)

@@ -3,6 +3,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use lyrics::lrc;
+use music::answer::Bounded as _;
 use music::{Lyrics, LyricsHit, LyricsLine, LyricsProvider, LyricsQuery, LyricsWord, Voice};
 use serde::Deserialize;
 use tokio::task::JoinSet;
@@ -46,7 +47,7 @@ impl NetEase {
             anyhow::bail!("netease answered with status {status}");
         }
         response
-            .json()
+            .json_within()
             .await
             .context("cannot read the netease lyric response")
     }
@@ -133,7 +134,7 @@ impl LyricsProvider for NetEase {
             anyhow::bail!("netease answered with status {status}");
         }
         let answer: SearchAnswer = response
-            .json()
+            .json_within()
             .await
             .context("cannot read the netease search response")?;
         let songs = answer.result.map(|result| result.songs).unwrap_or_default();
@@ -221,6 +222,7 @@ fn hit(song: &Song, sheet: &Sheet) -> Option<LyricsHit> {
         artist: song.artist(),
         album: song.album.as_ref().and_then(|album| album.name.clone()),
         duration: song.length(),
+        isrc: None,
         writers: [&sheet.yrc, &sheet.lrc]
             .into_iter()
             .filter_map(lyric)
@@ -271,7 +273,7 @@ fn writers(text: &str) -> Vec<String> {
 }
 
 fn parse_yrc(yrc: &str) -> Vec<LyricsLine> {
-    let mut lines: Vec<LyricsLine> = yrc.lines().filter_map(read_yrc).collect();
+    let mut lines: Vec<LyricsLine> = lyrics::fitting(yrc).lines().filter_map(read_yrc).collect();
     lrc::normalize(&mut lines);
     lines
 }
@@ -335,8 +337,8 @@ fn grow(words: &mut [LyricsWord], text: &mut String, tail: &str) {
 fn pair_of(header: &str) -> Option<(Duration, Duration)> {
     let (start, span) = header.split_once(',')?;
     Some((
-        Duration::from_millis(start.trim().parse().ok()?),
-        Duration::from_millis(span.trim().parse().ok()?),
+        lyrics::stamp(start.trim().parse().ok()?)?,
+        lyrics::stamp(span.trim().parse().ok()?)?,
     ))
 }
 
@@ -345,7 +347,7 @@ fn stamp_of(stamp: &str) -> Option<(Duration, Duration)> {
     let start: u64 = parts.next()?.trim().parse().ok()?;
     let span: u64 = parts.next()?.trim().parse().ok()?;
     parts.next()?;
-    Some((Duration::from_millis(start), Duration::from_millis(span)))
+    Some((lyrics::stamp(start)?, lyrics::stamp(span)?))
 }
 
 #[cfg(test)]

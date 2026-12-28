@@ -13,9 +13,12 @@ pub(super) fn read(text: &str) -> Option<Linked> {
         return None;
     }
     let segments = link::segments(&url);
-    let at = segments
-        .iter()
-        .position(|part| matches!(*part, "album" | "song" | "artist" | "playlist" | "station"))?;
+    let at = segments.iter().position(|part| {
+        matches!(
+            *part,
+            "album" | "song" | "artist" | "playlist" | "station" | "profile"
+        )
+    })?;
     let id = segments.get(at + 1..)?.last()?.to_string();
     match segments[at] {
         "album" => match link::query(&url, "i") {
@@ -25,6 +28,7 @@ pub(super) fn read(text: &str) -> Option<Linked> {
         "song" => Some(Linked::Track(id)),
         "artist" => Some(Linked::Artist(id)),
         "station" => Some(Linked::Station(id)),
+        "profile" => Some(Linked::User(id)),
         _ => Some(Linked::Playlist(id)),
     }
 }
@@ -47,6 +51,16 @@ mod tests {
             read("https://music.apple.com/us/station/ra.978194965"),
             Some(Linked::Station("ra.978194965".into()))
         );
+    }
+
+    #[test]
+    fn a_profile_link_names_an_account_with_or_without_a_storefront() {
+        for link in [
+            "https://music.apple.com/profile/Some_One",
+            "https://music.apple.com/us/profile/Some_One?l=en",
+        ] {
+            assert_eq!(read(link), Some(Linked::User("Some_One".into())));
+        }
     }
 
     #[test]

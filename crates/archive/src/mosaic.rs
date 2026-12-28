@@ -1,13 +1,17 @@
 //! The cover of a playlist that has none: the covers of its first four albums side by side, kept in
-//! the cache folder under the playlist and a stamp of what it held.
+//! the cache folder under the playlist and a stamp of what it held. The list of an artist's songs
+//! gets one the same way, out of as many covers as differ.
 
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 use std::{fs, io};
 
 use anyhow::{Context as _, Result, bail};
+use futures::{StreamExt as _, stream};
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use music::ItemId;
@@ -18,7 +22,13 @@ pub const TILES: usize = 4;
 
 const TILE: u32 = 256;
 const SIDE: u32 = TILE * 2;
-const COLUMNS: u32 = 2;
+
+/// The most covers read in search of [`TILES`] that differ.
+const TRIED: usize = 12;
+/// The side covers are scaled down to for telling whether two are the same picture, and how far
+/// their colours may be apart on average.
+const GLANCE: u32 = 8;
+const ALIKE: u32 = 6;
 
 /// How long after the folder last changed a listing of it serves one batch only. A change in the
 /// same tick as the listing leaves the folder's time as it was, and the coarsest filesystems keep
@@ -182,24 +192,120 @@ where
     }
 
     let path = path(id, stamp);
-    tokio::task::spawn_blocking(move || {
-        let canvas = compose(&tiles);
-        let _writing = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
-        let parent = path.parent().context("cannot place the mosaic")?;
-        fs::create_dir_all(parent).context("cannot create the mosaic cache")?;
-        // A listing taken during the write must never see a half-written mosaic.
-        let partial = path.with_extension("png.part");
-        canvas
-            .save_with_format(&partial, ImageFormat::Png)
-            .context("cannot write the mosaic")?;
-        fs::rename(&partial, &path).context("cannot write the mosaic")?;
-        forget_older(&path);
-        // A write in the same timestamp tick as the last listing leaves the folder time unchanged.
-        *ON_DISK.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    tokio::task::spawn_blocking(move || keep(&compose(&tiles), &path)).await?
+}
 
-        Ok(located(&path))
-    })
-    .await?
+/// The picture for the list `key` names: the first four of `covers` that look different, or fewer
+/// when there are no more. Releases often share one picture under addresses of their own, so the
+/// pictures are compared. A single one is not a mosaic, and its own address comes back. A cover that
+/// cannot be read is passed over.
+pub async fn collage<F>(
+    key: &str,
+    covers: Vec<String>,
+    fetch: impl Fn(String) -> F,
+) -> Result<String>
+where
+    F: Future<Output = Result<Vec<u8>>>,
+{
+    let mut hasher = DefaultHasher::new();
+    covers.hash(&mut hasher);
+    let path = path(key, hasher.finish() as u32);
+    if path.is_file() {
+        return Ok(located(&path));
+    }
+
+    let mut covers = pin!(
+        stream::iter(covers.into_iter().take(TRIED))
+            .map(|url| {
+                let read = fetch(url.clone());
+                async move { (url, read.await) }
+            })
+            .buffered(TILES)
+    );
+    let mut found: Vec<Tried> = Vec::new();
+    while found.len() < TILES
+        && let Some((url, read)) = covers.next().await
+    {
+        let bytes = match read {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                log::debug!("mosaic: passing over a cover: {error:#}");
+                continue;
+            }
+        };
+        let _turn = BUILDS.acquire().await.context("cannot queue a mosaic")?;
+        match tokio::task::spawn_blocking(move || Tried::read(url, &bytes)).await? {
+            Ok(cover) if !found.iter().any(|held| held.alike(&cover)) => found.push(cover),
+            Ok(_) => {}
+            Err(error) => log::debug!("mosaic: passing over a cover: {error:#}"),
+        }
+    }
+    match found.len() {
+        0 => bail!("cannot read any of the covers"),
+        1 => Ok(found.remove(0).url),
+        _ => {
+            tokio::task::spawn_blocking(move || {
+                let tiles: Vec<RgbaImage> = found.into_iter().map(|cover| cover.picture).collect();
+                keep(&compose(&tiles), &path)
+            })
+            .await?
+        }
+    }
+}
+
+/// Writes a mosaic to its place and returns that as an address.
+fn keep(canvas: &RgbaImage, path: &Path) -> Result<String> {
+    let _writing = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+    let parent = path.parent().context("cannot place the mosaic")?;
+    fs::create_dir_all(parent).context("cannot create the mosaic cache")?;
+    // A listing taken during the write must never see a half-written mosaic.
+    let partial = path.with_extension("png.part");
+    canvas
+        .save_with_format(&partial, ImageFormat::Png)
+        .context("cannot write the mosaic")?;
+    fs::rename(&partial, path).context("cannot write the mosaic")?;
+    forget_older(path);
+    // A write in the same timestamp tick as the last listing leaves the folder time unchanged.
+    *ON_DISK.lock().unwrap_or_else(PoisonError::into_inner) = None;
+
+    Ok(located(path))
+}
+
+/// A cover read for a [`collage`].
+struct Tried {
+    url: String,
+    picture: RgbaImage,
+    /// The picture scaled down to [`GLANCE`].
+    glance: RgbaImage,
+}
+
+impl Tried {
+    fn read(url: String, bytes: &[u8]) -> Result<Self> {
+        let cover = image::load_from_memory(bytes).context("cannot decode a cover")?;
+        Ok(Self::of(url, &cover))
+    }
+
+    fn of(url: String, cover: &DynamicImage) -> Self {
+        let picture = fill(cover, SIDE, SIDE);
+        let glance = image::imageops::resize(&picture, GLANCE, GLANCE, FilterType::Triangle);
+        Self {
+            url,
+            picture,
+            glance,
+        }
+    }
+
+    /// Whether two covers show the same picture, whatever their encoding.
+    fn alike(&self, other: &Self) -> bool {
+        let apart: u32 = self
+            .glance
+            .iter()
+            .zip(other.glance.iter())
+            .map(|(a, b)| u32::from(a.abs_diff(*b)))
+            .sum();
+        // the alpha channel of a cover never differs, so three of four values count
+        apart < ALIKE * GLANCE * GLANCE * 3
+    }
 }
 
 /// Decodes a cover and cuts it down to one tile, so the full-size frame is gone before the
@@ -207,27 +313,39 @@ where
 fn tile(bytes: &[u8]) -> Result<RgbaImage> {
     let cover = image::load_from_memory(bytes).context("cannot decode a cover")?;
 
-    Ok(fill(cover))
+    Ok(fill(&cover, TILE, TILE))
 }
 
-/// A cover cropped and scaled to fill one tile.
-fn fill(cover: DynamicImage) -> RgbaImage {
+/// A cover cropped and scaled to fill a tile.
+fn fill(cover: &DynamicImage, width: u32, height: u32) -> RgbaImage {
     cover
-        .resize_to_fill(TILE, TILE, FilterType::Triangle)
+        .resize_to_fill(width, height, FilterType::Triangle)
         .into_rgba8()
 }
 
-/// Lays the tiles, each already [`TILE`] square, out two by two.
+/// Lays up to four covers out side by side over the whole square: four two by two, and of three or
+/// two the ones that have no tile below them over the full height.
 fn compose(tiles: &[RgbaImage]) -> RgbaImage {
     let mut canvas = RgbaImage::new(SIDE, SIDE);
-    for (index, tile) in tiles.iter().take(TILES).enumerate() {
-        let slot = index as u32;
-        image::imageops::replace(
-            &mut canvas,
-            tile,
-            i64::from(slot % COLUMNS * TILE),
-            i64::from(slot / COLUMNS * TILE),
-        );
+    let places: &[(u32, u32, u32)] = match tiles.len() {
+        0 | 1 => &[],
+        2 => &[(0, 0, SIDE), (TILE, 0, SIDE)],
+        3 => &[(0, 0, SIDE), (TILE, 0, TILE), (TILE, TILE, TILE)],
+        _ => &[
+            (0, 0, TILE),
+            (TILE, 0, TILE),
+            (0, TILE, TILE),
+            (TILE, TILE, TILE),
+        ],
+    };
+    for (tile, &(left, top, height)) in tiles.iter().zip(places) {
+        let place = (i64::from(left), i64::from(top));
+        if tile.dimensions() == (TILE, height) {
+            image::imageops::replace(&mut canvas, tile, place.0, place.1);
+            continue;
+        }
+        let tile = fill(&DynamicImage::ImageRgba8(tile.clone()), TILE, height);
+        image::imageops::replace(&mut canvas, &tile, place.0, place.1);
     }
 
     canvas
@@ -313,10 +431,10 @@ mod tests {
 
     fn quarters() -> RgbaImage {
         compose(&[
-            fill(solid(255, 0, 0)),
-            fill(solid(0, 255, 0)),
-            fill(solid(0, 0, 255)),
-            fill(solid(255, 255, 0)),
+            fill(&solid(255, 0, 0), TILE, TILE),
+            fill(&solid(0, 255, 0), TILE, TILE),
+            fill(&solid(0, 0, 255), TILE, TILE),
+            fill(&solid(255, 255, 0), TILE, TILE),
         ])
     }
 
@@ -350,5 +468,24 @@ mod tests {
             canvas.get_pixel(TILE + mid, TILE + mid).0,
             [255, 255, 0, 255]
         );
+    }
+
+    #[test]
+    fn three_covers_leave_no_part_of_the_square_empty() {
+        let covers = [(255, 0, 0), (0, 255, 0), (0, 0, 255)]
+            .map(|(red, green, blue)| fill(&solid(red, green, blue), SIDE, SIDE));
+        let canvas = compose(&covers);
+
+        assert!(canvas.pixels().all(|pixel| pixel.0[3] == 255));
+        assert_eq!(canvas.get_pixel(0, SIDE - 1).0, [255, 0, 0, 255]);
+        assert_eq!(canvas.get_pixel(SIDE - 1, SIDE - 1).0, [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn a_cover_encoded_again_is_the_same_picture() {
+        let cover = |red| Tried::of(String::new(), &solid(red, 90, 40));
+
+        assert!(cover(120).alike(&cover(123)));
+        assert!(!cover(120).alike(&cover(200)));
     }
 }

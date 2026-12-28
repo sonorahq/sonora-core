@@ -109,6 +109,7 @@ pub(super) fn album_from(uri: &str, album: &AlbumMessage) -> Album {
     let (artists, artist_refs) = collection::artists_from(&album.artist);
 
     Album {
+        explicit: false,
         id: ItemId::provider(uri.strip_prefix(ALBUM_PREFIX).unwrap_or(uri)),
         name: non_empty(album.name.as_deref())
             .unwrap_or(UNKNOWN)
@@ -181,7 +182,7 @@ fn cover(album: &AlbumMessage, large: bool) -> Option<String> {
         .filter(|image| image.file_id.is_some());
     let image = match large {
         true => images.max_by_key(|image| wire::image_width(image)),
-        false => images.min_by_key(|image| image.width()),
+        false => wire::listed(images),
     }?;
     wire::image_url(image.file_id())
 }

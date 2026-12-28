@@ -3,6 +3,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use lyrics::lrc;
+use music::answer::Bounded as _;
 use music::{Lyrics, LyricsHit, LyricsLine, LyricsProvider, LyricsQuery, LyricsWord, Voice};
 use serde::Deserialize;
 
@@ -103,7 +104,7 @@ impl LyricsProvider for LrcLib {
             anyhow::bail!("lrclib answered with status {status}");
         }
         let found: Vec<Found> = response
-            .json()
+            .json_within()
             .await
             .context("cannot read the lrclib response")?;
         // a search lists other songs by the artist too, whose sheets the lookup would drop, so
@@ -157,6 +158,7 @@ fn hit(found: Found) -> Option<LyricsHit> {
         artist: found.artist_name.unwrap_or_default(),
         album: found.album_name.filter(|name| !name.is_empty()),
         duration,
+        isrc: None,
         writers: Vec::new(),
         attribution: None,
     })
@@ -170,14 +172,16 @@ fn filed(text: &str) -> Option<Vec<LyricsLine>> {
         .lines
         .unwrap_or_default()
         .into_iter()
-        .map(|line| LyricsLine {
-            start: Duration::from_millis(line.start_ms),
-            end: line.end_ms.map(Duration::from_millis),
-            words: line.words.and_then(worded),
-            text: line.text,
-            romanized: None,
-            secondary: Vec::new(),
-            voice: Voice::Lead,
+        .filter_map(|line| {
+            Some(LyricsLine {
+                start: lyrics::stamp(line.start_ms)?,
+                end: line.end_ms.and_then(lyrics::stamp),
+                words: line.words.and_then(worded),
+                text: line.text,
+                romanized: None,
+                secondary: Vec::new(),
+                voice: Voice::Lead,
+            })
         })
         .collect();
     lrc::normalize(&mut lines);
@@ -223,13 +227,13 @@ fn folded(text: &str) -> String {
 fn worded(words: Vec<FileWord>) -> Option<Vec<LyricsWord>> {
     let words: Vec<LyricsWord> = words
         .into_iter()
-        .map(|word| {
-            let start = Duration::from_millis(word.start_ms);
-            LyricsWord {
+        .filter_map(|word| {
+            let start = lyrics::stamp(word.start_ms)?;
+            Some(LyricsWord {
                 start,
-                end: word.end_ms.map(Duration::from_millis).unwrap_or(start),
+                end: word.end_ms.and_then(lyrics::stamp).unwrap_or(start),
                 text: word.text,
-            }
+            })
         })
         .collect();
     (!words.is_empty()).then_some(words)

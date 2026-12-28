@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
-use music::{Lyrics, LyricsAttribution, LyricsHit};
+use music::{Isrc, Lyrics, LyricsAttribution, LyricsHit};
 use serde::{Deserialize, Serialize};
 
 use super::Found;
@@ -40,6 +40,8 @@ struct Hit {
     album: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     duration: Option<Duration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    isrc: Option<Isrc>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     writers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -171,6 +173,7 @@ impl Hit {
             artist: hit.artist.clone(),
             album: hit.album.clone(),
             duration: hit.duration,
+            isrc: hit.isrc.clone(),
             writers: hit.writers.clone(),
             attribution: hit.attribution.clone(),
         }
@@ -186,6 +189,7 @@ impl Hit {
             artist: self.artist,
             album: self.album,
             duration: self.duration,
+            isrc: self.isrc,
             writers: self.writers,
             attribution: self.attribution,
         }

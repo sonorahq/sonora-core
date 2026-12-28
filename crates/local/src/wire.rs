@@ -20,8 +20,9 @@ use serde::{Deserialize, Serialize};
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSourceStream, ReadOnlySource};
 use symphonia::core::meta::{MetadataContainer, MetadataOptions, StandardTag};
+use symphonia::core::units::Duration as Ticks;
 
 const COVER_NAMES: &[&str] = &[
     "cover.jpg",
@@ -50,6 +51,9 @@ const ARTIST_NAMES: &[&str] = &[
 ];
 
 const BANNER_NAMES: &[&str] = &["banner.jpg", "banner.jpeg", "banner.png", "banner.webp"];
+
+/// How many bytes the header of an MPEG audio frame takes.
+const MPEG_HEADER: u64 = 4;
 
 /// The cache folder that pictures taken out of tags are copied into, named by their hash.
 const EMBEDDED_COVERS: &str = "local-covers";
@@ -168,6 +172,54 @@ pub fn has_lying_xing_frame_count(file: &mut (impl Read + Seek), skip: u64) -> b
                 .flatten();
             count.is_some_and(|bytes| bytes == [0, 0, 0, 0])
         })
+}
+
+/// Where a decoder starts reading the audio that begins at `skip`. A Xing frame that counts zero
+/// frames ends the song at its start and sends every seek there. Past that frame's own header a
+/// decoder syncs to the next frame and never reads the count.
+pub fn decodable_from(file: &mut (impl Read + Seek), skip: u64) -> u64 {
+    match has_lying_xing_frame_count(file, skip) {
+        true => skip + MPEG_HEADER,
+        false => skip,
+    }
+}
+
+/// How long the MP3 or raw AAC past `skip` plays when nothing in the file says, as a decoder could
+/// then only guess from its first frames. It adds up every frame, so it reads the whole file. `None`
+/// for a file that says how long it is and for any other format.
+pub fn counted_length(mut file: std::fs::File, skip: u64) -> Option<Duration> {
+    let mut sync = [0u8; 2];
+    file.seek(SeekFrom::Start(skip)).ok()?;
+    file.read_exact(&mut sync).ok()?;
+    if sync[0] != 0xff || sync[1] & 0xe0 != 0xe0 {
+        return None;
+    }
+    let start = decodable_from(&mut file, skip);
+    file.seek(SeekFrom::Start(start)).ok()?;
+
+    // a source of unknown length gives the demuxer nothing to guess from, so a length it still
+    // names comes from a header
+    let source = MediaSourceStream::new(Box::new(ReadOnlySource::new(file)), Default::default());
+    let mut format = symphonia::default::get_probe()
+        .probe(
+            &Hint::new(),
+            source,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .ok()?;
+    let track = format.tracks().first()?;
+    if track.num_frames.is_some() {
+        return None;
+    }
+    let base = track.time_base?;
+    let mut ticks = 0u64;
+    while let Ok(Some(packet)) = format.next_packet() {
+        ticks += packet.dur.get();
+    }
+    let (seconds, nanos) = base.calc_duration(Ticks::new(ticks))?.parts();
+    let length = Duration::new(u64::try_from(seconds).ok()?, nanos);
+    (!length.is_zero()).then_some(length)
 }
 
 pub fn normalize(value: &str) -> String {
@@ -306,9 +358,17 @@ pub struct Tagged {
     /// track and fingerprint, and its file is read again once it can be reached.
     #[serde(default)]
     pub musicbrainz_read: bool,
+    /// The same for the recording's ISRC, which came to the index later.
+    #[serde(default)]
+    pub isrc_read: bool,
 }
 
 impl Tagged {
+    /// Whether the row was stored before some of the tags the index holds now were read.
+    pub(super) fn outdated(&self) -> bool {
+        !self.musicbrainz_read || !self.isrc_read
+    }
+
     /// Restores album artist and genre data from older index rows.
     pub(super) fn restored(mut self) -> Self {
         if self.track.album_artist.is_empty()
@@ -345,6 +405,7 @@ struct FallbackProbe {
     label: Option<String>,
     compilation: bool,
     musicbrainz: MusicBrainzRelease,
+    isrc: Option<String>,
     cover_data: Option<(Vec<u8>, String)>,
 }
 
@@ -426,6 +487,7 @@ fn probe_symphonia_at(path: &Path, skip: u64) -> Option<FallbackProbe> {
     let mut label = None;
     let mut compilation = false;
     let mut musicbrainz = MusicBrainzRelease::default();
+    let mut isrc = None;
     let mut cover_data = None;
 
     let mut collect_metadata = |container: &MetadataContainer| {
@@ -478,6 +540,7 @@ fn probe_symphonia_at(path: &Path, skip: u64) -> Option<FallbackProbe> {
                 StandardTag::MusicBrainzReleaseGroupId(_) if musicbrainz.group.is_empty() => {
                     musicbrainz.group = text().unwrap_or_default();
                 }
+                StandardTag::IdentIsrc(_) if isrc.is_none() => isrc = text(),
                 StandardTag::RecordingDate(_) | StandardTag::ReleaseDate(_)
                     if release_date.is_none() =>
                 {
@@ -519,6 +582,7 @@ fn probe_symphonia_at(path: &Path, skip: u64) -> Option<FallbackProbe> {
         label,
         compilation,
         musicbrainz,
+        isrc,
         cover_data,
     })
 }
@@ -668,6 +732,11 @@ pub fn track_from_file(
         (None, Some(fb)) => fb.musicbrainz.clone(),
         (None, None) => MusicBrainzRelease::default(),
     };
+    let isrc = match (tag, &fallback) {
+        (Some(tag), _) => clean(tag.get_string(ItemKey::Isrc).map(Cow::Borrowed)),
+        (None, Some(fb)) => fb.isrc.clone(),
+        (None, None) => None,
+    };
     let (genres, moods, bpm, languages, label) = match (tag, fallback) {
         (Some(tag), _) => {
             let listed = |key| clean_multiple(tag.get_strings(key));
@@ -706,7 +775,7 @@ pub fn track_from_file(
             album_artist: album_artist.as_deref().unwrap_or_default().into(),
             album_id: album_id.map(ItemId::local),
             cover: cover.map(Into::into),
-            duration,
+            duration: music::length(duration),
             added_at: modified_at(path),
             popularity: 0,
             explicit: false,
@@ -715,6 +784,7 @@ pub fn track_from_file(
             release_date,
             genres,
             meta: TrackMeta {
+                isrc,
                 moods,
                 bpm,
                 languages: languages.iter().map(|code| language_code(code)).collect(),
@@ -722,7 +792,8 @@ pub fn track_from_file(
                 ..TrackMeta::default()
             }
             .into(),
-        },
+        }
+        .fitted(),
         fingerprint: None,
         readable,
         album_artist,
@@ -731,6 +802,7 @@ pub fn track_from_file(
         release,
         label,
         musicbrainz_read: true,
+        isrc_read: true,
     })
 }
 
@@ -763,6 +835,7 @@ pub fn album_from_tracks(
         .iter()
         .find_map(|track| track.cover.as_deref().map(str::to_owned));
     Album {
+        explicit: false,
         id: ItemId::local(id),
         name: name.to_owned(),
         artists,
@@ -777,6 +850,7 @@ pub fn album_from_tracks(
         copyrights: Vec::new(),
         added_at: tracks.iter().filter_map(|track| track.added_at).max(),
     }
+    .fitted()
 }
 
 /// The artists every track credits, in the first track's order. Tracks sharing nobody are
@@ -864,7 +938,7 @@ fn folder_cover(dir: &Path) -> Option<String> {
         .ok()?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .filter(|path| path.file_name().is_some_and(is_art))
+        .filter(|path| path.file_name().is_some_and(is_art) && path.is_file())
         .collect();
     cover_among(&images)
 }
@@ -1057,6 +1131,17 @@ fn release_type<'a>(
         .peekable();
     (types.peek().is_some() || compilation)
         .then(|| ReleaseType::from_musicbrainz(types, compilation))
+}
+
+/// The release type of an album whose tags name none. Files bought from Apple carry it only at the
+/// end of the album name, as in `Rotoscope - Single`.
+pub fn named_type(name: &str) -> ReleaseType {
+    let name = name.trim();
+    match name.strip_prefix(music::editions::without_kind(name)) {
+        Some(" - Single") => ReleaseType::Single,
+        Some(" - EP") => ReleaseType::Ep,
+        _ => ReleaseType::Album,
+    }
 }
 
 /// Whether a flag tag such as `COMPILATION` or `TCMP` is set, which taggers write as `1`.

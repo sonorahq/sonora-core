@@ -10,7 +10,7 @@ use music::connect::{
     Collection, QueuedTrack, RECENT_QUEUE_LIMIT as PREVIOUS, Shuffle, Snapshot, Start,
     UPCOMING_QUEUE_LIMIT as UPCOMING,
 };
-use music::features::Radio;
+use music::features::{Profiles, Radio};
 use music::{Contributor, Features, ItemId, MusicApi, Track, TrackId};
 
 use crate::origin::{Origin, Whence};
@@ -161,31 +161,25 @@ pub fn collection_of(origin: &Origin) -> Option<Collection> {
     }
 }
 
-/// Reads a track and, when `adder` is someone the Jam does not list, their profile.
+/// Reads a track and, when `adder` is someone the Jam does not list, who they are.
 pub async fn read_track(
     client: Arc<dyn MusicApi>,
+    features: Features,
     id: String,
     adder: Option<String>,
 ) -> Result<(Track, Option<(String, Arc<Contributor>)>)> {
     let track = client.track(&id).await?;
     let person = match adder {
-        Some(adder) => person(&*client, adder).await,
+        Some(adder) => person(&features, adder).await,
         None => None,
     };
     Ok((track, person))
 }
 
-/// The profile of someone a queue names by an id the Jam's members do not list, keyed by that id.
-pub async fn person(client: &dyn MusicApi, id: String) -> Option<(String, Arc<Contributor>)> {
-    match client.user(&id).await {
-        Ok(user) => Some((
-            id,
-            Arc::new(Contributor {
-                id: user.id,
-                name: user.name,
-                avatar: user.avatar,
-            }),
-        )),
+/// Who someone is that a queue names by an id the Jam's members do not list, keyed by that id.
+pub async fn person(features: &Features, id: String) -> Option<(String, Arc<Contributor>)> {
+    match features.get::<dyn Profiles>()?.account(&id).await {
+        Ok(account) => Some((id, Arc::new(account))),
         Err(error) => {
             log::warn!("connect: cannot read who queued a track: {error:#}");
             None

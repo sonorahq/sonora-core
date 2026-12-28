@@ -257,12 +257,33 @@ impl Worker {
             Input::Start => self.start_jam().await,
             Input::Leave => self.leave().await,
             Input::Kick(member) => self.kick(&member).await,
-            Input::Control(device, command) => control(&self.session, &device, command).await,
+            Input::Control(device, command) => self.control(&device, command).await,
             Input::Jump {
                 device,
                 track,
                 forward,
             } => self.jump(&device, &track, forward).await,
+        }
+    }
+
+    /// Sends a control to the device that plays. In a Jam that Soloist plays it goes straight to
+    /// Soloist on this computer, which also works while Spotify's API is out of reach. A start
+    /// still goes through Connect, since Soloist takes no list of songs to play.
+    async fn control(&mut self, device: &str, command: Command) {
+        let here = matches!(
+            command,
+            Command::Play
+                | Command::Pause
+                | Command::Next
+                | Command::Previous
+                | Command::Seek(_)
+                | Command::Shuffle(_)
+                | Command::Repeat(_)
+                | Command::Enqueue { .. }
+        );
+        match here && self.session.in_jam() && self.is_soloist(device) {
+            true => self.session.control_jam(command),
+            false => control(&self.session, device, command).await,
         }
     }
 
@@ -390,13 +411,16 @@ impl Worker {
         let observer = self.mode == Mode::Observe;
         let reason = PutStateReason::NewDevice;
         let cluster = if observer {
-            let request = self.request_for(reason);
-            put_state(&self.session, request)
-                .await
-                .inspect_err(|error| {
-                    log::warn!("connect: cannot subscribe to playback updates: {error:#}")
-                })
-                .ok()
+            let mut put = put_state(&self.session, self.request_for(reason)).await;
+            // the first request on a new connection can still meet one the network dropped, and
+            // without the subscription nothing here follows what plays
+            if put.as_ref().is_err_and(spotiffi::transient_http) {
+                put = put_state(&self.session, self.request_for(reason)).await;
+            }
+            put.inspect_err(|error| {
+                log::warn!("connect: cannot subscribe to playback updates: {error:#}")
+            })
+            .ok()
         } else {
             self.put(reason).await
         };

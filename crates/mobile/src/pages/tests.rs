@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
+use logic::discography::ReleaseFilter;
 use music::features::PlaylistFolders;
-use music::{GenreItem, GenreSection, MusicApi, Page, SavedArtist, Shape, TrackId};
+use music::{GenreItem, GenreSection, ItemId, MusicApi, Page, SavedArtist, Shape, TrackId};
 use tokio::sync::Notify;
 
 use super::Pages;
@@ -17,6 +18,7 @@ use crate::covers::Covers;
 use crate::folders;
 use crate::home::HomeSink;
 use crate::models::{HomeFeed, SearchResults};
+use crate::opened::Releases;
 use crate::player::tests::FakeFactory;
 use crate::search::SearchSink;
 use crate::session::{Account, Accounts, Signed};
@@ -259,6 +261,7 @@ impl Rig {
                     name: "Ada".into(),
                     avatar: None,
                     profile: Some("ada".into()),
+                    page: None,
                     authenticated: true,
                     away: false,
                     opening: false,
@@ -896,4 +899,63 @@ async fn a_search_lists_the_library_first_and_asks_again_only_after_a_failure() 
     search().await.unwrap();
     search().await.unwrap();
     assert_eq!(rig.api.asked.load(Ordering::Relaxed) - before, 2);
+}
+
+#[tokio::test]
+async fn the_releases_are_read_until_their_list_grows() {
+    let rig = Rig::new(Made::default());
+    let catalog = rig.pages.opened.catalog(SLUG, &rig.signed);
+    let release = |id: &str, name: &str, date: &str, tracks| music::Album {
+        id: ItemId::provider(id),
+        name: name.into(),
+        release_type: match tracks {
+            1 => music::ReleaseType::Single,
+            _ => music::ReleaseType::Album,
+        },
+        release_date: music::ReleaseDate::parse(date),
+        track_count: tracks,
+        ..music::Album::default()
+    };
+    let (sender, pages) = tokio::sync::mpsc::channel(8);
+    // Every album made here holds the song "a".
+    let albums = vec![release("record", "Record", "2025-05-01", 9)];
+    let releases = Releases::new(albums, false, Some(pages));
+    for (id, name, date) in [
+        ("remix", "b", "2025-04-02"),
+        ("ahead", "a", "2025-04-01"),
+        ("old", "c", "2011-01-01"),
+    ] {
+        let items = vec![release(id, name, date, 1)];
+        sender.send(Ok(Page { total: None, items })).await.unwrap();
+    }
+    drop(sender);
+    let shown = |filter| {
+        let known = releases.known();
+        let listed = known.list(filter);
+        let seats = listed.seats.into_iter();
+        let ids: Vec<_> = seats
+            .map(|seat| known.albums()[seat].id.as_str().to_owned())
+            .collect();
+        (ids.join(" "), listed.whole)
+    };
+    let all = ReleaseFilter::All;
+    assert_eq!(shown(all), (String::new(), false));
+    releases.read_on(&catalog, all).await;
+    assert_eq!(shown(all), ("record".into(), false));
+    releases.read_on(&catalog, all).await;
+    assert_eq!(shown(all), ("record remix".into(), false));
+    releases.read_on(&catalog, all).await;
+    assert_eq!(shown(all), ("record remix old".into(), false));
+    releases.read_on(&catalog, all).await;
+    assert_eq!(shown(all), ("record remix old".into(), true));
+    let singles = shown(ReleaseFilter::Singles);
+    assert_eq!(singles, ("remix ahead old".into(), true));
+    assert!(!releases.broke());
+
+    // A page that fails ends the list for now, and the next page that is opened reads it anew.
+    let (sender, pages) = tokio::sync::mpsc::channel(8);
+    let releases = Releases::new(Vec::new(), false, Some(pages));
+    sender.send(Err(anyhow::anyhow!("gone"))).await.unwrap();
+    releases.read_on(&catalog, all).await;
+    assert!(releases.known().list(all).whole && releases.broke());
 }

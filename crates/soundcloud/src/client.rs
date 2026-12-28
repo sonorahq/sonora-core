@@ -65,6 +65,8 @@ const BRIDGE: &str = r#"(() => {
 
 /// How many tracks a session keeps for playlists opened again.
 const KNOWN: usize = 10_000;
+/// How many releases a session keeps for the tracks that pointed at them.
+const RELEASES: usize = 1_000;
 /// How many waveform addresses a session keeps for song pages about to draw them.
 const WAVEFORMS: usize = 64;
 
@@ -76,6 +78,9 @@ pub(crate) const PAGE: &str = "200";
 
 /// How many pages a listing is read to at most, so a runaway `next_href` chain ends.
 pub(crate) const PAGES: usize = 100;
+
+/// How many empty pages the first rows of a listing are looked for past.
+const BLANKS: usize = 2;
 
 /// How many pages a paged listing keeps ready ahead of its reader.
 const FAN: usize = 2;
@@ -123,6 +128,9 @@ struct Inner {
     /// Where the waveforms of the tracks lately read one by one are kept, by track id, so the
     /// song page that read a track draws its waveform without reading the track again.
     waveforms: std::sync::Mutex<HashMap<String, String>>,
+    /// The releases that tracks pointing at one turned out to come out on, by track id, so the
+    /// shelves of an album page do not look the page's release up once more.
+    releases: std::sync::Mutex<HashMap<String, String>>,
 }
 
 impl SoundCloudClient {
@@ -144,6 +152,7 @@ impl SoundCloudClient {
                 challenging: Mutex::new(()),
                 known: std::sync::Mutex::new(HashMap::new()),
                 waveforms: std::sync::Mutex::new(HashMap::new()),
+                releases: std::sync::Mutex::new(HashMap::new()),
             }),
         };
         let me = client.get("me", &[]).await?;
@@ -215,6 +224,23 @@ impl SoundCloudClient {
         self.inner.waveforms.lock().ok()?.remove(track)
     }
 
+    /// Keeps `release` as the one `track` came out on, for [`release_of`](Self::release_of). The
+    /// store starts over once it holds [`RELEASES`] of them.
+    pub(crate) fn note_release(&self, track: &str, release: &str) {
+        let Ok(mut releases) = self.inner.releases.lock() else {
+            return;
+        };
+        if releases.len() >= RELEASES {
+            releases.clear();
+        }
+        releases.insert(track.to_owned(), release.to_owned());
+    }
+
+    /// The release `track` came out on, when this session looked it up before.
+    pub(crate) fn release_of(&self, track: &str) -> Option<String> {
+        self.inner.releases.lock().ok()?.get(track).cloned()
+    }
+
     /// The web player's `client_id` in use, which stream urls carry too.
     pub async fn client_id(&self) -> String {
         self.inner.client_id.read().await.clone()
@@ -277,6 +303,27 @@ impl SoundCloudClient {
             answer = self.get(&next, &[]).await?;
         }
         Ok(rows)
+    }
+
+    /// The first rows of a listing, at most `most` of them. SoundCloud cuts a page before it
+    /// takes out the rows it cannot show, so a page left with nothing is read past, `BLANKS`
+    /// times at most.
+    pub(crate) async fn first<T>(
+        &self,
+        path: &str,
+        most: usize,
+        read: impl Fn(&Value) -> Vec<T>,
+    ) -> Result<Vec<T>> {
+        let limit = most.to_string();
+        let mut answer = self.get(path, &listing(&[("limit", &limit)])).await?;
+        for _ in 0..BLANKS {
+            let rows = read(&answer);
+            let Some(next) = next_href(&answer).filter(|_| rows.is_empty()) else {
+                return Ok(rows);
+            };
+            answer = self.get(&next, &[]).await?;
+        }
+        Ok(read(&answer))
     }
 
     /// A listing handed out a page at a time on a channel that stays open until the last page.
@@ -436,7 +483,7 @@ impl SoundCloudClient {
                 );
                 if blocked {
                     return Err(anyhow!(
-                        "soundcloud's anti-bot check refused {} outright",
+                        "soundcloud refuses requests from this network, {} among them",
                         shown(path)
                     ));
                 }

@@ -5,10 +5,16 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use music::credentials;
+use spotify::SpotifyProvider;
+
+use crate::{CoreError, Sonora};
 
 const FILE: &str = "covers.json";
+/// How long a picture on screen may take to arrive.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// The query parameters that sign a cover's address, by the text that tells such an address.
 const SIGNED: [(&str, &[&str]); 2] = [
@@ -77,6 +83,12 @@ impl Covers {
         })
     }
 
+    /// [`Self::signed`] for a list the phone kept. The first versions kept Spotify's covers at their
+    /// smallest size, which comes back as the one lists show.
+    pub fn restored(&self, slug: &str, cover: &str) -> Option<String> {
+        SpotifyProvider::listed_at(cover).or_else(|| self.signed(slug, cover))
+    }
+
     /// Forgets the signature of an account that signed out, and learns none for it until
     /// [`Self::open`] is called.
     pub fn forget(&self, slug: &str) {
@@ -139,6 +151,24 @@ pub(crate) fn blank(cover: &str) -> String {
 #[uniffi::export]
 pub fn cover_key(address: String) -> String {
     blank(&address)
+}
+
+/// Whether the app may follow a redirect from the picture at `from` to `to`, which must not lead
+/// into the listener's network.
+#[uniffi::export]
+pub fn picture_may_redirect(from: String, to: String) -> bool {
+    music::picture::may_redirect(&from, &to)
+}
+
+#[uniffi::export]
+impl Sonora {
+    /// The picture at `address` as the server sent it, for the app to decode. It comes through the
+    /// checks the desktop's pictures go through, which a system's own loader cannot make: the address
+    /// a name resolves to, every redirect and how large the answer grows.
+    pub async fn picture(&self, address: String) -> Result<Vec<u8>, CoreError> {
+        self.run(async move { music::picture::get(&address, PATIENCE).await })
+            .await
+    }
 }
 
 /// `cover` with each signing parameter's value replaced in its place, since the providers compare
@@ -229,5 +259,19 @@ mod tests {
         let cover = "https://i.ytimg.com/vi/x/hq.jpg?s=1&t=2";
         assert_eq!(covers.bare("youtube", cover), cover);
         assert_eq!(covers.signed("youtube", cover).as_deref(), Some(cover));
+    }
+
+    #[test]
+    fn a_tiny_cover_an_older_version_kept_comes_back_at_the_size_of_a_list() {
+        let covers = Covers::in_memory();
+        let at = |code: &str| {
+            format!(
+                "https://image-cdn-fa.spotifycdn.com/image/ab67616d0000{code}0123456789abcdef01234567"
+            )
+        };
+        assert_eq!(covers.restored("spotify", &at("4851")), Some(at("1e02")));
+        assert_eq!(covers.restored("spotify", &at("b273")), Some(at("b273")));
+        let bare = covers.bare("plex", PLEX);
+        assert_eq!(covers.restored("plex", &bare).as_deref(), Some(PLEX));
     }
 }

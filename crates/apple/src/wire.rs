@@ -21,8 +21,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use music::{
-    Album, Artist, ArtistProfile, ArtistRef, ItemId, PinTarget, PinTargetKind, Playlist,
-    ReleaseType, SavedArtist, Track, TrackId, TrackMeta, UpcomingRelease, calendar,
+    Album, Artist, ArtistProfile, ArtistRef, Contributor, ItemId, PinTarget, PinTargetKind,
+    Playlist, ReleaseType, SavedArtist, Track, TrackId, TrackMeta, UpcomingRelease, calendar,
 };
 use serde::Deserialize;
 use serde::de::value::MapAccessDeserializer;
@@ -187,6 +187,16 @@ pub struct Attributes<'a> {
     pub artist_name: Leaf<'a>,
     pub album_name: Leaf<'a>,
     pub curator_name: Leaf<'a>,
+    /// The handle of the account that shared a playlist. A playlist of Apple's or of another
+    /// curator has none.
+    pub curator_social_handle: Leaf<'a>,
+    /// The unique name of an account, which its page opens by.
+    pub handle: Leaf<'a>,
+    /// How the listener stands to an account, sent only when asked for with
+    /// `extend=followState`.
+    pub follow_state: Leaf<'a>,
+    /// The page of the resource on music.apple.com.
+    pub url: Leaf<'a>,
     /// The few words over a pick in an editorial carousel, such as "NEW ALBUM".
     pub design_badge: Leaf<'a>,
     pub content_rating: Leaf<'a>,
@@ -327,6 +337,9 @@ pub struct Relationships<'a> {
     pub children: Relation<'a>,
     #[serde(rename = "audio-analysis", deserialize_with = "loose")]
     pub audio_analysis: Relation<'a>,
+    /// The playlists an account shows on its page.
+    #[serde(rename = "shared-playlists", deserialize_with = "loose")]
+    pub shared_playlists: Relation<'a>,
 }
 
 /// One relationship or view: the resources it holds.
@@ -337,6 +350,8 @@ pub struct Relation<'a> {
     /// that came back without one names a song Apple has since pulled.
     #[serde(deserialize_with = "loose")]
     pub data: Option<Vec<Resource<'a>>>,
+    /// Where the rest of the rows are, when Apple did not send all of them along.
+    pub next: Leaf<'a>,
 }
 
 /// The named views an artist or an album page is asked for.
@@ -357,6 +372,9 @@ pub struct Views<'a> {
     appears_on_albums: Relation<'a>,
     #[serde(rename = "related-albums", deserialize_with = "loose")]
     related_albums: Relation<'a>,
+    /// The other editions of an album, as Apple itself groups them.
+    #[serde(rename = "other-versions", deserialize_with = "loose")]
+    other_versions: Relation<'a>,
     #[serde(rename = "similar-artists", deserialize_with = "loose")]
     similar_artists: Relation<'a>,
     /// The artist's newest release, which Apple puts here before it comes out too.
@@ -734,6 +752,7 @@ impl<'a> Views<'a> {
             "singles" => &self.singles,
             "appears-on-albums" => &self.appears_on_albums,
             "related-albums" => &self.related_albums,
+            "other-versions" => &self.other_versions,
             "similar-artists" => &self.similar_artists,
             "latest-release" => &self.latest_release,
             _ => return &[],
@@ -1040,6 +1059,7 @@ pub fn album(value: &Resource) -> Option<Album> {
         .as_deref()
         .and_then(music::ReleaseDate::parse);
     Some(Album {
+        explicit: attributes.content_rating.as_str() == Some("explicit"),
         id: ItemId::provider(id),
         name: text(&attributes.name)?,
         artists: text(&attributes.artist_name).unwrap_or_default(),
@@ -1129,7 +1149,8 @@ fn release_type(attributes: &Attributes) -> ReleaseType {
     }
 }
 
-/// One catalog playlist, which is Apple's or a curator's rather than the listener's.
+/// One catalog playlist, which is Apple's, a curator's or one an account shared. Only an account
+/// has a page to open, so only its handle becomes the owner's id.
 pub fn playlist(value: &Resource) -> Option<Playlist> {
     let id = value.id.as_str()?;
     let attributes = value.attributes.as_ref()?;
@@ -1138,8 +1159,8 @@ pub fn playlist(value: &Resource) -> Option<Playlist> {
         revision: None,
         id: ItemId::provider(id),
         name: text(&attributes.name)?,
-        owner: curator.clone(),
-        owner_id: curator,
+        owner: curator,
+        owner_id: text(&attributes.curator_social_handle).unwrap_or_default(),
         owned: false,
         collaborative: false,
         blend: false,
@@ -1169,17 +1190,28 @@ pub fn station(value: &Resource) -> Option<music::Station> {
     })
 }
 
-/// One of the listener's own playlists.
-pub fn library_playlist(value: &Resource, owner: &str) -> Option<Playlist> {
+/// One playlist of the library. Its catalog copy names whoever shared it. Without one it is
+/// `listener`'s own when they can edit it, and nobody is named when they cannot.
+pub fn library_playlist(value: &Resource, listener: &Contributor) -> Option<Playlist> {
     let id = value.id.as_str()?;
     let attributes = value.attributes.as_ref()?;
+    let shared = catalog(value).and_then(|shared| {
+        let attributes = shared.attributes.as_ref()?;
+        let handle = text(&attributes.curator_social_handle).unwrap_or_default();
+        Some((text(&attributes.curator_name)?, handle))
+    });
+    let owned = attributes.can_edit.as_bool().unwrap_or(false);
+    let (owner, owner_id) = shared.unwrap_or_else(|| match owned {
+        true => (listener.name.clone(), listener.id.clone()),
+        false => Default::default(),
+    });
     Some(Playlist {
         revision: None,
         id: ItemId::provider(id),
         name: text(&attributes.name)?,
-        owner: owner.to_owned(),
-        owner_id: owner.to_owned(),
-        owned: attributes.can_edit.as_bool().unwrap_or(false),
+        owner,
+        owner_id,
+        owned,
         collaborative: attributes.has_collaboration.as_bool().unwrap_or(false),
         blend: false,
         public: attributes.is_public.as_bool().unwrap_or(false),
@@ -1190,6 +1222,26 @@ pub fn library_playlist(value: &Resource, owner: &str) -> Option<Playlist> {
             .or_else(|| moment(attributes.date_added.as_str())),
         read_only: false,
     })
+}
+
+/// An account of Apple's social profiles. Its handle is the id, since that is all a playlist
+/// says of its owner.
+pub fn account(value: &Resource) -> Option<Contributor> {
+    let attributes = value.attributes.as_ref()?;
+    let handle = text(&attributes.handle)?;
+    Some(Contributor {
+        name: text(&attributes.name).unwrap_or_else(|| handle.clone()),
+        avatar: artwork(attributes, ART),
+        id: handle,
+    })
+}
+
+/// Whether the listener follows an account. `None` for their own and when Apple did not say.
+pub fn followed(value: &Resource) -> Option<bool> {
+    match value.attributes.as_ref()?.follow_state.as_str()? {
+        "self" => None,
+        state => Some(state == "following"),
+    }
 }
 
 /// One library artist, read from its catalog counterpart when present or from the library row
@@ -1474,7 +1526,9 @@ fn song_as(value: &Resource, id: String, root: &str) -> Option<Track> {
             .and_then(|album| album.id.as_str())
             .map(ItemId::provider),
         cover: artwork(attributes, ART).map(Into::into),
-        duration: Duration::from_millis(attributes.duration_in_millis.as_u64().unwrap_or(0)),
+        duration: music::length(Duration::from_millis(
+            attributes.duration_in_millis.as_u64().unwrap_or(0),
+        )),
         added_at: moment(attributes.date_added.as_str()),
         release_date: attributes
             .release_date
@@ -1748,11 +1802,56 @@ mod tests {
                 "lastModifiedDate": "2026-05-12T22:57:25Z"
             }
         });
-        let playlist = library_playlist(&read(&row), "Me").unwrap();
+        let listener = Contributor {
+            id: "listener1".into(),
+            name: "Me".into(),
+            avatar: None,
+        };
+        let playlist = library_playlist(&read(&row), &listener).unwrap();
         assert_eq!(playlist.id.as_str(), "p.abc");
         assert!(playlist.owned);
         assert!(!playlist.public);
         assert_eq!(playlist.owner, "Me");
+        assert_eq!(playlist.owner_id, "listener1");
+    }
+
+    #[test]
+    fn a_saved_playlist_is_its_curators_and_only_an_account_has_a_page() {
+        let saved = |curator: serde_json::Value| {
+            let row = serde_json::json!({
+                "id": "p.abc",
+                "attributes": { "name": "Saved", "canEdit": false },
+                "relationships": { "catalog": { "data": [{ "id": "pl.1", "attributes": curator }] } }
+            });
+            let playlist = library_playlist(&read(&row), &Contributor::default()).unwrap();
+            (playlist.owner, playlist.owner_id)
+        };
+        assert_eq!(
+            saved(
+                serde_json::json!({ "curatorName": "Someone", "curatorSocialHandle": "someone1" })
+            ),
+            ("Someone".into(), "someone1".into())
+        );
+        assert_eq!(
+            saved(serde_json::json!({ "curatorName": "Apple Music Pop" })),
+            ("Apple Music Pop".into(), String::new())
+        );
+    }
+
+    #[test]
+    fn only_a_follow_apple_reports_counts() {
+        let state = |state: &str| {
+            let row = serde_json::json!({ "attributes": { "followState": state } });
+            followed(&read(&row))
+        };
+        assert_eq!(state("following"), Some(true));
+        assert_eq!(state("requested"), Some(false));
+        assert_eq!(state("notFollowing"), Some(false));
+        assert_eq!(state("self"), None);
+        assert_eq!(
+            followed(&read(&serde_json::json!({ "attributes": {} }))),
+            None
+        );
     }
 
     #[test]

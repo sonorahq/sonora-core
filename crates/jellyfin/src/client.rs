@@ -7,10 +7,13 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use engine::Loudness;
 use futures::{StreamExt as _, stream};
+use music::answer::{self, Bounded as _, MOST_ENTRIES};
 use music::connect::Connect;
 use music::cover::{self, CoverLimits};
+use music::editions;
 use music::escape;
 use music::features::{CollectionRadio, PlaylistCovers, PlaylistOrder, PlaylistVisibility, Radio};
+use music::fitted;
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Codec, CoverSize,
     Encoding, Genre, GenreDetail, GenreItem, GenreSection, HomeFeed, ItemId, MediaKind, MusicApi,
@@ -39,12 +42,29 @@ const FIELDS: &str = "ChildCount,DateCreated,Genres";
 const TRACK_FIELDS: &str = "ChildCount,DateCreated,Genres,MediaStreams";
 /// The fields of an album page, which add the label.
 const ALBUM_FIELDS: &str = "ChildCount,DateCreated,Genres,Studios";
+/// The fields of an artist's albums beside an album page, which add the MusicBrainz ids that tell
+/// the versions of one album.
+const RELEASE_FIELDS: &str = "ChildCount,DateCreated,Genres,Studios,ProviderIds";
 /// The fields an artist page asks for, which add the biography.
 const ARTIST_FIELDS: &str = "ChildCount,DateCreated,Overview";
 /// The disc and track order an album is heard in.
 const ALBUM_ORDER: &str = "ParentIndexNumber,IndexNumber,SortName";
-/// The order the songs list and an artist's songs come in.
+/// The order the songs list comes in.
 const SONG_ORDER: &str = "AlbumArtist,Album,ParentIndexNumber,IndexNumber,SortName";
+/// Lists an artist's songs newest first by their year, then by album title, disc and track. Jellyfin
+/// sorts a key that has no direction of its own the way the first key goes, so every key names one.
+const ARTIST_ORDER: [(&str, &str); 5] = [
+    ("ProductionYear", "Descending"),
+    ("Album", "Ascending"),
+    ("ParentIndexNumber", "Ascending"),
+    ("IndexNumber", "Ascending"),
+    ("SortName", "Ascending"),
+];
+/// What puts an artist's popular songs ahead of [`ARTIST_ORDER`].
+const POPULAR: [(&str, &str); 2] = [
+    ("PlayCount", "Descending"),
+    ("CommunityRating", "Descending"),
+];
 /// How many popular songs an artist page leads with.
 const TOP_TRACKS: usize = 10;
 /// How long a station is. Jellyfin's instant mix is one list, so this is the whole of it.
@@ -76,7 +96,7 @@ pub struct JellyfinClient {
     username: String,
     /// The whole `Authorization` header, token included.
     pub(crate) header: String,
-    covers: Covers,
+    pub(crate) covers: Covers,
     /// What this device last told the server it plays, shared by every clone.
     session: Session,
     /// The id this install signed in under, which names its session on the server.
@@ -101,12 +121,19 @@ pub(crate) struct Query(Vec<(&'static str, String)>);
 
 impl Query {
     /// Items of one kind, from anywhere in the user's libraries.
-    fn kind(kind: &str) -> Self {
+    pub(crate) fn kind(kind: &str) -> Self {
         Self(vec![
             ("IncludeItemTypes", kind.to_owned()),
             ("Recursive", "true".to_owned()),
             ("Fields", FIELDS.to_owned()),
         ])
+    }
+
+    /// An artist's albums, newest first. `key` says how the artist is credited on them.
+    fn albums_by(key: &'static str, artist_id: &str) -> Self {
+        Self::kind("MusicAlbum")
+            .with(key, artist_id)
+            .newest("ProductionYear,PremiereDate,SortName")
     }
 
     /// Whatever sits directly under `parent`, such as an album's tracks.
@@ -122,7 +149,7 @@ impl Query {
         Self(vec![("Ids", ids.to_owned()), ("Fields", FIELDS.to_owned())])
     }
 
-    fn with(mut self, key: &'static str, value: impl Into<String>) -> Self {
+    pub(crate) fn with(mut self, key: &'static str, value: impl Into<String>) -> Self {
         self.0.retain(|(kept, _)| *kept != key);
         self.0.push((key, value.into()));
         self
@@ -132,15 +159,22 @@ impl Query {
         self.with("SortBy", by).with("SortOrder", "Ascending")
     }
 
-    fn newest(self, by: &str) -> Self {
+    pub(crate) fn newest(self, by: &str) -> Self {
         self.with("SortBy", by).with("SortOrder", "Descending")
     }
 
-    fn favorites(self) -> Self {
+    /// Sorts by each key in the direction beside it.
+    fn ordered(self, keys: &[(&str, &str)]) -> Self {
+        let (by, order): (Vec<_>, Vec<_>) = keys.iter().copied().unzip();
+        self.with("SortBy", by.join(","))
+            .with("SortOrder", order.join(","))
+    }
+
+    pub(crate) fn favorites(self) -> Self {
         self.with("Filters", "IsFavorite")
     }
 
-    fn limit(self, limit: usize) -> Self {
+    pub(crate) fn limit(self, limit: usize) -> Self {
         self.with("Limit", limit.to_string())
     }
 
@@ -176,7 +210,7 @@ pub async fn authenticate(
         anyhow::bail!("the jellyfin server answered the sign-in with {status}");
     }
     let answer: wire::Authentication = response
-        .json()
+        .json_within()
         .await
         .context("the jellyfin sign-in answered something other than an account")?;
     account(server, answer, username, device_id)
@@ -217,7 +251,7 @@ pub async fn server_name(server: &str) -> Option<String> {
         .send()
         .await
         .ok()?
-        .json()
+        .json_within()
         .await
         .ok()?;
     answer["ServerName"]
@@ -435,14 +469,14 @@ impl JellyfinClient {
             return Ok(None);
         }
         let answer = checked(response, &path)?
-            .json()
+            .json_within()
             .await
             .context("cannot read the jellyfin lyrics")?;
         Ok(Some(answer))
     }
 
     /// Sends a `GET` with the token and reads the json it answers with.
-    async fn get<T: DeserializeOwned>(&self, path: &str, query: &Query) -> Result<T> {
+    pub(crate) async fn get<T: DeserializeOwned>(&self, path: &str, query: &Query) -> Result<T> {
         let response = self
             .http
             .get(format!("{}{path}", self.server))
@@ -452,7 +486,7 @@ impl JellyfinClient {
             .await
             .map_err(lost)?;
         checked(response, path)?
-            .json()
+            .json_within()
             .await
             .with_context(|| format!("cannot read what jellyfin answered for {path}"))
     }
@@ -524,6 +558,10 @@ impl JellyfinClient {
                 start += fetched;
                 let done = fetched < LIBRARY_PAGE || total.is_some_and(|total| start >= total);
                 if done {
+                    return;
+                }
+                if start >= MOST_ENTRIES {
+                    sender.send(Err(answer::endless())).await.ok();
                     return;
                 }
             }
@@ -627,9 +665,10 @@ impl JellyfinClient {
         playlist.public = info.open_access;
         playlist.owned = editable && !shared;
         playlist.collaborative = editable && shared;
-        // Jellyfin has no user pages to link an owner to, so the owner is a name alone.
+        // Jellyfin names the owner of a playlist nowhere, so only the listener's own are credited.
         if playlist.owned {
             playlist.owner = self.username.clone();
+            playlist.owner_id = self.user_id.clone();
         }
         playlist
     }
@@ -664,22 +703,30 @@ impl JellyfinClient {
     /// Albums an artist is credited with, by album artist or as a contributor.
     async fn albums_by(&self, key: &'static str, artist_id: &str) -> Result<Vec<Album>> {
         self.all(
-            Query::kind("MusicAlbum")
-                .with(key, artist_id)
-                .with("Fields", ALBUM_FIELDS)
-                .newest("ProductionYear,PremiereDate,SortName"),
+            Query::albums_by(key, artist_id).with("Fields", ALBUM_FIELDS),
             |covers, item| Some(covers.album(item)),
         )
         .await
     }
 
-    /// The artist's songs the user plays most, ranked by the server's play counts.
+    /// The albums of an album artist, each with its MusicBrainz release group when its files are
+    /// tagged with one.
+    async fn releases_of(&self, artist_id: &str) -> Result<Vec<(Option<String>, Album)>> {
+        self.all(
+            Query::albums_by("AlbumArtistIds", artist_id).with("Fields", RELEASE_FIELDS),
+            |covers, item| Some((item.release_group(), covers.album(item))),
+        )
+        .await
+    }
+
+    /// The artist's songs the user plays most, ranked by the server's play counts. Songs the
+    /// user has not played and nobody has rated come in the order of [`ARTIST_ORDER`].
     async fn top_songs(&self, artist_id: &str) -> Result<Vec<Track>> {
         let found = self
             .list(
                 Query::kind("Audio")
                     .with("ArtistIds", artist_id)
-                    .newest("PlayCount,CommunityRating,SortName")
+                    .ordered(&[&POPULAR[..], &ARTIST_ORDER[..]].concat())
                     .limit(TOP_TRACKS),
             )
             .await?;
@@ -722,7 +769,7 @@ impl JellyfinClient {
     /// The albums of `tracks`, once each and in the order their tracks come. Jellyfin marks an
     /// album played only once every track of it is, so the albums of the most played songs are
     /// what the user plays most.
-    async fn albums_of(&self, tracks: &[Track]) -> Vec<GenreItem> {
+    pub(crate) async fn albums_of(&self, tracks: &[Track]) -> Vec<Album> {
         let mut ids: Vec<&str> = Vec::new();
         for id in tracks
             .iter()
@@ -743,10 +790,21 @@ impl JellyfinClient {
             .into_iter()
             .map(|item| (item.id.clone(), self.covers.album(item)))
             .collect();
-        ids.into_iter()
-            .filter_map(|id| albums.remove(id))
-            .map(GenreItem::Album)
-            .collect()
+        ids.into_iter().filter_map(|id| albums.remove(id)).collect()
+    }
+
+    /// The songs the listener has played, `limit` of them from the top of the order `by`.
+    pub(crate) async fn heard(&self, by: &str, limit: usize) -> Result<Vec<Track>> {
+        let query = Query::kind("Audio")
+            .with("Filters", "IsPlayed")
+            .newest(by)
+            .limit(limit);
+        Ok(self
+            .list(query)
+            .await?
+            .into_iter()
+            .map(|item| self.covers.track(item))
+            .collect())
     }
 
     /// The newest albums in the library, by `GET /Items/Latest`.
@@ -818,7 +876,11 @@ impl MusicApi for JellyfinClient {
         Ok(Artist {
             upcoming_release: None,
             cover_large: self.covers.artist_large(&artist),
-            biography: artist.overview.clone().filter(|bio| !bio.trim().is_empty()),
+            biography: artist
+                .overview
+                .clone()
+                .filter(|bio| !bio.trim().is_empty())
+                .map(fitted::prose),
             name: artist.name.unwrap_or_default(),
             banner: None,
             monthly_listeners: None,
@@ -847,31 +909,55 @@ impl MusicApi for JellyfinClient {
         })
     }
 
-    /// Popular songs first, then every other song of the artist's albums, newest album first.
+    /// Popular songs first, then every other song that credits the artist, newest first. The
+    /// server names them in one listing, guest songs and compilations included.
     async fn artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
         let (top, all) = tokio::join!(
             self.top_songs(artist_id),
             self.all(
                 Query::kind("Audio")
                     .with("ArtistIds", artist_id)
-                    .newest("ProductionYear,Album")
-                    .with(
-                        "SortBy",
-                        "ProductionYear,Album,ParentIndexNumber,IndexNumber"
-                    ),
+                    .ordered(&ARTIST_ORDER),
                 |covers, item| Some(covers.track(item)),
             ),
         );
-        let mut tracks = top.unwrap_or_default();
+        let mut tracks = top.unwrap_or_else(|error| {
+            log::warn!("jellyfin: cannot rank the songs of {artist_id}: {error:#}");
+            Vec::new()
+        });
         tracks.extend(all.with_context(|| format!("cannot load the songs of {artist_id}"))?);
         Ok(music::artist_songs(tracks, artist_id))
+    }
+
+    /// Every song on the artist's own albums whoever it credits, and those that credit the artist
+    /// anywhere else.
+    async fn all_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
+        let listed = |field: &'static str| {
+            self.all(
+                Query::kind("Audio")
+                    .with(field, artist_id)
+                    .ordered(&ARTIST_ORDER),
+                |covers, item| Some(covers.track(item)),
+            )
+        };
+        let (albums, own, credited) = tokio::try_join!(
+            self.albums_by("AlbumArtistIds", artist_id),
+            listed("AlbumArtistIds"),
+            listed("ArtistIds"),
+        )
+        .with_context(|| format!("cannot load the songs of {artist_id}"))?;
+        let songs = own.into_iter().chain(credited).collect();
+        Ok(music::discography(songs, &music::newest_first(albums)))
     }
 
     async fn artist_profile(&self, artist_id: &str) -> Result<ArtistProfile> {
         let artist = self.item_with(artist_id, ARTIST_FIELDS, "artist").await?;
         Ok(ArtistProfile {
             cover_large: self.covers.artist_large(&artist),
-            biography: artist.overview.filter(|bio| !bio.trim().is_empty()),
+            biography: artist
+                .overview
+                .filter(|bio| !bio.trim().is_empty())
+                .map(fitted::prose),
             name: artist.name.unwrap_or_default(),
         })
     }
@@ -962,19 +1048,9 @@ impl MusicApi for JellyfinClient {
     }
 
     async fn recently_played(&self) -> Result<Vec<Track>> {
-        let found = self
-            .list(
-                Query::kind("Audio")
-                    .with("Filters", "IsPlayed")
-                    .newest("DatePlayed")
-                    .limit(RECENT),
-            )
+        self.heard("DatePlayed", RECENT)
             .await
-            .context("cannot load the recently played songs")?;
-        Ok(found
-            .into_iter()
-            .map(|item| self.covers.track(item))
-            .collect())
+            .context("cannot load the recently played songs")
     }
 
     async fn playlists(&self) -> Result<Vec<Playlist>> {
@@ -1005,7 +1081,7 @@ impl MusicApi for JellyfinClient {
             .send(Method::POST, "/Playlists", &Query::default(), Some(body))
             .await
             .context("cannot create the playlist")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the new playlist")?;
         Ok(created.id)
@@ -1171,16 +1247,16 @@ impl MusicApi for JellyfinClient {
     }
 
     /// More from the album's artist first, then what the server finds similar, and the
-    /// similar artists beside them.
+    /// similar artists beside them. The other versions of the album come out of the artist's albums.
     async fn album_catalogue(
         &self,
         album_id: &str,
         artist_id: Option<&str>,
     ) -> Result<AlbumCatalogue> {
-        let (more_by, similar_albums, similar) = tokio::join!(
+        let (releases, similar_albums, similar) = tokio::join!(
             async {
                 match artist_id {
-                    Some(artist) => self.albums_by("AlbumArtistIds", artist).await,
+                    Some(artist) => self.releases_of(artist).await,
                     None => Ok(Vec::new()),
                 }
             },
@@ -1192,18 +1268,24 @@ impl MusicApi for JellyfinClient {
                 }
             },
         );
-        if let (Err(error), Err(_)) = (&more_by, &similar_albums) {
+        if let (Err(error), Err(_)) = (&releases, &similar_albums) {
             return Err(anyhow::anyhow!("{error:#}").context("cannot read any recommendations"));
         }
-        let mut seen = HashSet::from([ItemId::provider(album_id)]);
-        let also_like = more_by
-            .unwrap_or_default()
-            .into_iter()
+        let shown = ItemId::provider(album_id);
+        let releases = releases.unwrap_or_default();
+        let versions = editions::grouped_versions(&releases, &shown);
+        let mut seen: HashSet<ItemId> = versions.iter().map(|album| album.id.clone()).collect();
+        seen.insert(shown);
+        let others = releases
+            .iter()
+            .map(|(_, album)| album.clone())
             .chain(similar_albums.unwrap_or_default())
             .filter(|album| seen.insert(album.id.clone()))
-            .take(SUGGESTIONS)
             .collect();
+        let mut also_like = one_per_group(editions::distinct(others), &releases);
+        also_like.truncate(SUGGESTIONS);
         Ok(AlbumCatalogue {
+            versions,
             also_like,
             similar: similar.unwrap_or_default(),
         })
@@ -1315,18 +1397,8 @@ impl MusicApi for JellyfinClient {
                 .unwrap_or_default()
         };
         let (recent, frequent, random, latest, newest, favorites, playlists) = tokio::join!(
-            songs(
-                Query::kind("Audio")
-                    .with("Filters", "IsPlayed")
-                    .newest("DatePlayed")
-                    .limit(HOME_SHELF)
-            ),
-            songs(
-                Query::kind("Audio")
-                    .with("Filters", "IsPlayed")
-                    .newest("PlayCount")
-                    .limit(HOME_SONGS)
-            ),
+            self.heard("DatePlayed", HOME_SHELF),
+            self.heard("PlayCount", HOME_SONGS),
             songs(
                 Query::kind("Audio")
                     .with("SortBy", "Random")
@@ -1346,7 +1418,13 @@ impl MusicApi for JellyfinClient {
             ),
             self.playlists(),
         );
-        let most_played = self.albums_of(&frequent).await;
+        let (recent, frequent) = (recent.unwrap_or_default(), frequent.unwrap_or_default());
+        let most_played = self
+            .albums_of(&frequent)
+            .await
+            .into_iter()
+            .map(GenreItem::Album)
+            .collect();
         let mut picks: Vec<Track> = frequent.into_iter().take(HOME_SONGS / 2).collect();
         let mut seen: HashSet<Option<TrackId>> =
             picks.iter().map(|track| track.id.clone()).collect();
@@ -1662,6 +1740,32 @@ fn checked(response: reqwest::Response, what: &str) -> Result<reqwest::Response>
 /// reads as a lost connection, which the app offers to try again.
 pub(crate) fn lost(error: reqwest::Error) -> anyhow::Error {
     anyhow::Error::new(error.without_url()).context("could not reach the jellyfin server")
+}
+
+/// `albums` with one album for each release group known from `releases`. The one with the shortest
+/// name stands for its group, since an edition adds to the name of the album.
+fn one_per_group(mut albums: Vec<Album>, releases: &[(Option<String>, Album)]) -> Vec<Album> {
+    let groups: HashMap<&ItemId, &str> = releases
+        .iter()
+        .filter_map(|(group, album)| Some((&album.id, group.as_deref()?)))
+        .collect();
+    let mut plainest: HashMap<&str, (usize, ItemId)> = HashMap::new();
+    for album in &albums {
+        let Some(&group) = groups.get(&album.id) else {
+            continue;
+        };
+        let length = album.name.chars().count();
+        if plainest.get(group).is_none_or(|(held, _)| length < *held) {
+            plainest.insert(group, (length, album.id.clone()));
+        }
+    }
+    albums.retain(|album| {
+        groups
+            .get(&album.id)
+            .and_then(|group| plainest.get(group))
+            .is_none_or(|(_, id)| *id == album.id)
+    });
+    albums
 }
 
 #[cfg(test)]
@@ -2068,6 +2172,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_album_page_keeps_versions_apart_from_other_albums() {
+        crypto();
+        let mock = Mock::start(|seen| {
+            let found = match seen.query.contains_key("AlbumArtistIds") {
+                true => serde_json::json!([
+                    { "Id": "fwd", "Name": "emails i can't send fwd:", "ProductionYear": 2023,
+                      "ProviderIds": { "MusicBrainzReleaseGroup": "g1" } },
+                    { "Id": "live", "Name": "emails i can't send (Live)", "ProductionYear": 2023,
+                      "ProviderIds": { "MusicBrainzReleaseGroup": "g2" } },
+                    { "Id": "plain", "Name": "emails i can't send", "ProductionYear": 2022,
+                      "ProviderIds": { "MusicBrainzReleaseGroup": "g1" } },
+                    { "Id": "other-deluxe", "Name": "Singular (Deluxe)", "ProductionYear": 2018,
+                      "ProviderIds": {} },
+                    { "Id": "other", "Name": "Singular", "ProductionYear": 2018 },
+                ]),
+                false if seen.path == "/Items/plain/Similar" => serde_json::json!([
+                    { "Id": "live", "Name": "emails i can't send (Live)" },
+                    { "Id": "else", "Name": "Homogenic" },
+                ]),
+                false => serde_json::json!([]),
+            };
+            (200, items(found, 5))
+        })
+        .await;
+
+        let client = mock.client();
+        let plain = client.album_catalogue("plain", Some("a1")).await.unwrap();
+        let requests = mock.seen().len();
+        let fwd = client.album_catalogue("fwd", Some("a1")).await.unwrap();
+
+        let ids = |albums: &[Album]| -> Vec<String> {
+            albums
+                .iter()
+                .map(|album| album.id.as_str().to_owned())
+                .collect()
+        };
+        assert_eq!(ids(&plain.versions), ["fwd", "live"]);
+        assert_eq!(ids(&plain.also_like), ["other", "else"]);
+        assert_eq!(requests, 3);
+        assert_eq!(ids(&fwd.versions), ["plain", "live"]);
+        assert_eq!(ids(&fwd.also_like), ["other"]);
+        let other = client.album_catalogue("other", Some("a1")).await.unwrap();
+        assert_eq!(ids(&other.versions), ["other-deluxe"]);
+        assert_eq!(ids(&other.also_like), ["plain"]);
+    }
+
+    #[tokio::test]
     async fn an_artist_lists_the_albums_credited_to_it() {
         crypto();
         let mock = Mock::start(|seen| match seen.query.contains_key("Ids") {
@@ -2098,6 +2249,41 @@ mod tests {
         assert_eq!(albums.query["AlbumArtistIds"], "a1");
         assert_eq!(albums.query["IncludeItemTypes"], "MusicAlbum");
         assert_eq!(albums.query["Recursive"], "true");
+    }
+
+    #[tokio::test]
+    async fn an_artists_songs_run_past_one_page_with_a_direction_for_every_key() {
+        crypto();
+        let total = LIBRARY_PAGE + 1;
+        let mock = Mock::start(move |seen| {
+            let numbers = match seen.query.get("StartIndex") {
+                Some(start) => {
+                    let start: usize = start.parse().unwrap();
+                    start..(start + LIBRARY_PAGE).min(total)
+                }
+                None => LIBRARY_PAGE..total,
+            };
+            let page: Vec<_> = numbers
+                .map(|n| serde_json::json!({ "Id": format!("t{n}"), "Name": format!("song {n}") }))
+                .collect();
+            (200, items(serde_json::Value::Array(page), total))
+        })
+        .await;
+
+        let songs = mock.client().artist_tracks("a1").await.unwrap();
+
+        assert_eq!(songs.len(), total);
+        assert_eq!(songs[0].name, format!("song {LIBRARY_PAGE}"));
+        assert_eq!(songs[1].name, "song 0");
+        for seen in mock.seen() {
+            let keys: Vec<_> = seen.query["SortBy"].split(',').collect();
+            let directions: Vec<_> = seen.query["SortOrder"].split(',').collect();
+            assert_eq!(keys.len(), directions.len());
+            for (key, direction) in keys.into_iter().zip(directions) {
+                let falls = matches!(key, "PlayCount" | "CommunityRating" | "ProductionYear");
+                assert_eq!(direction == "Descending", falls, "{key} goes {direction}");
+            }
+        }
     }
 
     #[tokio::test]

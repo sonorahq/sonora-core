@@ -1,3 +1,4 @@
+use music::answer::Bounded as _;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -89,7 +90,7 @@ impl TealFm {
                 .context("cannot reach the atproto server")?;
             let answer = accepted(answer, "refreshSession").await?;
             answer
-                .json::<Created>()
+                .json_within::<Created>()
                 .await
                 .context("cannot read the refreshed atproto session")
         };
@@ -415,7 +416,7 @@ async fn post(
     if status.is_success() {
         return Ok(Sent::Done);
     }
-    let refusal: Refusal = answer.json().await.unwrap_or_default();
+    let refusal: Refusal = answer.json_within().await.unwrap_or_default();
     if status == StatusCode::UNAUTHORIZED
         || matches!(refusal.error.as_str(), "ExpiredToken" | "InvalidToken")
     {
@@ -446,7 +447,7 @@ async fn create_session(pds: &str, identifier: &str, password: &str) -> Result<C
         .context("cannot reach the atproto server")?;
     accepted(answer, "createSession")
         .await?
-        .json()
+        .json_within()
         .await
         .context("cannot read the atproto session")
 }
@@ -457,7 +458,7 @@ async fn accepted(answer: reqwest::Response, method: &str) -> Result<reqwest::Re
     if status.is_success() {
         return Ok(answer);
     }
-    let refusal: Refusal = answer.json().await.unwrap_or_default();
+    let refusal: Refusal = answer.json_within().await.unwrap_or_default();
     bail!(
         "the atproto server refused {method} ({status}): {} {}",
         refusal.error,
@@ -486,7 +487,7 @@ async fn resolve(identifier: &str) -> Result<String> {
         .await
         .with_context(|| format!("cannot resolve the handle {handle}"))?;
     let resolved: Resolved = answer
-        .json()
+        .json_within()
         .await
         .context("cannot read the resolved handle")?;
     Ok(resolved.did)
@@ -503,7 +504,7 @@ async fn well_known(handle: &str) -> Option<String> {
         .ok()?
         .error_for_status()
         .ok()?;
-    let did = answer.text().await.ok()?.trim().to_owned();
+    let did = answer.text_within().await.ok()?.trim().to_owned();
     (did.starts_with("did:") && !did.contains(char::is_whitespace)).then_some(did)
 }
 
@@ -521,7 +522,7 @@ async fn pds(did: &str) -> Result<String> {
         .context("cannot reach the atproto identity directory")?;
     let document: Document = accepted(answer, "the did document")
         .await?
-        .json()
+        .json_within()
         .await
         .context("cannot read the did document")?;
 

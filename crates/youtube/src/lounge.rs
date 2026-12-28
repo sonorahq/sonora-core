@@ -515,14 +515,14 @@ fn clock(reported: &mut Screen, argument: &Value) {
     if let Some(at) =
         number(&argument["currentTime"]).and_then(|at| Duration::try_from_secs_f64(at.max(0.)).ok())
     {
-        reported.position = at;
+        reported.position = music::length(at);
         reported.stamp = Some(SystemTime::now());
     }
     if let Some(length) = number(&argument["duration"])
         .filter(|length| *length > 0.)
         .and_then(|length| Duration::try_from_secs_f64(length).ok())
     {
-        reported.duration = length;
+        reported.duration = music::length(length);
     }
     if let Some(state) = number(&argument["state"]) {
         let state = state as i64;

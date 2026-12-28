@@ -5,8 +5,9 @@
 use std::time::Duration;
 
 use music::{
-    AccountChoice, Album, ArtistRef, CoverOrigin, Credit, Genre, GenreItem, GenreSection, ItemId,
-    Playlist, ReleaseType, SavedArtist, Track, TrackId, TrackMeta, UserProfile, calendar, escape,
+    AccountChoice, Album, ArtistRef, Contributor, CoverOrigin, Credit, Genre, GenreItem,
+    GenreSection, ItemId, Playlist, ReleaseType, SavedArtist, Track, TrackId, TrackMeta,
+    UserProfile, calendar, escape,
 };
 use serde_json::Value;
 
@@ -29,6 +30,21 @@ pub fn id(value: &Value) -> Option<String> {
         .map(str::to_owned)
         .or_else(|| value.as_i64().map(|number| number.to_string()))
         .filter(|id| !id.is_empty() && id != "0")
+}
+
+/// An id as the number the gateway takes in some of its calls.
+pub fn numeric(id: &str) -> Value {
+    id.parse::<u64>()
+        .map_or_else(|_| Value::from(id), Value::from)
+}
+
+/// What a listing of either api holds, empty when there is none.
+pub fn rows(listing: &Value) -> &[Value] {
+    listing
+        .get("data")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
 }
 
 /// The first non-empty string under any of `keys`.
@@ -88,11 +104,40 @@ fn when(value: &Value, keys: &[&str]) -> Option<i64> {
 /// The signed-in account from the `USER` of `deezer.getUserData`. A refused arl answers user
 /// id 0, which comes back as an empty id.
 pub fn profile(user: &Value) -> UserProfile {
+    let id = id(&user["USER_ID"]).unwrap_or_default();
     UserProfile {
-        id: id(&user["USER_ID"]).unwrap_or_default(),
+        page: Some(id.clone()).filter(|id| !id.is_empty()),
+        id,
         display_name: plain(user, &["BLOG_NAME"]).unwrap_or_else(|| "Deezer".to_owned()),
         avatar: image("user", text(user, &["USER_PICTURE"]), 300),
     }
+}
+
+/// An account from either api. The public api links to a blank picture for an account that has
+/// none, which is left out.
+pub fn account(value: &Value) -> Option<Contributor> {
+    let id = value.get("USER_ID").or_else(|| value.get("id"))?;
+    let id = self::id(id)?;
+    let avatar = image("user", text(value, &["USER_PICTURE"]), 500).or_else(|| {
+        text(value, &["picture_big"])
+            .filter(|url| !url.contains("/user//"))
+            .map(str::to_owned)
+    });
+    Some(Contributor {
+        name: plain(value, &["BLOG_NAME", "name"])
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| id.clone()),
+        avatar,
+        id,
+    })
+}
+
+/// Whether the `DATA` of an account's page belongs to one that shows nothing to the listener,
+/// being private, deleted or blocked. The web player decides it the same way.
+pub fn hidden(data: &Value) -> bool {
+    !truthy(data, &["IS_PUBLIC"])
+        || truthy(data, &["IS_BLOCKED"])
+        || text(&data["USER"], &["ACTIVATION"]) == Some("2")
 }
 
 /// One member of `deezer.getChildAccounts` as a profile to pick, captioned the way the web
@@ -392,7 +437,9 @@ pub fn track(value: &Value) -> Option<Track> {
         cover: cover(&album, 300)
             .or_else(|| cover(value, 300))
             .map(Into::into),
-        duration: Duration::from_secs(number(value, &["DURATION", "duration"]).unwrap_or(0)),
+        duration: music::length(Duration::from_secs(
+            number(value, &["DURATION", "duration"]).unwrap_or(0),
+        )),
         added_at: when(value, &["ADDED_AT", "time_add", "DATE_ADD"]),
         release_date: text(value, &["PHYSICAL_RELEASE_DATE", "release_date"])
             .or_else(|| text(&album, &["release_date"]))
@@ -416,6 +463,14 @@ pub fn track(value: &Value) -> Option<Track> {
         ..Track::default()
     };
     track.mark_subtitle(&subtitle);
+    Some(track)
+}
+
+/// A play of the listening history, with the moment it was played as when it was added, which is
+/// how the app's history reads a play.
+pub fn played(value: &Value) -> Option<Track> {
+    let mut track = track(value)?;
+    track.added_at = when(value, &["TS"]);
     Some(track)
 }
 
@@ -463,6 +518,7 @@ pub fn album(value: &Value) -> Option<Album> {
         .and_then(|year| year.parse().ok())
         .unwrap_or(0);
     Some(Album {
+        explicit: explicit_album(value),
         id: ItemId::provider(album_id),
         name: plain(value, &["ALB_TITLE", "title"]).unwrap_or_default(),
         artists,
@@ -481,6 +537,39 @@ pub fn album(value: &Value) -> Option<Album> {
         label: plain(value, &["label", "LABEL"]).unwrap_or_default(),
         copyrights: Vec::new(),
         added_at: when(value, &["ADDED_AT", "time_add", "DATE_ADD"]),
+    })
+}
+
+/// Whether a listing marks an album explicit. Cards, search and album pages of the gateway leave the
+/// flag out and only give the status, where 1 is explicit and 4 is explicit in part.
+fn explicit_album(value: &Value) -> bool {
+    truthy(value, &["explicit_lyrics", "EXPLICIT_LYRICS"])
+        || value
+            .get("EXPLICIT_ALBUM_CONTENT")
+            .and_then(|content| number(content, &["EXPLICIT_LYRICS_STATUS"]))
+            .is_some_and(|status| matches!(status, 1 | 4))
+}
+
+/// One album from Deezer's GraphQL api, which credits no artist here. Its date is the day the
+/// album first came out, whichever edition this is.
+pub fn release(value: &Value) -> Option<Album> {
+    let date = text(value, &["releaseDate"]).and_then(music::ReleaseDate::parse);
+    let cover = |size: &str| value["cover"][size][0].as_str().map(str::to_owned);
+    Some(Album {
+        id: ItemId::provider(value.get("id").and_then(id)?),
+        name: plain(value, &["displayTitle"])?,
+        explicit: truthy(value, &["isExplicit"]),
+        release_type: match text(value, &["type"]) {
+            Some("SINGLES") => ReleaseType::Single,
+            Some("EP") => ReleaseType::Ep,
+            _ => ReleaseType::Album,
+        },
+        cover: cover("small"),
+        cover_large: cover("large"),
+        year: date.map_or(0, |date| date.year() as i32),
+        track_count: number(value, &["tracksCount"]).unwrap_or(0) as u32,
+        release_date: date,
+        ..Album::default()
     })
 }
 
@@ -522,8 +611,9 @@ pub fn playlist(value: &Value, user_id: &str) -> Option<Playlist> {
         owned: !owner_id.is_empty() && owner_id == user_id,
         collaborative: false,
         blend: false,
+        // 0 is public, 1 private and 2 collaborative
         public: number(value, &["STATUS"])
-            .map(|status| status == 1)
+            .map(|status| status != 1)
             .unwrap_or_else(|| truthy(value, &["public"])),
         cover: image(kind, md5, 300)
             .or_else(|| text(value, &["picture_medium"]).map(str::to_owned)),
@@ -737,4 +827,73 @@ pub fn unlocks_at(songs: &Value) -> Option<i64> {
         })
         .filter(|at| *at > now)
         .max()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{account, album, hidden, playlist};
+
+    #[test]
+    fn an_account_reads_the_same_from_both_apis() {
+        let gateway = json!({ "USER_ID": "42", "BLOG_NAME": "Some &amp; One", "USER_PICTURE": "" });
+        let public = json!({
+            "id": 42,
+            "name": "Some & One",
+            "picture_big": "https://cdn-images.dzcdn.net/images/user//500x500-000000-80-0-0.jpg",
+        });
+        let read = account(&gateway).unwrap();
+
+        assert_eq!(Some(&read), account(&public).as_ref());
+        assert_eq!(read.name, "Some & One");
+        assert_eq!(read.avatar, None);
+    }
+
+    #[test]
+    fn a_private_a_blocked_and_a_deleted_account_are_hidden() {
+        let page = |public, blocked, activation| {
+            hidden(&json!({
+                "IS_PUBLIC": public,
+                "IS_BLOCKED": blocked,
+                "USER": { "ACTIVATION": activation },
+            }))
+        };
+
+        assert!(!page(true, false, "1"));
+        assert!(page(false, false, "1"));
+        assert!(page(true, true, "1"));
+        assert!(page(true, false, "2"));
+    }
+
+    #[test]
+    fn an_album_is_explicit_by_its_flag_or_its_status() {
+        let explicit = |mut row: serde_json::Value| {
+            row["id"] = json!(1);
+            album(&row).unwrap().explicit
+        };
+        let status =
+            |status| json!({ "EXPLICIT_ALBUM_CONTENT": { "EXPLICIT_LYRICS_STATUS": status } });
+
+        assert!(explicit(json!({ "explicit_lyrics": true })));
+        assert!(explicit(json!({ "EXPLICIT_LYRICS": "1" })));
+        assert!(!explicit(json!({ "EXPLICIT_LYRICS": "0" })));
+        assert!(explicit(status(1)));
+        assert!(explicit(status(4)));
+        // edited, and a rating nobody gave
+        assert!(!explicit(status(3)));
+        assert!(!explicit(status(6)));
+    }
+
+    #[test]
+    fn only_a_playlist_of_status_one_is_private() {
+        let public = |status| {
+            let row = json!({ "PLAYLIST_ID": "1", "TITLE": "Mix", "STATUS": status });
+            playlist(&row, "").unwrap().public
+        };
+
+        assert!(public(0));
+        assert!(!public(1));
+        assert!(public(2));
+    }
 }

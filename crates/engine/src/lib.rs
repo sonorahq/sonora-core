@@ -272,8 +272,8 @@ enum Command {
         id: TrackId,
         segue: bool,
     },
-    /// Take back the gapless join lined up behind the current track. A join the decoder has
-    /// already crossed stays, and the load that follows replaces it.
+    /// Take back the track lined up behind the current one, which then ends in silence unless
+    /// another is lined up or loaded.
     Unline,
     Play,
     Pause,
@@ -312,7 +312,8 @@ enum Job<F: Fetch> {
         id: TrackId,
         loaded: F::Loaded,
     },
-    /// Drop the track `Queue` lined up, so the current one ends with nothing after it.
+    /// Drop the track `Queue` lined up, so the current one ends with nothing after it. What is
+    /// already decoded of it goes too, and one that just began falls silent until it is loaded.
     Unqueue,
     /// Drop whatever is decoding and hold the output silent. A load sends this before it waits
     /// on the fetch, so the track being replaced cannot be heard again whatever happens next.
@@ -654,11 +655,6 @@ async fn engine_loop<F: Fetch>(
                 let before = current.clone();
                 // A join heard while a load is fetching comes from the decoder that load stopped.
                 if inflight.is_none() {
-                    // A segue that reached the audio thread after the end was heard never
-                    // joined, so a seamless load of it has to start it rather than resume.
-                    if current.as_ref() == Some(&join.ended) && join.next != segued {
-                        segued = None;
-                    }
                     settle(&mut current, join);
                 }
                 if current != before {
@@ -669,27 +665,17 @@ async fn engine_loop<F: Fetch>(
                 let Some(command) = command else { break };
                 match command {
                     Command::Load { id, at, play, seamless } => {
-                        let joined = segued.as_ref() == Some(&id);
                         // Only an engine that is still sounding can be carried on from. A
                         // silenced one holds a track paused where it stopped, and resuming it
-                        // would play that track instead of this one. A join lined up while the
-                        // current track is still being fetched never happened, since nothing
-                        // is decoding yet, so that load starts the joined track afresh.
+                        // would play that track instead of this one. The audio thread names the
+                        // track it joined before it reports the end this load answers, so one that
+                        // is lined up and not the current one never joined and starts afresh.
                         if seamless
                             && wanted
                             && at.is_none()
-                            && (current.as_ref() == Some(&id)
-                                || (joined && inflight.is_none()))
+                            && current.as_ref() == Some(&id)
                         {
-                            // already decoding, either still or through a gapless join
-                            // the join the audio thread reported already moved the watch on
-                            if joined {
-                                let before = current.clone();
-                                current = segued.take();
-                                if current != before {
-                                    watch_ahead(&fetch, &current, &mut ahead, &downloads, &events, &mut watching);
-                                }
-                            }
+                            segued.take_if(|segued| *segued == id);
                             jobs.send(Job::Resume).ok();
                             continue;
                         }
@@ -1177,6 +1163,13 @@ impl<F: Fetch> Playing<F> {
         events: &UnboundedSender<PlaybackEvent>,
     ) -> Option<Self> {
         let (source, base) = fetch.open_near(id, &loaded, at)?;
+        if !source.is_playable() {
+            log::warn!(
+                "playback: {} claims a format that cannot be played",
+                logged(id)
+            );
+            return None;
+        }
         let gain = normalisation(normalise, fetch.loudness(&loaded));
         let (channels, rate) = (source.channels(), source.sample_rate());
         let playing = Self {
@@ -1344,6 +1337,8 @@ fn audio_loop<F: Fetch>(
     let mut joining: Option<Join<F>> = None;
     let mut queued: Option<(TrackId, F::Loaded)> = None;
     let mut playing = false;
+    // whether the track being heard followed from the queue and no load has asked for it yet
+    let mut unclaimed = false;
     let mut reported_at = Instant::now();
     // The job found behind a run of seeks, which goes next.
     let mut stashed: Option<Job<F>> = None;
@@ -1393,6 +1388,7 @@ fn audio_loop<F: Fetch>(
                 .ok();
             events.send(PlaybackEvent::Ended { id: Some(ended) }).ok();
             heard.set(current.as_ref().map(|held| held.mark(paced.rate())));
+            unclaimed = next.is_some();
             match next {
                 Some((id, duration)) => {
                     if let Some(following) = &current {
@@ -1426,6 +1422,9 @@ fn audio_loop<F: Fetch>(
         }
 
         if let Some(job) = job {
+            if matches!(job, Job::Play { .. } | Job::Stop | Job::Resume) {
+                unclaimed = false;
+            }
             match job {
                 Job::Play {
                     id,
@@ -1460,8 +1459,8 @@ fn audio_loop<F: Fetch>(
                         }
                     }
                 }
-                // The decoder already crossed onto this track, which an unline that came too
-                // late to stop the join can line up a second time.
+                // This track already plays or is decoded, after an unline that came too late to stop
+                // the join.
                 Job::Queue { id, .. } if current.as_ref().is_some_and(|held| held.id == id) => {}
                 // The decoder ran out with nothing behind it while the end is still queued, as
                 // after a seek into the last seconds. The track lined up late still follows it on
@@ -1486,7 +1485,20 @@ fn audio_loop<F: Fetch>(
                     }
                     _ => queued = Some((id, loaded)),
                 },
-                Job::Unqueue => queued = None,
+                Job::Unqueue => {
+                    queued = None;
+                    if let Some(join) = &mut joining
+                        && join.next.take().is_some()
+                    {
+                        current = None;
+                        join.at = paced.cut(join.at);
+                        written = join.at;
+                    } else if std::mem::take(&mut unclaimed) {
+                        // Kept, since the load that answers the end may still name it.
+                        playing = false;
+                        paced.pause();
+                    }
+                }
                 Job::Stop => {
                     current = None;
                     queued = None;
@@ -1995,6 +2007,91 @@ mod tests {
         })
         .await;
         assert_eq!(fetch.opened_of(&two), vec![2], "the broken fetch played");
+    }
+
+    /// A track taken back after the decoder went on to it, seconds before the one ahead of it
+    /// is over, never plays. A track lined up in its place still follows.
+    #[tokio::test]
+    #[ignore = "needs an audio output"]
+    async fn a_track_taken_back_after_the_decoder_crossed_never_plays() {
+        for replaced in [false, true] {
+            let fetch = Clips::default();
+            let (player, mut events) = start(fetch.clone(), config());
+            let [one, two, three] = ["one", "two", "three"].map(TrackId::from);
+            player.load(&one, Duration::ZERO, false).unwrap();
+            player.preload(&two, true).unwrap();
+            eventually("the decoder never crossed", || {
+                !fetch.opened_of(&two).is_empty()
+            })
+            .await;
+            player.unline();
+            if replaced {
+                player.preload(&three, true).unwrap();
+            }
+            let at = until(&mut events, |event| {
+                matches!(event, PlaybackEvent::Ended { .. })
+            });
+            assert_eq!(at.await.id(), Some(&one));
+            let after = tokio::time::timeout(
+                Duration::from_secs(1),
+                until(&mut events, |event| {
+                    matches!(event, PlaybackEvent::Playing { .. })
+                }),
+            );
+            let heard = after.await.ok().and_then(|event| event.id().cloned());
+            assert_eq!(heard, replaced.then_some(three));
+        }
+    }
+
+    /// A track taken back in the moment after it began falls silent.
+    #[tokio::test]
+    #[ignore = "needs an audio output"]
+    async fn a_track_taken_back_as_it_begins_falls_silent() {
+        let (player, mut events) = start(Clips::default(), config());
+        let (one, two) = (TrackId::from("one"), TrackId::from("two"));
+        player.load(&one, Duration::ZERO, false).unwrap();
+        player.preload(&two, true).unwrap();
+        until(
+            &mut events,
+            |event| matches!(event, PlaybackEvent::Playing { id, .. } if id.as_ref() == Some(&two)),
+        )
+        .await;
+        player.unline();
+        // the output may close while nothing plays, which ends the engine
+        let mut reports = 0;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(event) = events.next().await {
+                reports += usize::from(matches!(event, PlaybackEvent::Position { .. }));
+            }
+        })
+        .await
+        .ok();
+        // one may be sent before the engine hears of it, of the ten a second brings
+        assert!(reports <= 1, "it went on for {reports} reports");
+    }
+
+    /// A load that answers an end starts its own track, not the one taken back that had begun.
+    #[tokio::test]
+    #[ignore = "needs an audio output"]
+    async fn a_load_never_resumes_the_track_that_was_taken_back() {
+        let fetch = Clips::default();
+        let (player, mut events) = start(fetch.clone(), config());
+        let [one, two, three] = ["one", "two", "three"].map(TrackId::from);
+        player.load(&one, Duration::ZERO, false).unwrap();
+        player.preload(&two, true).unwrap();
+        until(
+            &mut events,
+            |event| matches!(event, PlaybackEvent::Playing { id, .. } if id.as_ref() == Some(&two)),
+        )
+        .await;
+        player.unline();
+        player.preload(&three, true).unwrap();
+        fetch.fetched(&three, 1).await;
+        player.load(&three, Duration::ZERO, true).unwrap();
+        let next = until(&mut events, |event| {
+            matches!(event, PlaybackEvent::Playing { .. })
+        });
+        assert_eq!(next.await.id(), Some(&three));
     }
 
     /// Keeps a resource alive until a pending provider load is cancelled.

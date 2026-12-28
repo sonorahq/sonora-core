@@ -18,7 +18,7 @@ mod musicbrainz;
 pub mod relay;
 mod tealfm;
 
-pub use audioscrobbler::CALLBACK_PORT;
+pub use audioscrobbler::is_listening;
 
 /// A track shorter than this never counts, and with [`Threshold::full_play`] on a play this long
 /// always does. Last.fm wrote both rules and ListenBrainz, Maloja and teal.fm repeat them, so they
@@ -289,7 +289,7 @@ pub trait Service: Send + Sync {
 
     /// The page the user approves a link with `secret` on, when the service asks for an approval.
     /// `connect` opens it with the system's opener. An app that cannot open one that way shows the
-    /// page itself once [`CALLBACK_PORT`] answers.
+    /// page itself once [`is_listening`] says so.
     fn approval(&self, secret: &Secret) -> Option<String> {
         let _ = secret;
         None
@@ -371,12 +371,16 @@ fn file(service: &str) -> PathBuf {
 
 /// The one http client every service shares, so they pool connections and reuse TLS sessions
 /// between them rather than each holding its own. A request that stalls fails after
-/// [`REQUEST_WAIT`], so a dead server cannot hold up the listens waiting behind it.
+/// [`REQUEST_WAIT`], so a dead server cannot hold up the listens waiting behind it. Some services take
+/// their key in the address or the body, so a redirect to another host is refused and no page is told
+/// where a request came from.
 fn http() -> &'static reqwest::Client {
     static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
     HTTP.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(REQUEST_WAIT)
+            .referer(false)
+            .redirect(music::link::same_host())
             .build()
             .unwrap_or_default()
     })

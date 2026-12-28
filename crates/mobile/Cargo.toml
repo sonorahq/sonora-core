@@ -51,7 +51,7 @@ tokio-tungstenite = { workspace = true, features = ["handshake"] }
 
 # QuickJS ships no prebuilt bindings for the phones, so they are generated from its headers there.
 [target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
-rquickjs = { version = "0.12", features = ["bindgen"] }
+rquickjs = { version = "0.15", features = ["bindgen"] }
 
 # The audio output reaches the system through Java, which needs the app's context.
 [target.'cfg(target_os = "android")'.dependencies]

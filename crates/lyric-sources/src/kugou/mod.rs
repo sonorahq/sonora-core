@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lyrics::sheet;
+use music::answer::Bounded as _;
 use music::{
     Lyrics, LyricsHit, LyricsLine, LyricsProvider, LyricsQuery, LyricsWord, Voice, escape,
 };
@@ -49,7 +50,7 @@ impl Kugou {
             anyhow::bail!("kugou answered with status {status}");
         }
         let answer: SearchAnswer = response
-            .json()
+            .json_within()
             .await
             .context("cannot read the kugou search response")?;
         Ok(answer.data.map(|data| data.info).unwrap_or_default())
@@ -75,7 +76,7 @@ impl Kugou {
             anyhow::bail!("the kugou lyric index answered with status {status}");
         }
         let answer: CandidateAnswer = response
-            .json()
+            .json_within()
             .await
             .context("cannot read the kugou candidate response")?;
         Ok(answer.candidates)
@@ -102,7 +103,7 @@ impl Kugou {
             anyhow::bail!("the kugou lyric download answered with status {status}");
         }
         let answer: Download = response
-            .json()
+            .json_within()
             .await
             .context("cannot read the kugou download response")?;
         let content = answer
@@ -248,7 +249,9 @@ fn decode(content: &str) -> Result<String> {
         .map(|(index, byte)| byte ^ CIPHER[index % CIPHER.len()])
         .collect();
     let mut text = String::new();
+    // a few bytes unpack into as many as they like
     flate2::read::ZlibDecoder::new(unmasked.as_slice())
+        .take(lyrics::LARGEST_SHEET as u64)
         .read_to_string(&mut text)
         .context("cannot inflate the kugou sheet")?;
     Ok(text)
@@ -286,6 +289,7 @@ fn hit(song: &Song, krc: &str, title: &str) -> Option<LyricsHit> {
         artist: song.singer.clone(),
         album: (!song.album.is_empty()).then(|| song.album.clone()),
         duration: song.length(),
+        isrc: None,
         writers: Vec::new(),
         attribution: None,
     })
@@ -341,8 +345,8 @@ fn read(line: &str) -> Option<LyricsLine> {
 fn pair_of(header: &str) -> Option<(Duration, Duration)> {
     let (start, span) = header.split_once(',')?;
     Some((
-        Duration::from_millis(start.trim().parse().ok()?),
-        Duration::from_millis(span.trim().parse().ok()?),
+        lyrics::stamp(start.trim().parse().ok()?)?,
+        lyrics::stamp(span.trim().parse().ok()?)?,
     ))
 }
 
@@ -350,5 +354,5 @@ fn stamp_of(stamp: &str) -> Option<(Duration, Duration)> {
     let mut parts = stamp.split(',');
     let at = parts.next()?.trim().parse().ok()?;
     let length = parts.next()?.trim().parse().ok()?;
-    Some((Duration::from_millis(at), Duration::from_millis(length)))
+    Some((lyrics::stamp(at)?, lyrics::stamp(length)?))
 }

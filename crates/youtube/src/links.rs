@@ -5,7 +5,12 @@ use music::link::{self, Linked};
 
 const HOSTS: [&str; 3] = ["music.youtube.com", "youtube.com", "youtu.be"];
 
-/// Reads videos as tracks and channels as artists. Handles need their page fetched to find the channel id.
+/// Reads videos as tracks and channels as artists. Handles need their page fetched to find the
+/// channel id.
+///
+/// A person's channel and an artist's look the same in a link, and only their page tells them
+/// apart. Artists are what people share, this app included, and a person's channel opens as an
+/// artist page as well, so every channel is taken for one.
 pub(super) fn read(text: &str) -> Option<Linked> {
     let url = link::address(text).filter(|url| matches!(url.scheme(), "https" | "http"))?;
     let host = link::host(&url)?;

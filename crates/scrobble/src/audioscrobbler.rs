@@ -1,20 +1,29 @@
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
 use md5::{Digest, Md5};
+use music::answer::Bounded as _;
 use music::escape;
 use percent_encoding::percent_decode_str;
 use serde::Deserialize;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt as _, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 use super::{Account, KeyRefused, Link, Play, Rejected, Secret, Service};
 
-/// The loopback port the browser hands the token back on. An app that shows [`Service::approval`]
-/// itself waits for this port to answer first.
-pub const CALLBACK_PORT: u16 = 8990;
-const PATH: &str = "/scrobble";
+/// The loopback port the browser hands the token back on.
+const CALLBACK_PORT: u16 = 8990;
+/// The path the browser comes back to. Any page in the browser can ask this port for something, so
+/// the path ends in a part only the approval page is told.
+static PATH: LazyLock<String> = LazyLock::new(|| format!("/scrobble/{:016x}", fastrand::u64(..)));
+/// Whether this process holds the port, which another app can hold just as well.
+static LISTENING: AtomicBool = AtomicBool::new(false);
+/// How long a connection may take to say what it wants, and in how many bytes.
+const REQUEST: Duration = Duration::from_secs(2);
+const REQUEST_LINE: u64 = 8 * 1024;
 /// How long the user has to approve in the browser before the link is given up on.
 const WAIT: Duration = Duration::from_secs(300);
 /// How many listens last.fm's `track.scrobble` takes in one call.
@@ -27,6 +36,28 @@ const REJECTED: [u32; 2] = [6, 7];
 
 const PAGE: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n\
     <html><body>Sonora is connected. You can close this window.</body></html>";
+
+/// Says for as long as it lives that the callback listener is up.
+struct Listening;
+
+impl Listening {
+    fn start() -> Self {
+        LISTENING.store(true, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        LISTENING.store(false, Ordering::Release);
+    }
+}
+
+/// Whether a link under way waits for the browser. An app that shows [`Service::approval`] itself
+/// waits for this first.
+pub fn is_listening() -> bool {
+    LISTENING.load(Ordering::Acquire)
+}
 
 /// Sonora's own last.fm API account. It names the app and never a listener, whose session is what
 /// submits their listens, so shipping the secret gives nobody's account away. Last.fm lets a key
@@ -124,6 +155,7 @@ impl Service for AudioScrobbler {
         let listener = TcpListener::bind(("127.0.0.1", CALLBACK_PORT))
             .await
             .context("cannot listen for the scrobbling callback")?;
+        let _listening = Listening::start();
         open::that_in_background(authorize_url(self.authorize, &key));
 
         let token = token(listener).await?;
@@ -236,12 +268,13 @@ fn authorize_url(authorize: &str, key: &str) -> String {
     format!(
         "{authorize}?api_key={}&cb={}",
         escape::component(key),
-        escape::component(&format!("http://127.0.0.1:{CALLBACK_PORT}{PATH}"))
+        escape::component(&format!("http://127.0.0.1:{CALLBACK_PORT}{}", *PATH))
     )
 }
 
-/// Waits for the browser to come back with the request token. Anything else that reaches the
-/// listener is answered and ignored, so a stray favicon fetch does not end the wait.
+/// Waits for the browser to come back with the request token on [`PATH`]. Anything else that reaches
+/// the listener is answered and ignored, so neither a stray favicon fetch nor another page ends the
+/// wait, and a connection that says nothing is dropped.
 async fn token(listener: TcpListener) -> Result<String> {
     let deadline = tokio::time::Instant::now() + WAIT;
 
@@ -252,17 +285,29 @@ async fn token(listener: TcpListener) -> Result<String> {
         let (mut stream, _) = accepted.context("cannot accept the scrobbling callback")?;
 
         let mut line = String::new();
-        let read = BufReader::new(&mut stream).read_line(&mut line).await;
-        if let Err(error) = read {
-            log::warn!("scrobble: cannot read the callback: {error}");
-            continue;
+        let mut reader = BufReader::new(&mut stream).take(REQUEST_LINE);
+        match tokio::time::timeout(REQUEST, reader.read_line(&mut line)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                log::warn!("scrobble: cannot read the callback: {error}");
+                continue;
+            }
+            Err(_) => continue,
         }
-        let found = parameter(&line, "token");
+        let found = is_callback(&line)
+            .then(|| parameter(&line, "token"))
+            .flatten();
         stream.write_all(PAGE.as_bytes()).await.ok();
         if let Some(token) = found {
             return Ok(token);
         }
     }
+}
+
+/// Whether the request `line` asks for [`PATH`].
+fn is_callback(line: &str) -> bool {
+    let target = line.split_whitespace().nth(1).unwrap_or_default();
+    target.split('?').next() == Some(PATH.as_str())
 }
 
 /// Signs the form the way the protocol asks, posts it and turns a refusal into an error. A refused
@@ -278,7 +323,7 @@ async fn post(endpoint: &str, secret: &str, mut form: Vec<(String, String)>) -> 
         .send()
         .await
         .context("cannot reach the scrobbling service")?
-        .json()
+        .json_within()
         .await
         .context("cannot read the scrobbling answer")?;
 
@@ -333,9 +378,29 @@ fn ignored(scrobbles: &serde_json::Value) -> u64 {
 mod tests {
     use super::*;
 
+    /// Any page in the browser can reach the port, and one that hands over a token of its own would
+    /// link the listener to somebody else's profile.
+    #[tokio::test]
+    async fn only_the_approval_page_can_hand_over_a_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let waiting = tokio::spawn(token(listener));
+        for (path, name) in [("/", "a"), ("/scrobble", "b"), (PATH.as_str(), "c")] {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let request = format!("GET {path}?token={name} HTTP/1.1\r\n\r\n");
+            stream.write_all(request.as_bytes()).await.unwrap();
+        }
+        assert_eq!(waiting.await.unwrap().unwrap(), "c");
+    }
+
     #[test]
     fn the_page_to_approve_on_carries_the_key_and_the_way_back() {
-        let back = "cb=http%3A%2F%2F127.0.0.1%3A8990%2Fscrobble";
+        let back = format!(
+            "cb=http%3A%2F%2F127.0.0.1%3A8990{}",
+            escape::component(&PATH)
+        );
         let own = |key: &str, secret: &str| Secret::Keys {
             key: key.into(),
             secret: secret.into(),

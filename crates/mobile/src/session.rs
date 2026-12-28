@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use anyhow::{Context as _, Result};
 use futures::future::{AbortHandle, Abortable, Aborted};
+use music::features::Profiles;
 use music::{
     Features, LyricsProvider, MusicApi, MusicProvider, PlaybackFactory, ProviderSession, Shape,
     SignIn, SignInFailure, SignInProblem, TrackId,
@@ -17,7 +18,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::connect::{self, Network};
 use crate::history::{self, History};
-use crate::models::{Copier, Kept};
+use crate::models::{AccountCard, Copier, Kept};
 use crate::player::Command;
 use crate::settings::Settings;
 use crate::{CoreError, NotSignedIn, Sonora};
@@ -167,6 +168,10 @@ pub struct Account {
     /// opened by a version of the app that did not write it down.
     #[serde(default)]
     pub profile: Option<String>,
+    /// The listener's own page, which `profile` reads. Nothing for a guest and for a service that keeps
+    /// no such pages. Written down like the name, so the way there does not come and go.
+    #[serde(default)]
+    pub page: Option<AccountCard>,
     /// False for a guest session, which browses and plays but has no library.
     pub authenticated: bool,
     /// Whether there is no session yet. The account is kept meanwhile and comes back by itself.
@@ -242,6 +247,20 @@ pub(crate) struct Signed {
     pub account: Account,
     /// Whose account it is, as others may see it. The name of the account may be that of a server.
     pub person: String,
+}
+
+/// The page of the account a session belongs to. `Account::name` may be that of a server, so it says
+/// itself whose it is.
+fn own_page(slug: &str, session: &ProviderSession) -> Option<AccountCard> {
+    if !session.authenticated || !session.features.has::<dyn Profiles>() {
+        return None;
+    }
+    Some(AccountCard {
+        provider: slug.to_owned(),
+        id: session.profile.page.clone()?,
+        name: session.profile.display_name.clone(),
+        cover: session.profile.avatar.clone(),
+    })
 }
 
 /// The tracks handed to the app, kept whole so a play request can name them by id alone.
@@ -528,6 +547,14 @@ impl Accounts {
         }
     }
 
+    /// Whether `signed` still is the session of the account `slug`. What an earlier one changed is no
+    /// business of whoever signed in since.
+    pub fn holds(&self, slug: &str, signed: &Arc<Signed>) -> bool {
+        held(&self.signed)
+            .get(slug)
+            .is_some_and(|held| Arc::ptr_eq(held, signed))
+    }
+
     /// The session of the account `slug`, or nothing when nobody is signed in to it. One that is
     /// out of reach is an error.
     pub fn member(&self, slug: &str) -> Result<Option<Arc<Signed>>> {
@@ -695,6 +722,7 @@ impl Accounts {
             name: label.unwrap_or_else(|| session.profile.display_name.clone()),
             avatar: session.profile.avatar.clone(),
             profile: Some(session.profile.id.clone()),
+            page: own_page(slug, &session),
             authenticated: session.authenticated,
             away: false,
             opening: false,

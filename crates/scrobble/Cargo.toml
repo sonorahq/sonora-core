@@ -8,6 +8,7 @@ license.workspace = true
 agent.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
+fastrand.workspace = true
 jiff.workspace = true
 log.workspace = true
 md-5.workspace = true

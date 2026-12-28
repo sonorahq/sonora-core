@@ -1,4 +1,5 @@
 mod add_album;
+mod artist_songs;
 mod follow_artist;
 mod playlist_cover;
 mod playlist_ownership;

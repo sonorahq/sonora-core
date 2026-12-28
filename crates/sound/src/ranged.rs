@@ -769,6 +769,8 @@ pub fn media(name: &str, fallback: impl FnOnce() -> reqwest::Client) -> reqwest:
     let built = reqwest::Client::builder()
         .connect_timeout(MEDIA_CONNECT)
         .read_timeout(MEDIA_STALL)
+        // the address of a stream is often signed, and a redirect must not carry it along
+        .referer(false)
         .build();
     built.unwrap_or_else(|error| {
         log::warn!("{name}: cannot build the media client, streaming through another: {error}");

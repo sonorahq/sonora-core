@@ -177,7 +177,7 @@ impl Snapshots {
         }
         let mut rows = kept.rows;
         for row in &mut rows {
-            row.covers(&mut |cover| self.covers.signed(slug, cover));
+            row.covers(&mut |cover| self.covers.restored(slug, cover));
         }
         Some((kept.shape, rows))
     }
@@ -547,6 +547,15 @@ impl Libraries {
             return Err(anyhow!("the favorites did not load"));
         }
         Ok(songs)
+    }
+
+    /// The favorite songs as far as they are known, or as the last launch kept them. It starts no
+    /// load, so a page that asks again on every change of the library cannot keep one going that fails.
+    pub async fn known_likes(&self, slug: &str, signed: &Arc<Signed>) -> Arc<Vec<Track>> {
+        let shelf = self.shelf(slug, Some(signed));
+        self.open_early(slug).await;
+        let rows = shelf.held();
+        rows.favorites().songs.clone()
     }
 
     /// Whether more favorite songs are on their way to a list that has `shown` of them. A list the
@@ -1106,27 +1115,23 @@ impl Libraries {
                 );
             }
             SavedKind::Artist => {
-                let row = match saved {
-                    true => {
-                        let artist = api.artist(id).await?;
-                        let id = ItemId::provider(id);
-                        Some(SavedArtist {
-                            id,
-                            name: artist.name,
-                            cover: artist.cover_large,
-                            added_at: at,
-                        })
-                    }
-                    false => None,
+                let artist = SavedArtist {
+                    id: ItemId::provider(id),
+                    ..SavedArtist::default()
                 };
-                let same = |artist: &SavedArtist| artist.id.as_str() == id;
-                self.save(
-                    &shelf,
-                    LibraryPart::Artists,
-                    |lists| &mut lists.artists,
-                    same,
-                    row,
-                );
+                let artist = match saved {
+                    true => {
+                        let read = api.artist(id).await?;
+                        SavedArtist {
+                            name: read.name,
+                            cover: read.cover_large,
+                            ..artist
+                        }
+                    }
+                    false => artist,
+                };
+                // The shelf from before the read, which is not the account's any more after a sign-out.
+                self.shelve_artist(&shelf, artist, saved);
             }
             SavedKind::Playlist => {
                 let row = match saved {
@@ -1146,7 +1151,37 @@ impl Libraries {
         Ok(())
     }
 
-    fn favorite_artist(&self, slug: &str, signed: &Arc<Signed>, id: &str) -> Option<SavedArtist> {
+    /// Puts an artist the provider just took as followed at the top of the favorites, or takes them out.
+    pub fn artist_followed(
+        self: &Arc<Self>,
+        slug: &str,
+        signed: &Arc<Signed>,
+        artist: SavedArtist,
+        followed: bool,
+    ) {
+        self.shelve_artist(&self.shelf(slug, Some(signed)), artist, followed);
+    }
+
+    fn shelve_artist(self: &Arc<Self>, shelf: &Arc<Shelf>, artist: SavedArtist, followed: bool) {
+        let id = artist.id.clone();
+        self.save(
+            shelf,
+            LibraryPart::Artists,
+            |lists| &mut lists.artists,
+            |known| known.id == id,
+            followed.then(|| SavedArtist {
+                added_at: Some(now()),
+                ..artist
+            }),
+        );
+    }
+
+    pub fn favorite_artist(
+        &self,
+        slug: &str,
+        signed: &Arc<Signed>,
+        id: &str,
+    ) -> Option<SavedArtist> {
         let shelf = self.shelf(slug, Some(signed));
         let artists = shelf.held().favorites().artists.clone();
         artists
@@ -1596,15 +1631,25 @@ impl Sonora {
         id: String,
         saved: bool,
     ) -> Result<(), CoreError> {
-        let (_, library, signed) = self.reader(&provider).await?;
-        let releases = self.pages.releases.clone();
+        let (accounts, library, signed) = self.reader(&provider).await?;
+        let (releases, profiles) = (self.pages.releases.clone(), self.pages.profiles.clone());
         self.run(async move {
             let api = &signed.api;
+            let _turn = match kind {
+                SavedKind::Artist => Some(profiles.turn().await),
+                SavedKind::Album | SavedKind::Playlist => None,
+            };
             match (kind, saved) {
                 (SavedKind::Album, _) => api.set_album_saved(&id, saved).await?,
                 (SavedKind::Artist, _) => api.set_artist_saved(&id, saved).await?,
                 (SavedKind::Playlist, true) => api.add_playlist_to_library(&id).await?,
                 (SavedKind::Playlist, false) => api.remove_playlist_from_library(&id).await?,
+            }
+            if !accounts.holds(&provider, &signed) {
+                return Ok(());
+            }
+            if kind == SavedKind::Artist {
+                profiles.artist_followed(&provider, &id, saved);
             }
             if let Err(error) = library.follow(&provider, &signed, kind, &id, saved).await {
                 // The change is made, and the next refresh lists it.

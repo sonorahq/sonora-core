@@ -468,6 +468,30 @@ async fn a_changed_queue_empties_the_line() {
     assert_eq!(table.paper.read(), ["line nothing"]);
 }
 
+#[tokio::test]
+async fn a_song_taken_out_of_line_too_late_is_silenced() {
+    let mut table = Table::lined(199.);
+    table.player.unline();
+    table.paper.read();
+    assert!(table.said(2, Playing, 0.2).is_none());
+    assert_eq!(table.paper.read(), ["pause"]);
+    assert_eq!(
+        table.events(),
+        [PlaybackEvent::Ended {
+            id: Some(song("1"))
+        }]
+    );
+    assert!(table.said(2, Paused, 0.3).is_none());
+    table.player.pause();
+    assert_eq!(table.paper.read(), ["Paused"]);
+
+    let table = Table::lined(60.);
+    table.player.unline();
+    table.paper.read();
+    assert!(matches!(table.said(2, Playing, 0.2), Some(Command::Next)));
+    assert_eq!(table.paper.read(), ["pause"]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_silent_start_goes_to_the_page() {
     let table = Table::new();

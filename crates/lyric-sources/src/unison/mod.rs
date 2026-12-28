@@ -5,7 +5,10 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use lyrics::{lrc, ttml};
-use music::{Lyrics, LyricsAttribution, LyricsHit, LyricsProvider, LyricsQuery, LyricsSubmitter};
+use music::answer::Bounded as _;
+use music::{
+    Isrc, Lyrics, LyricsAttribution, LyricsHit, LyricsProvider, LyricsQuery, LyricsSubmitter,
+};
 
 const SOURCE: &str = lyrics::UNISON;
 const LOOKUP: &str = "https://unison.betterlyrics.org/lyrics";
@@ -57,16 +60,18 @@ impl Unison {
             anyhow::bail!("unison answered with status {status}");
         }
         let found: Found = response
-            .json()
+            .json_within()
             .await
             .context("cannot read the unison response")?;
-        Ok(found.data.map_or(Reply::Missing, Reply::Found))
+        Ok(found
+            .data
+            .map_or(Reply::Missing, |answer| Reply::Found(Box::new(answer))))
     }
 }
 
 /// What one lookup came back with.
 enum Reply {
-    Found(Answer),
+    Found(Box<Answer>),
     Missing,
     /// BiniLink is still linking a provider id, or is down, so only title and artist can answer
     /// for now.
@@ -89,6 +94,7 @@ struct Answer {
     #[serde(default)]
     artist: String,
     album: Option<String>,
+    isrc: Option<String>,
     #[serde(default)]
     lyrics: String,
     #[serde(default)]
@@ -117,6 +123,10 @@ impl LyricsProvider for Unison {
         ];
         if !query.duration.is_zero() {
             named.push(("duration", duration.as_str()));
+        }
+        // Unison looks the code up first and goes by the names when it holds no such recording.
+        if let Some(isrc) = &query.isrc {
+            named.push(("isrc", isrc.as_str()));
         }
         let ids = ids(query);
         let video = ids.iter().any(|(param, _)| *param == "v");
@@ -180,6 +190,7 @@ impl Answer {
             artist: self.artist,
             album: self.album.filter(|album| !album.is_empty()),
             duration: None,
+            isrc: self.isrc.as_deref().and_then(Isrc::read),
             writers,
             attribution,
         })

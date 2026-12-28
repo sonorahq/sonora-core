@@ -201,7 +201,7 @@ fn hearted_by(toolbar: &Value) -> Contributor {
 
 /// A count as YouTube shortens it, such as "16", "8.1K" or "1.2M". It is as rough as what was
 /// shown, which is all anyone sees of it.
-fn count(shown: &str) -> Option<u64> {
+pub(crate) fn count(shown: &str) -> Option<u64> {
     let shown = shown.trim();
     let (number, scale) = match shown.chars().last()? {
         'K' => (&shown[..shown.len() - 1], 1_000.),
