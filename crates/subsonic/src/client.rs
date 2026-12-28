@@ -292,7 +292,8 @@ impl SubsonicClient {
         let server = server.trim_end_matches('/').to_owned();
         let client = Client::new(&server, Auth::token(&username, password.clone()))
             .context("cannot parse the subsonic server address")?
-            .with_client_name(CLIENT_NAME);
+            .with_client_name(CLIENT_NAME)
+            .with_http_client(unreferred());
         let signed = format!(
             "u={}&t={}&s={}&v={API_VERSION}&c={CLIENT_NAME}&f=json",
             escape::component(&username),
@@ -542,7 +543,7 @@ impl SubsonicClient {
     /// Signs in to Navidrome's own API and answers the token its requests carry and whose it is.
     async fn navidrome_login(&self) -> Result<(String, NavidromeAccount)> {
         let answer: serde_json::Value = self
-            .http
+            .native
             .post(format!("{}/auth/login", self.server))
             .json(&serde_json::json!({
                 "username": self.username,
@@ -901,7 +902,7 @@ impl SubsonicClient {
             form.push_str(&escape::component(song));
         }
         let answer: serde_json::Value = self
-            .http
+            .native
             .post(format!("{}/rest/createPlaylist", self.server))
             .header(
                 reqwest::header::CONTENT_TYPE,
@@ -2921,6 +2922,67 @@ mod tests {
         rustls::crypto::ring::default_provider()
             .install_default()
             .ok();
+    }
+
+    /// Reads one request whole, head and body, and answers it with `answer`.
+    async fn exchange(listener: &TcpListener, answer: &str) -> String {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while let Ok(Ok(read)) =
+            tokio::time::timeout(Duration::from_millis(200), socket.read(&mut chunk)).await
+            && read > 0
+        {
+            request.extend_from_slice(&chunk[..read]);
+        }
+        socket.write_all(answer.as_bytes()).await.ok();
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
+    /// A server that sends its callers to another host gives that host neither the password nor
+    /// the signed address the call was made with.
+    #[tokio::test]
+    async fn a_redirect_elsewhere_carries_no_sign_in() {
+        crypto();
+        let home = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let elsewhere = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = SubsonicClient::new(
+            format!("http://{}", home.local_addr().unwrap()),
+            "ada".to_owned(),
+            "hunter2".to_owned(),
+            &Signature::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let port = elsewhere.local_addr().unwrap().port();
+        let away = format!(
+            "HTTP/1.1 307 X\r\nlocation: http://localhost:{port}/\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        );
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let kept = received.clone();
+        let servers = tokio::spawn(async move {
+            tokio::join!(
+                async {
+                    loop {
+                        exchange(&home, &away).await;
+                    }
+                },
+                async {
+                    loop {
+                        let request = exchange(&elsewhere, "HTTP/1.1 404 X\r\n\r\n").await;
+                        kept.lock().unwrap().push(request);
+                    }
+                }
+            )
+        });
+
+        client.music_folders().await.unwrap_err();
+        client.navidrome_login().await.unwrap_err();
+        servers.abort();
+
+        let received = received.lock().unwrap().join("\n");
+        assert!(!received.contains("u=ada"), "{received}");
+        assert!(!received.contains("hunter2"), "{received}");
     }
 
     fn seen(ids: &[&str]) -> Vec<String> {

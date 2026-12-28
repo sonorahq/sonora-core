@@ -110,6 +110,7 @@ impl PlexClient {
             .context("cannot build the plex http client")?;
         let tv = reqwest::Client::builder()
             .https_only(true)
+            .redirect(music::link::same_host())
             .build()
             .context("cannot build the plex.tv http client")?;
         Ok(Self {

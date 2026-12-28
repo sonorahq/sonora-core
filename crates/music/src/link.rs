@@ -124,12 +124,11 @@ fn follow_address(mut url: Url) -> Option<Url> {
     Some(url)
 }
 
-/// Follows a redirect only while it stays on the host first asked, for a client whose requests carry
-/// credentials reqwest does not know to leave out.
+/// Follows a redirect only while it stays on the host first asked and never from https back to http,
+/// for a client whose requests carry credentials reqwest does not know to leave out.
 pub fn same_host() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
-        let asked = attempt.previous().first().and_then(Url::host_str);
-        if attempt.url().host_str() != asked {
+        if !stays(attempt.previous(), attempt.url()) {
             attempt.error("redirect leaves the server")
         } else if attempt.previous().len() > REDIRECTS {
             attempt.error("too many redirects")
@@ -137,6 +136,13 @@ pub fn same_host() -> reqwest::redirect::Policy {
             attempt.follow()
         }
     })
+}
+
+/// Whether `next` is on the host of the first address in `asked` and no less private than the last.
+fn stays(asked: &[Url], next: &Url) -> bool {
+    let home = asked.first().and_then(Url::host_str) == next.host_str();
+    let private = asked.last().is_some_and(|last| last.scheme() == "https");
+    home && (!private || next.scheme() == "https")
 }
 
 /// Follows a redirect only to another https address and only within `REDIRECTS` hops.
@@ -147,5 +153,21 @@ fn https_only(attempt: reqwest::redirect::Attempt) -> reqwest::redirect::Action 
         attempt.error("too many redirects")
     } else {
         attempt.follow()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_redirect_stays_on_the_host_and_on_https() {
+        let to = |asked: &str, next: &str| {
+            stays(&[Url::parse(asked).unwrap()], &Url::parse(next).unwrap())
+        };
+        assert!(to("https://nas.lan/rest", "https://nas.lan/music/rest"));
+        assert!(to("http://nas.lan/rest", "https://nas.lan/rest"));
+        assert!(!to("https://nas.lan/rest", "http://nas.lan/rest"));
+        assert!(!to("https://nas.lan/rest", "https://nas.example/rest"));
     }
 }
