@@ -287,9 +287,19 @@ impl Worker {
         }
     }
 
+    /// The device that has playback, empty while none does. Spotify sends this app no cluster after
+    /// another device handed playback over to it, so the last one still names that device while this
+    /// app plays.
+    fn holder(&self) -> &str {
+        match self.active_since {
+            Some(_) => self.session.device_id(),
+            None => self.playback.device(),
+        }
+    }
+
     /// Moves playback between Sonora and another Connect device.
     async fn transfer(&mut self, to: String) {
-        if self.playback.device() == to {
+        if self.holder() == to {
             return;
         }
         let mine = self.session.device_id().to_owned();
@@ -301,17 +311,11 @@ impl Worker {
         if self.mode != Mode::Publish && (to == mine || self.playback.device().is_empty()) {
             return;
         }
-        let active_here = self.active_since.is_some();
         let inbound = to == mine;
-        if inbound && active_here {
-            return;
-        }
-        let from = if inbound || active_here {
-            mine.clone()
-        } else if self.playback.device().is_empty() {
-            to.clone()
-        } else {
-            self.playback.device().to_owned()
+        let from = match self.holder() {
+            _ if inbound => mine.clone(),
+            "" => to.clone(),
+            holder => holder.to_owned(),
         };
         // The target starts from the last published state.
         let blocked = self
@@ -2232,6 +2236,32 @@ fn collection_changes(update: CollectionUpdate) -> impl Iterator<Item = Event> {
 mod tests {
     use super::*;
     use spotiffi::proto::connect_state::ContextPage;
+
+    /// A worker on a made-up sign-in, which never reaches Spotify.
+    fn worker() -> Worker {
+        let path = std::env::temp_dir().join(format!("sonora-connect-{}", play_id()));
+        let grant = serde_json::json!({
+            "client_id": "client",
+            "username": "listener",
+            "refresh_token": "token",
+        });
+        std::fs::write(&path, grant.to_string()).unwrap();
+        let oauth = spotiffi::auth::OAuth::restore(path.clone(), "client")
+            .unwrap()
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        let (out, _) = tokio::sync::mpsc::unbounded_channel();
+        Worker::new(Session::new(oauth, "here".to_owned()), out)
+    }
+
+    #[test]
+    fn playback_taken_over_is_held_here_though_the_last_cluster_names_the_other_device() {
+        let mut worker = worker();
+        worker.playback.cluster.active_device_id = "there".to_owned();
+        assert_eq!(worker.holder(), "there");
+        worker.active_since = Some(SystemTime::now());
+        assert_eq!(worker.holder(), "here");
+    }
 
     #[test]
     fn remote_queue_resolves_an_occurrence_before_the_last_page() {
