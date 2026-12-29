@@ -41,6 +41,9 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 /// How many frames the decoder hands over at a time. Small enough that a skip is heard at once,
 /// large enough that the queue is not rebuilt for every few samples.
 const CHUNK: usize = 4096;
+/// How long a track waits for the output to reopen at its rate before it plays at the old one. A
+/// device held on macOS is looked at every half a second, and the others reopen at once.
+const REOPEN_WAIT: Duration = Duration::from_secs(1);
 /// The level normalisation brings every track to, in LUFS. Spotify and YouTube both play at
 /// about this level, so a track sounds as loud here whichever service it came from.
 const TARGET_LUFS: f32 = -14.0;
@@ -1301,6 +1304,9 @@ struct Join<F: Fetch> {
     loaded: F::Loaded,
     next: Option<(TrackId, Option<Duration>)>,
     at: u64,
+    /// Where the ended track's own sound stops, when the output reopens at another rate for the
+    /// next one. Silence fills the rest up to `at`, and the next track is written only after that.
+    apart: Option<u64>,
 }
 
 /// Decodes and writes until told otherwise. Every wait here is on the queue draining or on a
@@ -1340,6 +1346,9 @@ fn audio_loop<F: Fetch>(
     // whether the track being heard followed from the queue and no load has asked for it yet
     let mut unclaimed = false;
     let mut reported_at = Instant::now();
+    // Until when nothing is written while the output reopens at a new rate, which ends this engine
+    // and has a new one load the track where it stood.
+    let mut reopens_by: Option<Instant> = None;
     // The job found behind a run of seeks, which goes next.
     let mut stashed: Option<Job<F>> = None;
 
@@ -1347,7 +1356,9 @@ fn audio_loop<F: Fetch>(
         // anything but decoding means waiting for work rather than spinning: no
         // track, a paused one, or a full queue. A restored track sits paused
         // with an empty queue, which the old condition mistook for decoding.
-        let idle = current.is_none() || !playing || paced.full();
+        let apart = joining.as_ref().is_some_and(|join| join.apart.is_some())
+            || reopens_by.is_some_and(|by| Instant::now() < by);
+        let idle = current.is_none() || !playing || apart || paced.full();
         let job = match (stashed.take(), idle) {
             (Some(job), _) => Some(job),
             (None, false) => match jobs.try_recv() {
@@ -1391,8 +1402,10 @@ fn audio_loop<F: Fetch>(
             unclaimed = next.is_some();
             match next {
                 Some((id, duration)) => {
-                    if let Some(following) = &current {
-                        paced.follow_rate(following.rate);
+                    if let Some(following) = &current
+                        && paced.follow_rate(following.rate)
+                    {
+                        reopens_by = Some(Instant::now() + REOPEN_WAIT);
                     }
                     announce_length(&events, &id, duration);
                     events
@@ -1437,9 +1450,10 @@ fn audio_loop<F: Fetch>(
                     written = 0;
                     current = Playing::open(fetch.as_ref(), &id, loaded, at, 0, normalise, &events);
                     heard.set(current.as_ref().map(|held| held.mark(paced.rate())));
-                    if let Some(held) = &current {
-                        paced.follow_rate(held.rate);
-                    }
+                    reopens_by = current
+                        .as_ref()
+                        .is_some_and(|held| paced.follow_rate(held.rate))
+                        .then(|| Instant::now() + REOPEN_WAIT);
                     playing = start && current.is_some();
                     match playing {
                         true if paced.play().is_err() => return,
@@ -1479,8 +1493,10 @@ fn audio_loop<F: Fetch>(
                             normalise,
                             &events,
                         );
-                        if current.is_some() {
+                        if let Some(following) = &mut current {
                             join.next = Some((id, duration));
+                            join.apart = line_up(&mut paced, following, &mut written);
+                            join.at = following.offset;
                         }
                     }
                     _ => queued = Some((id, loaded)),
@@ -1491,7 +1507,8 @@ fn audio_loop<F: Fetch>(
                         && join.next.take().is_some()
                     {
                         current = None;
-                        join.at = paced.cut(join.at);
+                        let end = join.apart.take().unwrap_or(join.at);
+                        join.at = paced.cut(end.max(cue.played()));
                         written = join.at;
                     } else if std::mem::take(&mut unclaimed) {
                         // Kept, since the load that answers the end may still name it.
@@ -1505,6 +1522,7 @@ fn audio_loop<F: Fetch>(
                     joining = None;
                     heard.set(None);
                     written = 0;
+                    reopens_by = None;
                     playing = false;
                     paced.pause();
                 }
@@ -1658,14 +1676,14 @@ fn audio_loop<F: Fetch>(
             // carries on across the join, as one signal at the same format or a new span at
             // another, and says where it lands. With nothing to follow, what it holds is let out
             // so the end is heard.
-            let at = match &mut current {
+            let (at, apart) = match &mut current {
                 Some(following) => {
-                    following.offset = written + paced.held_back() as u64;
-                    following.offset
+                    let apart = line_up(&mut paced, following, &mut written);
+                    (following.offset, apart)
                 }
                 None => {
                     written += paced.flush() as u64;
-                    written
+                    (written, None)
                 }
             };
             // both events wait for the queue to reach here, so the join lands on the sample
@@ -1674,6 +1692,7 @@ fn audio_loop<F: Fetch>(
                 loaded,
                 next,
                 at,
+                apart,
             });
             continue;
         };
@@ -1686,6 +1705,24 @@ fn audio_loop<F: Fetch>(
             Err(_) => return,
         }
     }
+}
+
+/// Places `following` behind everything written so far. When the output reopens at another rate for
+/// it, the track before it is played out in full first, so the reopening falls between the two, and
+/// this returns where that track's own sound stops.
+fn line_up<F: Fetch>(
+    paced: &mut Paced,
+    following: &mut Playing<F>,
+    written: &mut u64,
+) -> Option<u64> {
+    let apart = paced.moves_rate(following.rate).then(|| {
+        *written += paced.flush() as u64;
+        let end = *written;
+        *written += paced.play_out() as u64;
+        end
+    });
+    following.offset = *written + paced.held_back() as u64;
+    apart
 }
 
 /// How long an idle audio thread waits for a job, or `None` to wait however long the next one

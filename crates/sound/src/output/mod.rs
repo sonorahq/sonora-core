@@ -286,9 +286,9 @@ struct DeviceSelection {
     chosen: Option<String>,
     /// The rate to open a device at when it offers it, or `None` for the rate it runs at.
     rate: Option<u32>,
-    /// Whether a direct device follows the rate of each track.
+    /// Whether a device `can_match_rate` names follows the rate of each track.
     match_rate: bool,
-    /// The rate the playing track asked the direct device for, or `None` before one has.
+    /// The rate the playing track asked the device for, or `None` before one has.
     track_rate: Option<u32>,
     /// The buffer to ask a device for, in frames, or `None` for `BUFFER_FRAMES` scaled to the
     /// device's rate.
@@ -425,8 +425,7 @@ pub struct DeviceInfo {
     pub rates: Vec<u32>,
 
     /// Whether the device is opened directly: a sound card's own device on Linux, a device Sonora
-    /// holds on macOS, or one open exclusively on Windows. Only such a device is switched to the
-    /// rate of each track.
+    /// holds on macOS, or one open exclusively on Windows.
     pub direct: bool,
 
     /// The buffers `choose_buffer` can open the device with, in frames, lowest first, `buffer`
@@ -952,6 +951,13 @@ impl Sample {
     }
 }
 
+impl DeviceInfo {
+    /// Whether the stream can run at the rate of each track, as [`can_match_rate`] says of an id.
+    pub fn can_match_rate(&self) -> bool {
+        self.direct || served(&self.id)
+    }
+}
+
 impl Sink {
     /// The port that plays, or `None` when the sink has no ports.
     pub fn port(&self) -> Option<&Port> {
@@ -1086,6 +1092,11 @@ impl Output {
     /// The rate the device runs at, which every packet is resampled to before it is heard.
     pub fn rate(&self) -> u32 {
         self.device.info.format.rate
+    }
+
+    /// How many frames the device may still hold after the player has handed them over.
+    pub fn held(&self) -> u32 {
+        self.device.info.buffer * DRAIN_BUFFERS
     }
 
     pub fn set_volume(&self, gain: f32) {
@@ -1283,15 +1294,23 @@ pub fn route(id: &str) -> Option<Route> {
 }
 
 /// Whether this system can switch a device to the rate of each track, which is where the rate a
-/// stream opens at reaches the hardware: Linux, macOS, and Windows in exclusive mode. A sound
-/// server and Windows in shared mode set the rate themselves.
+/// stream opens at can reach the hardware: Linux, macOS, and Windows in exclusive mode. Windows in
+/// shared mode sets the rate itself.
 pub const fn match_rate_supported() -> bool {
     cfg!(any(target_os = "linux", target_os = "macos", windows))
 }
 
-/// Turns following each track's sample rate on or off. While it is on and a direct output plays,
-/// the device runs at the rate each track was made at, or the nearest it offers. A shared output
-/// is never switched, since the rate is every other app's too.
+/// Whether a stream on the device with `id` can run at the rate of each track. Every direct device
+/// can, and so can a sound server's sink, since the stream's rate there is Sonora's own and the
+/// server decides whether the sink follows it. A shared device on macOS and Windows cannot, as its
+/// rate is every other app's too.
+pub fn can_match_rate(id: &str) -> bool {
+    is_direct(id) || served(id)
+}
+
+/// Turns following each track's sample rate on or off. While it is on and the output playing is one
+/// `can_match_rate` names, its stream runs at the rate each track was made at, or the nearest it
+/// offers.
 pub fn choose_match_rate(on: bool) {
     {
         let mut selection = DeviceSelection::lock();
@@ -1558,33 +1577,39 @@ fn wait_until_released(id: &str) {
     }
 }
 
-/// The stream on a direct device, if one is open, as `Device::info` reads it now.
-fn active_direct() -> Option<DeviceInfo> {
+/// The rate the open stream runs at and the one a track made at `track` Hz plays best at on it, or
+/// `None` when following the track's rate is off, no stream is open or its device cannot follow.
+fn followed_rate(track: u32) -> Option<(u32, u32)> {
+    if !DeviceSelection::lock().match_rate {
+        return None;
+    }
     let open = ACTIVE_DEVICE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .upgrade()?;
-    Some(open.info()).filter(|info| info.direct)
+    let info = open.info();
+    if !info.can_match_rate() {
+        return None;
+    }
+    Some((info.format.rate, output_hog::pick_rate(track, &info.rates)?))
 }
 
-/// Runs the direct device at the rate a track made at `track` Hz plays best at, when following
-/// the track's rate is on. The stream on it reopens at the new rate. A device that refuses leaves
-/// everything as it was, so the track is resampled to the rate it runs at.
-pub(crate) fn follow_track_rate(track: u32) {
-    let Some(open) = active_direct() else {
-        return;
+/// Whether `follow_track_rate` would move the open stream to another rate for a track made at
+/// `track` Hz.
+pub(crate) fn track_moves_rate(track: u32) -> bool {
+    followed_rate(track).is_some_and(|(open, wanted)| open != wanted)
+}
+
+/// Runs the device at the rate a track made at `track` Hz plays best at, when following the
+/// track's rate is on, and returns whether the stream on it reopens at a new rate for that. A
+/// device that refuses leaves everything as it was, so the track is resampled to the rate it runs
+/// at.
+pub(crate) fn follow_track_rate(track: u32) -> bool {
+    let Some((_, wanted)) = followed_rate(track) else {
+        return false;
     };
-    {
-        let mut selection = DeviceSelection::lock();
-        if !selection.match_rate {
-            return;
-        }
-        let Some(wanted) = output_hog::pick_rate(track, &open.rates) else {
-            return;
-        };
-        selection.track_rate = Some(wanted);
-    }
-    reopen_at_wanted();
+    DeviceSelection::lock().track_rate = Some(wanted);
+    reopen_at_wanted()
 }
 
 /// Opens devices at `rate` from now on where they offer it, or at the rate they run at when
@@ -1597,8 +1622,9 @@ pub fn choose_rate(rate: Option<u32>) {
 /// Has the stream on the device run at the rate now wanted: the track's while following tracks,
 /// otherwise the one chosen in settings. A device Sonora holds is set to it, and its stream
 /// follows once the device has. Any other is reopened at it, where it offers it. With no rate
-/// wanted a held device goes back to the rate it had before it was taken.
-fn reopen_at_wanted() {
+/// wanted a held device goes back to the rate it had before it was taken. Returns whether the
+/// stream reopens for the rate wanted.
+fn reopen_at_wanted() -> bool {
     let open = ACTIVE_DEVICE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -1606,10 +1632,13 @@ fn reopen_at_wanted() {
     let wanted = DeviceSelection::lock().wanted_rate();
     let mut hold = Hold::lock();
     if let Some(hog) = hold.hog.as_mut() {
+        let mut switched = false;
         let failure = match wanted {
             Some(wanted) if hog.rate() != Some(wanted) && hog.rates().contains(&wanted) => {
                 log::info!("output: running {} at {wanted} Hz", hog.id());
-                hog.set_rate(wanted).err()
+                let failure = hog.set_rate(wanted).err();
+                switched = failure.is_none();
+                failure
             }
             Some(_) => None,
             None => hog.restore().err(),
@@ -1624,7 +1653,7 @@ fn reopen_at_wanted() {
         if changed {
             announce_device_changes();
         }
-        return;
+        return switched;
     }
     drop(hold);
     // an exclusive stream goes back to the device's own rate once no other is wanted
@@ -1636,7 +1665,9 @@ fn reopen_at_wanted() {
     {
         log::info!("output: reopening {} at {rate} Hz", open.info.id);
         open.retire();
+        return true;
     }
+    false
 }
 
 /// Asks devices for a buffer of `frames` from now on, as far as they allow it, or for
@@ -1821,6 +1852,18 @@ pub fn upgrade_output_key(key: &str) -> Option<String> {
 #[cfg(not(target_os = "linux"))]
 pub fn upgrade_output_key(_key: &str) -> Option<String> {
     None
+}
+
+/// Whether the device with cpal id `id` is a sound server's sink.
+#[cfg(target_os = "linux")]
+fn served(id: &str) -> bool {
+    output_host::served_id(id)
+}
+
+/// Whether the device with cpal id `id` is a sound server's sink. There is no sound server here.
+#[cfg(not(target_os = "linux"))]
+fn served(_id: &str) -> bool {
+    false
 }
 
 /// What the sound server says of the sink behind the device `id`, or `None` for any other device.
@@ -2150,7 +2193,7 @@ fn is_busy(error: &anyhow::Error) -> bool {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::{Route, route};
+    use super::{Route, can_match_rate, route};
 
     #[test]
     fn only_a_sound_server_sink_routes_on_linux() {
@@ -2161,5 +2204,12 @@ mod tests {
         assert_eq!(route("alsa:hw:CARD=PCH,DEV=0"), None);
         assert_eq!(route("alsa:default"), None);
         assert_eq!(route("not a device"), None);
+    }
+
+    #[test]
+    fn a_sink_and_a_sound_card_follow_the_tracks_rate() {
+        assert!(can_match_rate("pulseaudio:easyeffects_sink"));
+        assert!(can_match_rate("alsa:hw:CARD=PCH,DEV=0"));
+        assert!(!can_match_rate("alsa:default"));
     }
 }

@@ -498,11 +498,25 @@ impl Paced {
         self.output.rate()
     }
 
-    /// Has a direct output run at the rate a track made at `rate` Hz plays best at, as the track
-    /// starts being heard, when following each track's rate is on. Every packet is resampled to
-    /// the device's rate either way, so a device that refuses, or a shared one, changes nothing.
-    pub fn follow_rate(&self, rate: u32) {
-        output::follow_track_rate(rate);
+    /// Whether `follow_rate` would reopen the output for a track made at `rate` Hz.
+    pub fn moves_rate(&self, rate: u32) -> bool {
+        output::track_moves_rate(rate)
+    }
+
+    /// Queues enough silence to play out what the device buffers, so once the queue has been heard
+    /// the output can close without cutting the sound off. Call it after `flush`. Returns how many
+    /// samples it added.
+    pub fn play_out(&mut self) -> usize {
+        let silence = vec![0.; self.output.held() as usize * 2];
+        packet(silence, 2, self.rate()).map_or(0, |silence| self.queue.write(silence))
+    }
+
+    /// Has the output run at the rate a track made at `rate` Hz plays best at, when following each
+    /// track's rate is on, and returns whether it reopens for that. Call it before anything of the
+    /// track is written. Every packet is resampled to the device's rate either way, so a device
+    /// that refuses, or one that cannot follow, changes nothing.
+    pub fn follow_rate(&self, rate: u32) -> bool {
+        output::follow_track_rate(rate)
     }
 
     /// The short wait between looks at the queue, for a writer that has to see the moment a
