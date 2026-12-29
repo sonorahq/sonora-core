@@ -13,8 +13,9 @@ use music::features::{
 };
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Comment,
-    Contributor, Feed, Genre, GenreDetail, HomeFeed, ItemId, MediaKind, MusicApi, Pages, Playlist,
-    PlaylistDetail, RadioSeed, SavedArtist, SkipSegment, Track, TrackId, UserProfile, escape,
+    Contributor, Feed, Found, Genre, GenreDetail, HomeFeed, ItemId, MediaKind, MusicApi, Pages,
+    Playlist, PlaylistDetail, RadioSeed, SavedArtist, SearchPart, SkipSegment, Track, TrackId,
+    UserProfile, escape,
 };
 use tokio::task::JoinSet;
 use ytmusic::YtMusic;
@@ -796,6 +797,31 @@ impl MusicApi for YouTubeClient {
             .into_iter()
             .map(|playlist| wire::playlist(playlist, false, false))
             .collect())
+    }
+
+    async fn search_all(&self, query: &str) -> Found {
+        // nobody listens for the kinds as they land
+        let (preview, _) = tokio::sync::mpsc::channel(1);
+        self.search_with_preview(query, preview).await
+    }
+
+    /// The four searches with their rows in the order of a fifth, unfiltered one, which knows
+    /// whether a name means the artist or a song.
+    async fn search_with_preview(
+        &self,
+        query: &str,
+        preview: tokio::sync::mpsc::Sender<SearchPart>,
+    ) -> Found {
+        let kinds = Found::streamed(
+            self.search(query),
+            self.search_albums(query),
+            self.search_playlists(query),
+            self.search_artists(query),
+            &preview,
+        );
+        let (mut found, order) = tokio::join!(kinds, search::order(&self.api, query));
+        found.mixed = order.map(|order| search::placed(&found, &order));
+        found
     }
 
     async fn home(&self) -> Result<HomeFeed> {
