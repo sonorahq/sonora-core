@@ -92,9 +92,10 @@ const RELEASE_POLL: Duration = Duration::from_millis(20);
 /// double-buffers and the sound server adds a quantum on top, so this covers both.
 const DRAIN_BUFFERS: u32 = 4;
 
-/// How long a stream that plays through AVFoundation takes at most to play out what it holds.
-/// cpal keeps the device's latency plus a margin queued and grows that after underruns, up to a
-/// second.
+/// How long a stream that plays through AVFoundation takes at most to hand the device what it
+/// holds. cpal keeps a margin queued on top of the device's latency and grows that after
+/// underruns, up to a second. What the device has taken plays on after a pause, which matters for
+/// AirPlay with its two seconds of latency.
 const SPATIAL_DRAIN: Duration = Duration::from_secs(1);
 
 /// The device stream every output in the process mixes into.
