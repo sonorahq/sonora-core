@@ -12,8 +12,9 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use archive::history::Store;
+use music::answer::Bounded as _;
 use music::cover::signed::blank;
-use music::{ArtistRef, ItemId, Track, TrackId, credentials, picture, tls};
+use music::{ArtistRef, ItemId, Track, TrackId, credentials, link, picture, tls};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use wire::{AskCode, Enter, Entered, Synced};
@@ -148,7 +149,7 @@ pub async fn enter_as(server: &str, email: &str, code: &str, device: &str) -> Re
         _ => None,
     })
     .await?
-    .json()
+    .json_within()
     .await
     .context("cannot read the sign-in")?;
     Ok(Member {
@@ -280,9 +281,11 @@ async fn playing(member: &Member, playing: &Playing) -> Result<()> {
 }
 
 /// Hands the changes made here to the account and takes in the ones made elsewhere, until both sides
-/// hold the same. Returns whether the history here changed.
+/// hold the same. Returns whether the history here changed. It stops once another account was signed in
+/// to, whose history is not for `member`.
 pub async fn sync(member: &Member, store: &Store) -> Result<bool> {
     let mut changed = false;
+    let mut visit = None;
     loop {
         let reader = store.clone();
         let sent = tokio::task::spawn_blocking(move || reader.outgoing())
@@ -291,13 +294,20 @@ pub async fn sync(member: &Member, store: &Store) -> Result<bool> {
         let Some(sent) = sent else {
             return Ok(changed);
         };
+        if *visit.get_or_insert(sent.visit) != sent.visit {
+            // what the log holds from here on is for the account signed in to since
+            return Ok(changed);
+        }
         let answer: Synced = signed(member, Method::POST, "/api/sync", |request| {
             request.json(&sent.asked)
         })
         .await?
-        .json()
+        .json_within()
         .await
         .context("cannot read what the account holds")?;
+        if answer.more && !sent.more && answer.seq <= sent.asked.since {
+            bail!("the account promises more and tells nothing new");
+        }
         let more = sent.more || answer.more;
         let writer = store.clone();
         changed |= tokio::task::spawn_blocking(move || writer.take_in(&sent, &answer))
@@ -348,6 +358,8 @@ fn http() -> &'static reqwest::Client {
     HTTP.get_or_init(|| {
         tls::preconfigure(reqwest::Client::builder())
             .timeout(PATIENCE)
+            // a code or the history sent on elsewhere would reach a server nobody signed in to
+            .redirect(link::same_host())
             .build()
             .unwrap_or_default()
     })
@@ -359,6 +371,14 @@ fn file() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use music::cover::signed::Covers;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+
     use super::*;
 
     #[test]
@@ -407,5 +427,62 @@ mod tests {
             assert!(track.id.is_some() && track.playable);
         }
         assert_eq!(told("7", "").duration, music::LONGEST_TRACK);
+    }
+
+    /// Answers every request on a port of its own with `answer` and counts them.
+    async fn server(answer: String) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                if stream.read(&mut [0; 4096]).await.unwrap_or_default() == 0 {
+                    continue;
+                }
+                stream.write_all(answer.as_bytes()).await.ok();
+                stream.shutdown().await.ok();
+            }
+        });
+        (address, asked)
+    }
+
+    fn member(server: String) -> Member {
+        Member {
+            server,
+            token: "token".into(),
+            name: "ada".into(),
+            email: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_code_is_never_sent_on_to_another_host() {
+        let (elsewhere, asked) = server("HTTP/1.1 500 No\r\n\r\n".into()).await;
+        let elsewhere = elsewhere.replace("127.0.0.1", "localhost");
+        let (home, _) = server(format!(
+            "HTTP/1.1 307 Moved\r\nLocation: {elsewhere}/\r\nContent-Length: 0\r\n\r\n"
+        ))
+        .await;
+        assert!(enter_as(&home, "ada@a.example", "1", "desk").await.is_err());
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_always_promises_more_is_left() {
+        let folder = tempfile::tempdir().unwrap();
+        let database = storage::Database::at(folder.path().join("state.sqlite"));
+        let store = Store::new(database, Arc::new(Covers::in_memory()));
+        store.join().unwrap();
+        let body = r#"{"seq":0,"more":true,"history":{}}"#;
+        let (home, asked) = server(format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        let synced = timeout(Duration::from_secs(5), sync(&member(home), &store)).await;
+        assert!(synced.expect("the sync ends").is_err());
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 }
