@@ -1292,11 +1292,19 @@ pub enum Unplayable {
     /// The provider licenses the track only to apps Widevine has verified. See
     /// [`UnverifiedHost`].
     Unverified,
+    /// The account is not allowed explicit songs and this is one. `settings` is the provider's
+    /// page where that is set. See [`ExplicitBlocked`].
+    ExplicitBlocked { settings: &'static str },
 }
 
 impl Unplayable {
     /// Reads the reason out of a failed load.
     pub fn of(error: &anyhow::Error) -> Self {
+        if let Some(blocked) = error.downcast_ref::<ExplicitBlocked>() {
+            return Self::ExplicitBlocked {
+                settings: blocked.settings,
+            };
+        }
         match error.is::<UnverifiedHost>() {
             true => Self::Unverified,
             false if trouble::timed_out(&format!("{error:#}")) => Self::TimedOut,
@@ -1318,6 +1326,21 @@ impl std::fmt::Display for UnverifiedHost {
 }
 
 impl std::error::Error for UnverifiedHost {}
+
+/// A provider refusing an explicit song because the account's content restrictions allow only clean
+/// ones. Its other songs still play. `settings` is the provider's page where that is set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExplicitBlocked {
+    pub settings: &'static str,
+}
+
+impl std::fmt::Display for ExplicitBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the account's content restrictions block explicit songs")
+    }
+}
+
+impl std::error::Error for ExplicitBlocked {}
 
 /// A provider refusing to stream full tracks because the account's plan does not include them.
 /// Every other track fails the same way, so the engine reports it once and playback stops.

@@ -7,7 +7,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use music::answer::Bounded as _;
@@ -32,6 +32,14 @@ const PLAYBACK: &str = "https://play.music.apple.com/WebObjects/MZPlay.woa/wa/we
 /// Where it exchanges a challenge for a license.
 const LICENSE: &str =
     "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense";
+
+/// The web player's account page, whose parental controls decide whether web playback serves
+/// explicit songs. Screen Time on a device does not change them.
+const SETTINGS: &str = "https://music.apple.com/account/settings";
+
+/// The `failureType` web playback gives for an explicit song on an account limited to clean ones.
+/// Apple's own player calls it `CONTENT_RESTRICTED`.
+const RESTRICTED: &str = "3082";
 
 /// The flavours a Widevine CDM can open, AAC at 256 kbps and HE-AAC at 64 kbps. The `cbcp` and
 /// `ibhp` flavours are delivered under Apple's own `skd://` key system, which it cannot speak.
@@ -362,7 +370,7 @@ pub async fn resolve(
         .and_then(serde_json::Value::as_str)
         .filter(|reason| !reason.is_empty())
     {
-        bail!("apple web playback refused the track: {reason}");
+        return Err(refusal(reason));
     }
 
     let song = answered
@@ -408,6 +416,15 @@ pub async fn resolve(
                 extended: false,
             })
         }
+    }
+}
+
+/// The error for a track web playback refused with `reason`, its `failureType`.
+fn refusal(reason: &str) -> anyhow::Error {
+    let error = anyhow!("apple web playback refused the track: {reason}");
+    match reason == RESTRICTED {
+        true => error.context(music::ExplicitBlocked { settings: SETTINGS }),
+        false => error,
     }
 }
 
@@ -796,6 +813,18 @@ audio.mp4
                 flavor: FLAVORS[0],
                 url: "https://x/ctr.m3u8".to_owned(),
             }
+        );
+    }
+
+    #[test]
+    fn only_a_restricted_account_blames_explicit_songs() {
+        assert_eq!(
+            music::Unplayable::of(&refusal("3082")),
+            music::Unplayable::ExplicitBlocked { settings: SETTINGS }
+        );
+        assert_eq!(
+            music::Unplayable::of(&refusal("3076")),
+            music::Unplayable::Failed
         );
     }
 
