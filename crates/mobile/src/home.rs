@@ -307,9 +307,10 @@ impl Read {
 
     /// Mixes picks from the library and the radio of its songs where the provider gave none.
     async fn mix(&self) {
-        if !self.state().0.picks.is_empty() {
-            return;
-        }
+        let recent = match &self.state().0 {
+            parts if !parts.picks.is_empty() => return,
+            parts => parts.recent.clone(),
+        };
         let lists = self
             .homes
             .library
@@ -317,7 +318,15 @@ impl Read {
             .await;
         let radio = self.signed.features.get::<dyn Radio>();
         let marks = ai::marks(&self.accounts, &self.signed);
-        let mixed = library_mix(&lists.songs, &lists.albums, radio.as_deref(), marks).await;
+        let mixed = library_mix(
+            Some(&*self.signed.api),
+            &lists.songs,
+            &lists.albums,
+            &recent,
+            radio.as_deref(),
+            marks,
+        )
+        .await;
         self.change(|parts| parts.picks = mixed);
     }
 

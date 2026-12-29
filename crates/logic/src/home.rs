@@ -9,8 +9,8 @@ use std::time::Duration;
 use futures::{StreamExt as _, stream};
 use music::features::{AiMarks, Radio, SmartPlaylists};
 use music::{
-    Album, GenreDetail, GenreItem, GenreSection, ItemId, Playlist, ReleaseType, SectionLink, Track,
-    TrackId,
+    Album, GenreDetail, GenreItem, GenreSection, ItemId, MusicApi, Playlist, ReleaseType,
+    SectionLink, Track, TrackId,
 };
 
 use crate::ai::drop_marked;
@@ -29,6 +29,13 @@ const SIMILAR_COUNT: usize = 12;
 const SIMILAR_STRETCHES: usize = 3;
 /// How long a mix waits for the radio before it makes do with what came.
 const SIMILAR_WAIT: Duration = Duration::from_secs(6);
+/// How long a mix waits for each playlist or album played lately before it goes on without it.
+const PLAYED_WAIT: Duration = Duration::from_secs(6);
+/// How many playlists and albums played lately are read at once.
+const PLAYED_READS: usize = 4;
+/// How many songs one playlist or album played lately gives a mix, so a long one leaves room for
+/// the others.
+const PLAYED_SAMPLE: usize = 30;
 
 /// How long to wait before asking for the feed again after nothing of it arrived, per try;
 /// a provider that answers 503 for a moment is usually back by the second one.
@@ -207,7 +214,26 @@ pub fn played_shelf(plays: &[Track]) -> Option<GenreSection> {
 /// not in it, and albums of both. What is not in the library comes from the radios of a few of its
 /// `songs`. Without a `radio`, or when it brings nothing within [`SIMILAR_WAIT`], the library fills
 /// the mix alone. Songs `marks` says are made by AI are left out of what the radio brought.
+///
+/// A listener who keeps music in playlists may have no `songs` at all. The songs of `recent`, what
+/// the provider lists as played lately, then stand in for them. They are asked of `api`, and without
+/// one nothing stands in.
 pub async fn library_mix(
+    api: Option<&dyn MusicApi>,
+    songs: &[Track],
+    albums: &[Album],
+    recent: &[GenreItem],
+    radio: Option<&dyn Radio>,
+    marks: Option<Arc<dyn AiMarks>>,
+) -> Vec<GenreItem> {
+    match api.filter(|_| songs.is_empty()) {
+        Some(api) => mix_around(&played_songs(api, recent).await, albums, radio, marks).await,
+        None => mix_around(songs, albums, radio, marks).await,
+    }
+}
+
+/// The mix of `songs`, what the radio brings for them and albums of both.
+async fn mix_around(
     songs: &[Track],
     albums: &[Album],
     radio: Option<&dyn Radio>,
@@ -218,6 +244,43 @@ pub async fn library_mix(
         None => Vec::new(),
     };
     mixed(songs, albums, &similar, fastrand::u64(..))
+}
+
+/// The songs among `recent` and some of those on its albums and playlists, each song once. What
+/// cannot be read is left out.
+async fn played_songs(api: &dyn MusicApi, recent: &[GenreItem]) -> Vec<Track> {
+    let reads = recent.iter().cloned().map(|item| async move {
+        let read = async {
+            match item {
+                GenreItem::Track(track) => Ok(vec![track]),
+                GenreItem::Album(album) => api.album_tracks(album.id.as_str()).await,
+                GenreItem::Playlist(playlist) => api.playlist_tracks(playlist.id.as_str()).await,
+                _ => Ok(Vec::new()),
+            }
+        };
+        let mut tracks = match tokio::time::timeout(PLAYED_WAIT, read).await {
+            Ok(Ok(tracks)) => tracks,
+            Ok(Err(error)) => {
+                log::warn!("home: cannot mix from what was played lately: {error:#}");
+                Vec::new()
+            }
+            Err(_) => {
+                log::warn!("home: what was played lately took too long to mix from");
+                Vec::new()
+            }
+        };
+        tracks.retain(|track| track.playable && track.id.is_some());
+        fastrand::choose_multiple(tracks, PLAYED_SAMPLE)
+    });
+    let mut titles = HashSet::new();
+    stream::iter(reads)
+        .buffered(PLAYED_READS)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .flatten()
+        .filter(|track| titles.insert(title_key(track)))
+        .collect()
 }
 
 /// Songs from the radios of a few of `songs` that are not among them.
@@ -815,7 +878,7 @@ mod tests {
     use super::{
         ADDED_LIMIT, ALBUM_COUNT, ALBUM_EVERY, EDITORS_TITLE, LIMIT, NEWEST_TITLE, PLAYED_TITLE,
         RELEASES_TITLE, RULE_READS, RULE_SCAN_WAIT, RULE_WAIT, SIMILAR_COUNT, STATIONS_TITLE,
-        composed, library_mix, mixed, played_shelf, quick_picks, smart_playlists, stations_shelf,
+        composed, mix_around, mixed, played_shelf, quick_picks, smart_playlists, stations_shelf,
     };
 
     fn track(name: &str, index: usize, artist: usize) -> Track {
@@ -986,11 +1049,11 @@ mod tests {
         });
         radio.extend(tracks("like", 2));
 
-        let mix = library_mix(&own, &[], Some(&Fake(Some(radio))), None).await;
+        let mix = mix_around(&own, &[], Some(&Fake(Some(radio))), None).await;
         assert_eq!(songs(&mix, "like"), 2);
         assert_eq!(mix.len(), LIMIT);
 
-        let silent = library_mix(&own, &[], Some(&Fake(None)), None).await;
+        let silent = mix_around(&own, &[], Some(&Fake(None)), None).await;
         assert_eq!(silent.len(), LIMIT, "the library fills in for the radio");
     }
 

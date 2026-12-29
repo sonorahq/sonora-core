@@ -221,7 +221,8 @@ impl MusicApi for Made {
         unreachable!()
     }
     async fn playlist_tracks(&self, _: &str) -> Result<Vec<music::Track>> {
-        unreachable!()
+        let short = self.short.lock().unwrap().clone();
+        Ok(songs(&short.unwrap_or_default()))
     }
     async fn playlist_covers(&self, _: &str, _: usize) -> Result<Vec<String>> {
         unreachable!()
@@ -858,6 +859,42 @@ async fn a_home_says_that_quick_picks_are_on_their_way_until_the_mix_is_in() {
         assert_eq!(feeds.last().unwrap().quick_picks.len(), picks);
         assert_eq!(feeds.last().unwrap().shelves.len(), 1);
     }
+}
+
+#[tokio::test]
+async fn quick_picks_come_from_playlists_when_no_song_is_liked() {
+    let playlist = music::Playlist {
+        id: music::ItemId::provider("p"),
+        name: "Mine".to_owned(),
+        cover: Some("https://example.com/cover".to_owned()),
+        ..Default::default()
+    };
+    let rig = Rig::new(Made {
+        homes: Mutex::new(VecDeque::from([music::HomeFeed {
+            listen_again: vec![music::GenreItem::Playlist(playlist)],
+            sections: vec![shelf("first")],
+            ..Default::default()
+        }])),
+        liked: Mutex::new(vec![Some(Vec::new())]),
+        short: Mutex::new(Some(vec!["a", "b", "c"])),
+        ..Made::default()
+    });
+    let sink = Arc::new(Feeds::default());
+    rig.pages
+        .homes
+        .read(
+            rig.accounts.clone(),
+            SLUG.to_owned(),
+            rig.signed.clone(),
+            sink.clone(),
+        )
+        .await
+        .unwrap();
+    eventually(|| {
+        let feeds = sink.0.lock().unwrap();
+        feeds.last().is_some_and(|feed| feed.quick_picks.len() == 4)
+    })
+    .await;
 }
 
 #[derive(Default)]
