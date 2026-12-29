@@ -19,7 +19,7 @@ use crate::library::Shelf;
 use crate::live::ListenMode;
 use crate::origin::{Origin, Provenance, Whence};
 use crate::smart::{self, Mixed, Source, Supply};
-use crate::station::{self, Next, Station, Stretch, runs_low, unheard};
+use crate::station::{self, Next, Station, Stretch, runs_low, unheard, unrepeated};
 
 /// How many similar songs one answer adds behind the queue.
 const SIMILAR_LIMIT: usize = 20;
@@ -382,6 +382,7 @@ impl<O: Provenance> Order<O> {
             Err(error) => return self.missed(origin, kind, &error),
         };
         unheard(&mut tracks, &self.ids());
+        unrepeated(&mut tracks, self.held());
         match (kind, next) {
             (Kind::Similar { .. }, _) => {
                 tracks.truncate(SIMILAR_LIMIT);
@@ -467,6 +468,7 @@ impl<O: Provenance> Order<O> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use anyhow::{Result, anyhow, bail};
     use async_trait::async_trait;
@@ -708,6 +710,41 @@ mod tests {
         }
         order.land(request, stretch(&["seed"], Some("more")));
         assert_eq!(order.station(), None);
+    }
+
+    #[test]
+    fn a_radio_leaves_out_its_seed_under_another_id() {
+        let song = |id: &str, name: &str, artist: &str, seconds| Track {
+            id: Some(TrackId::from(id)),
+            name: name.to_owned(),
+            artists: artist.into(),
+            duration: Duration::from_secs(seconds),
+            playable: true,
+            ..Default::default()
+        };
+        let mut order = Order::new(false);
+        order.start(
+            vec![song("single", "Jaded", "Spiritbox", 262)],
+            0,
+            Some(radio()),
+        );
+        order.follow(Station::opening(radio(), radio()));
+        let request = order.ask(&features()).unwrap();
+        let answer = vec![
+            song("album", "Jaded", "Spiritbox", 262),
+            song("live", "Jaded (Live)", "Spiritbox", 262),
+            song("cover", "Jaded", "Aerosmith", 262),
+            song("next", "Antimatter", "Silent Planet", 200),
+            song("next again", "Antimatter", "Silent Planet", 201),
+        ];
+
+        order.land(request, Ok((answer, None).into()));
+
+        let ids: Vec<_> = order
+            .upcoming()
+            .filter_map(|track| track.provider_id())
+            .collect();
+        assert_eq!(ids, ["live", "cover", "next"]);
     }
 
     #[test]

@@ -971,13 +971,17 @@ impl<O: Provenance> Order<O> {
         self.entry(position).map(|entry| entry.uid.as_str())
     }
 
-    pub fn ids(&self) -> HashSet<TrackId> {
+    /// Every song the queue holds, from the first one played to the last one coming.
+    fn held(&self) -> impl Iterator<Item = &Track> + Clone {
         self.past
             .iter()
             .chain(self.current.as_ref())
             .chain(self.upcoming.iter())
-            .filter_map(|entry| entry.track.id.clone())
-            .collect()
+            .map(|entry| &*entry.track)
+    }
+
+    pub fn ids(&self) -> HashSet<TrackId> {
+        self.held().filter_map(|track| track.id.clone()).collect()
     }
 
     /// Drops the coming songs `uids` for good, so neither a shuffle nor a reset brings them back. The
