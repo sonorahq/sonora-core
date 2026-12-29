@@ -2,6 +2,7 @@
 //! Session.
 
 use anyhow::{Context as _, Result};
+use music::answer::Bounded as _;
 use reqwest::{Method, Url};
 use wire::{Asked, Befriended, Friends, Invitation};
 
@@ -23,7 +24,7 @@ impl Member {
 pub async fn friends(member: &Member) -> Result<Friends> {
     signed(member, Method::GET, "/api/friends", |request| request)
         .await?
-        .json()
+        .json_within()
         .await
         .context("cannot read the friends")
 }
@@ -32,7 +33,7 @@ pub async fn friends(member: &Member) -> Result<Friends> {
 pub async fn befriend(member: &Member, name: &str) -> Result<Asked> {
     let answer: Befriended = signed(member, Method::PUT, &path(name, None), |request| request)
         .await?
-        .json()
+        .json_within()
         .await
         .context("cannot read what became of the request")?;
     Ok(answer.state)
