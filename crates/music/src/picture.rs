@@ -108,6 +108,11 @@ pub fn trust(server: &str) {
     }
 }
 
+/// Whether `address` lies on a server [`trust`] was told of.
+pub(crate) fn is_own(address: &str) -> bool {
+    Url::parse(address).is_ok_and(|url| is_trusted(&origin(&url)))
+}
+
 /// Notes that somebody else picked the picture at `address`. A proxy looks names up itself, so
 /// behind one the names of such a host are looked up here first. Pictures from a provider are spared
 /// that, since some networks answer the names of the services they block with private addresses.

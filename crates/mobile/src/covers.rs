@@ -45,7 +45,7 @@ impl Sonora {
 mod tests {
     use super::*;
 
-    const PLEX: &str = "https://plex.example/library/metadata/7/thumb/1?X-Plex-Token=secret";
+    const PLEX: &str = "https://plex.example/photo/:/transcode?width=300&url=%2Flibrary%2Fmetadata%2F7%2Fthumb%2F1&X-Plex-Token=secret";
 
     #[test]
     fn a_tiny_cover_an_older_version_kept_comes_back_at_the_size_of_a_list() {

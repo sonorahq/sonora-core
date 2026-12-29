@@ -8,7 +8,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::Deserialize;
 
-use crate::credentials;
+use crate::{credentials, picture};
 
 const FILE: &str = "covers.json";
 
@@ -17,6 +17,10 @@ const SIGNED: [(&str, &[&str]); 2] = [
     ("/rest/getCoverArt?", &["u", "t", "s"]),
     ("X-Plex-Token=", &["X-Plex-Token"]),
 ];
+
+/// Where a server answers with a picture and nothing else. A list can hold an address somebody else
+/// wrote, and signing any other would have the server do in the listener's name whatever it asks.
+const PICTURES: [&str; 2] = ["/rest/getCoverArt", "/photo/:/transcode"];
 
 /// The values that sign one server's covers, by parameter.
 type Signature = BTreeMap<String, String>;
@@ -85,7 +89,8 @@ impl Covers {
     }
 
     /// `cover` as the server answers it, or nothing when it was stored blank and no signature for
-    /// its server is known. An address that was never signed comes back as it is.
+    /// its server is known or the address is not that of a picture. One that was never signed comes back
+    /// as it is.
     pub fn signed(&self, slug: &str, cover: &str) -> Option<String> {
         if !SIGNED.iter().any(|(mark, _)| cover.contains(mark)) {
             return Some(cover.to_owned());
@@ -94,7 +99,10 @@ impl Covers {
         let servers = known
             .entry(slug.to_owned())
             .or_insert_with(|| self.read(slug));
-        let signature = servers.get(server(cover)).or_else(|| servers.get(""));
+        let named = servers.get(server(cover));
+        let signature = named
+            .or_else(|| servers.get("").filter(|_| picture::is_own(cover)))
+            .filter(|_| is_picture(cover));
         rewrite(cover, |key, value| match value.is_empty() {
             true => signature?.get(key).cloned(),
             false => Some(value.to_owned()),
@@ -160,13 +168,19 @@ pub fn blank(cover: &str) -> String {
 }
 
 /// Reads `covers.json` in either shape. A nameless signature goes under an empty server, which
-/// signs for all of them until the account's own server teaches one.
+/// signs for the ones the listener signed in to until the account's own server teaches one.
 fn parse(bytes: &[u8]) -> Servers {
     match serde_json::from_slice(bytes) {
         Ok(Kept::Servers(servers)) => servers,
         Ok(Kept::Nameless(signature)) => Servers::from([(String::new(), signature)]),
         Err(_) => Servers::new(),
     }
+}
+
+/// Whether the server at `address` answers it with a picture, by the path alone.
+fn is_picture(address: &str) -> bool {
+    let path = address.split(['?', '#']).next().unwrap_or_default();
+    PICTURES.iter().any(|picture| path.ends_with(picture))
 }
 
 /// The scheme and host of an address.
@@ -251,12 +265,43 @@ mod tests {
     }
 
     #[test]
+    fn only_the_address_of_a_picture_is_signed() {
+        let covers = Covers::in_memory();
+        covers.bare("subsonic", SUBSONIC);
+        covers.bare("plex", PLEX);
+        for (slug, address) in [
+            (
+                "subsonic",
+                "https://a.example/rest/deletePlaylist?id=1&u=&t=&s=&x=/rest/getCoverArt?",
+            ),
+            (
+                "subsonic",
+                "https://a.example/rest/deletePlaylist?u=&t=&s=#/rest/getCoverArt?",
+            ),
+            (
+                "plex",
+                "https://b.example/library/sections/1/refresh?X-Plex-Token=",
+            ),
+            (
+                "plex",
+                "https://b.example/library/sections/1/refresh?x=/photo/:/transcode&X-Plex-Token=",
+            ),
+        ] {
+            assert_eq!(covers.signed(slug, address), None, "{address}");
+        }
+    }
+
+    #[test]
     fn a_signature_kept_without_its_server_signs_until_one_is_learned() {
         let covers = Covers::in_memory();
         let kept = parse(br#"{"s":"salt","t":"tok","u":"ada"}"#);
         covers.held().insert("subsonic".into(), kept);
-        let bare = blank(SUBSONIC);
-        assert_eq!(covers.signed("subsonic", &bare).as_deref(), Some(SUBSONIC));
+        let whole = SUBSONIC.replace("a.example", "nameless.example");
+        let bare = blank(&whole);
+        assert_eq!(covers.signed("subsonic", &bare), None);
+        picture::trust("https://nameless.example");
+        assert_eq!(covers.signed("subsonic", &bare), Some(whole));
+        assert_eq!(covers.signed("subsonic", &blank(SUBSONIC)), None);
         covers.bare("subsonic", &SUBSONIC.replace("a.example", "c.example"));
         assert_eq!(covers.signed("subsonic", &bare), None);
         let servers = covers.held()["subsonic"].clone();
