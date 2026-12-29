@@ -1270,6 +1270,17 @@ impl Mark {
         let frames = mine / u64::from(self.channels).max(1);
         self.base + Duration::from_secs_f64(frames as f64 / f64::from(self.rate).max(1.0))
     }
+
+    /// Where the sound is on an output that is heard `latency` after it draws, which is never
+    /// before the place this track started from.
+    fn audible(&self, cue: &Cue, latency: Duration) -> Duration {
+        behind(self.at(cue), latency, self.base)
+    }
+}
+
+/// The position heard `latency` after `drawn`, on a track that started playing from `base`.
+fn behind(drawn: Duration, latency: Duration, base: Duration) -> Duration {
+    drawn.saturating_sub(latency).max(base)
 }
 
 /// The mark of the track being heard, shared between the audio thread, which moves it, and the
@@ -1429,7 +1440,7 @@ fn audio_loop<F: Fetch>(
             events
                 .send(PlaybackEvent::Position {
                     id: Some(mark.id.clone()),
-                    at: mark.at(&cue),
+                    at: mark.audible(&cue, paced.latency()),
                 })
                 .ok();
         }
@@ -2310,5 +2321,14 @@ mod tests {
         let (cue, _written) = Cue::new();
         cue.arm();
         assert_eq!(mark.at(&cue), Duration::from_secs(10));
+    }
+
+    /// A Bluetooth output is still playing the past, but never what came before a seek.
+    #[test]
+    fn a_position_waits_for_the_output_but_not_past_where_it_started() {
+        let at = Duration::from_millis;
+        assert_eq!(behind(at(12_000), at(200), at(10_000)), at(11_800));
+        assert_eq!(behind(at(10_100), at(200), at(10_000)), at(10_000));
+        assert_eq!(behind(at(100), at(200), Duration::ZERO), Duration::ZERO);
     }
 }

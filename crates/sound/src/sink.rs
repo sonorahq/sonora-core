@@ -443,6 +443,12 @@ impl Paced {
         }
     }
 
+    /// How far what is heard lags the samples `Cue::played` counts, which a Bluetooth or AirPlay
+    /// output holds for a while after they are drawn.
+    pub fn latency(&self) -> Duration {
+        self.output.latency()
+    }
+
     pub fn set_volume(&self, gain: f32) {
         self.output.set_volume(gain);
     }
