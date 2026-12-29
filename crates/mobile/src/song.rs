@@ -6,7 +6,6 @@
 pub(crate) mod seen;
 #[cfg(test)]
 mod tests;
-mod words;
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -108,6 +107,7 @@ pub struct SongDetail {
     pub album_artist: Option<String>,
     /// Its tempo in beats a minute.
     pub tempo: Option<u32>,
+    /// The codes of its languages, such as `en`. The desktop has words for some under `language-en`.
     pub languages: Vec<String>,
     pub isrc: Option<String>,
     /// Who holds the recording, sign included.
@@ -117,8 +117,8 @@ pub struct SongDetail {
 /// Everyone who did the same on a song.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct CreditGroup {
-    /// What they did, such as "Composer, Lyricist".
-    pub roles: String,
+    /// What they did, each as the Fluent key of the desktop app or as the provider wrote it.
+    pub roles: Vec<String>,
     pub people: Vec<CreditedPerson>,
 }
 
@@ -303,12 +303,7 @@ fn detail(accounts: &Accounts, slug: &str, signed: &Signed, head: &SongHead) -> 
             .map(str::to_owned),
         album_artist: song::album_artist(track).map(str::to_owned),
         tempo: track.meta.bpm.map(|tempo| tempo.round() as u32),
-        languages: track
-            .meta
-            .languages
-            .iter()
-            .map(|code| words::language(code).to_owned())
-            .collect(),
+        languages: track.meta.languages.clone(),
         isrc: track.meta.isrc.clone(),
         copyright: album
             .and_then(|album| album.album.copyright_lines().first().copied())
@@ -332,7 +327,7 @@ fn people(track: &music::Track, people: &People) -> SongPeople {
         credits: groups
             .into_iter()
             .map(|group| CreditGroup {
-                roles: words::roles(&group.roles),
+                roles: group.roles.into_iter().map(role).collect(),
                 people: group
                     .people
                     .into_iter()
@@ -353,6 +348,14 @@ fn people(track: &music::Track, people: &People) -> SongPeople {
             cover: artist.cover_large.clone(),
             biography: artist.biography.clone(),
         }),
+    }
+}
+
+/// A role as `CreditGroup::roles` holds it.
+fn role(role: credits::Role) -> String {
+    match role {
+        credits::Role::Known(key) => key.to_owned(),
+        credits::Role::Named(name) => name,
     }
 }
 

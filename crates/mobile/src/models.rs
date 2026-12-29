@@ -153,6 +153,8 @@ pub enum ShelfLink {
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct Shelf {
+    /// The Fluent key of the desktop app for a shelf Sonora has words for, such as `home-quick-picks`,
+    /// or the title the provider wrote.
     pub title: String,
     pub items: Vec<Item>,
     pub more: Option<ShelfLink>,
@@ -526,10 +528,10 @@ impl Copier<'_> {
         items.iter().filter_map(|item| self.item(item)).collect()
     }
 
-    /// A shelf under `title`, which may be a key of the desktop's translations.
+    /// A shelf under `title`, as `Shelf::title` takes it.
     pub fn shelf(&self, title: &str, items: &[GenreItem], more: Option<ShelfLink>) -> Shelf {
         Shelf {
-            title: heading(title),
+            title: title.to_owned(),
             items: self.items(items),
             more,
         }
@@ -556,39 +558,6 @@ impl Copier<'_> {
 /// Whether a shelf shows what was played lately, be it Sonora's own or one a provider calls so.
 fn played(title: &str) -> bool {
     title == logic::home::PLAYED_TITLE || title.trim().eq_ignore_ascii_case("recently played")
-}
-
-/// The words over a shelf. Some providers name one of their shelves by a key of the desktop's
-/// translations, which stands here for the desktop's own English. Any other title is shown as it is.
-fn heading(title: &str) -> String {
-    let words = match title {
-        "home-quick-picks" => "Quick picks",
-        "home-stations" => "Stations",
-        "home-recently-added" => "Recently added",
-        "home-newest-releases" => "Newest releases",
-        "home-recently-played" => "Recently played",
-        "home-most-played" => "Most played",
-        "home-favorite-albums" => "Favorite albums",
-        "nav-releases" => "New Releases",
-        "nav-new" => "Editors' Picks",
-        "nav-songs" => "Songs",
-        "nav-albums" => "Albums",
-        "nav-playlists" => "Playlists",
-        "nav-artists" => "Artists",
-        "user-uploads" => "Uploads",
-        "user-top-tracks" => "Top songs",
-        "user-recent-tracks" => "Recently played songs",
-        "user-liked-tracks" => "Liked songs",
-        "user-reposts" => "Reposts",
-        "user-saved-playlists" => "Saved playlists",
-        "user-top-playlists" => "Top playlists",
-        "user-top-albums" => "Top albums",
-        "user-recent-albums" => "Recently played albums",
-        "user-top-artists" => "Top artists",
-        "user-recent-artists" => "Recently played artists",
-        other => other,
-    };
-    words.to_owned()
 }
 
 /// The first copyright line of an album, or its label where the provider names no more.

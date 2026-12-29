@@ -70,7 +70,8 @@ pub struct ListState {
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct SongList {
     pub rows: Vec<crate::Track>,
-    /// The heading each row stands under, a letter for an order by name. Empty where the list has none.
+    /// The heading each row stands under, a letter for an order by name and the Fluent key
+    /// `common-unknown` for a row without a year. Empty where the list has none.
     pub headings: Vec<String>,
     pub state: ListState,
 }
@@ -78,7 +79,8 @@ pub struct SongList {
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct AlbumList {
     pub rows: Vec<crate::Album>,
-    /// The heading each row stands under, a letter for an order by name. Empty where the list has none.
+    /// The heading each row stands under, a letter for an order by name and the Fluent key
+    /// `common-unknown` for a row without a year. Empty where the list has none.
     pub headings: Vec<String>,
     pub state: ListState,
 }
@@ -86,7 +88,8 @@ pub struct AlbumList {
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct ArtistList {
     pub rows: Vec<crate::ArtistCard>,
-    /// The heading each row stands under, a letter for an order by name. Empty where the list has none.
+    /// The heading each row stands under, a letter for an order by name and the Fluent key
+    /// `common-unknown` for a row without a year. Empty where the list has none.
     pub headings: Vec<String>,
     pub state: ListState,
 }

@@ -10,6 +10,9 @@ use music::{Album, Arrival, ItemId, Playlist, SavedArtist, Track, TrackId};
 
 use crate::folders::PlaylistRow;
 
+/// The Fluent key of the desktop app that heads the rows without a year.
+const UNKNOWN: &str = "common-unknown";
+
 /// What a list can be ordered by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum SortField {
@@ -333,7 +336,7 @@ pub(crate) fn album_headings(albums: &[Album], wanted: &Arrangement) -> Vec<Stri
         Some(SortField::Album | SortField::Title | SortField::Name) => |album| initial(&album.name),
         Some(SortField::Artist) => |album| initial(&album.artists),
         Some(SortField::Year) => |album| match album.year {
-            0 => "Unknown".to_owned(),
+            0 => UNKNOWN.to_owned(),
             year => year.to_string(),
         },
         _ => return Vec::new(),
@@ -718,7 +721,7 @@ mod tests {
         let under = |field| album_headings(&rows, &by(field, false));
         assert_eq!(under(SortField::Album), ["H", "#"]);
         assert_eq!(under(SortField::Artist), ["A", "A"]);
-        assert_eq!(under(SortField::Year), ["2009", "Unknown"]);
+        assert_eq!(under(SortField::Year), ["2009", UNKNOWN]);
         assert!(under(SortField::DateAdded).is_empty());
         assert!(album_headings(&rows, &Arrangement::default()).is_empty());
     }
