@@ -400,7 +400,7 @@ impl SoundCloudClient {
                 .header(header::AUTHORIZATION, authorization)
                 .header(header::ORIGIN, ORIGIN)
                 .header(header::REFERER, "https://soundcloud.com/")
-                .header(header::USER_AGENT, auth::AGENT)
+                .header(header::USER_AGENT, auth::agent())
                 // the fetch metadata the web player's page sends with
                 .header("sec-fetch-dest", "empty")
                 .header("sec-fetch-mode", "cors")
@@ -624,7 +624,7 @@ impl SoundCloudClient {
             domain: "captcha-delivery.com".to_owned(),
             proof: PASSED.to_owned(),
             script: Some(BRIDGE.to_owned()),
-            agent: Some(auth::AGENT.to_owned()),
+            agent: Some(auth::agent().to_owned()),
             provider: "SoundCloud",
         };
         let Some(header) = music::challenge::pass(challenge).await else {
@@ -725,7 +725,7 @@ impl SoundCloudClient {
 /// agent the sign-in window presented.
 fn http() -> Result<reqwest::Client> {
     reqwest::Client::builder()
-        .user_agent(auth::AGENT)
+        .user_agent(auth::agent())
         .connect_timeout(Duration::from_secs(10))
         // the datadome header is not among those reqwest drops on the way to another host
         .redirect(music::link::same_host())

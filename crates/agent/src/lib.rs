@@ -6,6 +6,7 @@ use std::sync::{LazyLock, OnceLock};
 const HOME: &str = "https://github.com/sonorahq/sonora";
 
 static APP: OnceLock<&'static str> = OnceLock::new();
+static BROWSER: OnceLock<String> = OnceLock::new();
 static NAMED: LazyLock<String> = LazyLock::new(|| format!("sonora/{} ({HOME})", version()));
 static REACHABLE: LazyLock<String> =
     LazyLock::new(|| format!("sonora/{} ({HOME}; team@sonorahq.org)", version()));
@@ -19,6 +20,18 @@ pub fn introduce(version: &'static str) {
 /// The version the app introduced itself with, or that of these crates when it did not.
 pub fn version() -> &'static str {
     APP.get().copied().unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+/// Tells the providers what the engine behind the app's browser windows calls itself, for one that
+/// has to present the same browser in its own requests. An app names it before it restores an
+/// account, and only the first call counts.
+pub fn browse(browser: String) {
+    BROWSER.set(browser).ok();
+}
+
+/// What the engine behind the app's browser windows calls itself, when the app named one.
+pub fn browser() -> Option<&'static str> {
+    BROWSER.get().map(String::as_str)
 }
 
 /// The user agent for a service that wants to know who asks.

@@ -1808,7 +1808,7 @@ fn context_urn(playlist: &str) -> Option<String> {
 /// version, its key, the `client_id`, both user ids and one word of the browser's agent. The
 /// agent is the one every request of this client presents.
 fn follow_signature(me: &str, artist: &str, client_id: &str) -> String {
-    let words: Vec<&str> = auth::AGENT.split([' ', '/']).collect();
+    let words: Vec<&str> = auth::agent().split([' ', '/']).collect();
     let word = words
         .get(words[0].len() % words.len())
         .copied()
