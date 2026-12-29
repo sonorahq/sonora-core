@@ -586,7 +586,7 @@ impl MusicApi for YouTubeClient {
         let mut track = wire::track(source);
         track.cover = details
             .get("thumbnail")
-            .and_then(|thumbnail| wire::cover(&collect_thumbnails(thumbnail)))
+            .and_then(|thumbnail| wire::video_cover(&collect_thumbnails(thumbnail)))
             .map(Into::into);
         Ok(track)
     }

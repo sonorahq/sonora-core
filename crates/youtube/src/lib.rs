@@ -123,8 +123,9 @@ pub struct YouTubeProvider {
 }
 
 impl YouTubeProvider {
-    /// A smaller copy of a YouTube Music cover that still covers `edge` physical pixels, for the
-    /// artwork cache. `None` for a url Google's image server did not hand out.
+    /// The copy of a YouTube Music cover to draw at `edge` physical pixels, for the artwork cache.
+    /// `None` keeps the url as it is. The HD still named for a video may not exist, so a caller
+    /// falls back to the cover itself when it does not load.
     pub fn thumbnail_at(cover: &str, edge: u32) -> Option<String> {
         wire::thumbnail_at(cover, edge)
     }

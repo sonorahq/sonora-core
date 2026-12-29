@@ -10,6 +10,8 @@ use music::{
 const BANNER_STRIP: &str = "w2560-fcrop64=1,00005a57ffffa5a8";
 /// The longer edge of a large cover, wide enough for the fullscreen player on a 2x display.
 const COVER_LARGE: u32 = 1200;
+/// Where YouTube keeps the stills of its videos.
+const STILLS: &str = "https://i.ytimg.com/vi/";
 
 /// A song as YouTube Music lists it. Only an album listing knows the song's place, so the track
 /// and disc numbers stay unknown here and [`album_detail`] sets them.
@@ -208,6 +210,16 @@ pub fn cover(thumbnails: &[ytmusic::Thumbnail]) -> Option<String> {
     thumbnails.last().map(|thumb| thumb.url.clone())
 }
 
+/// The cover of a video read on its own. The player endpoint crops its stills closer than the lists
+/// do, so the whole HD still stands in for its crop, and the cover is framed the same everywhere.
+pub fn video_cover(thumbnails: &[ytmusic::Thumbnail]) -> Option<String> {
+    let listed = cover(thumbnails)?;
+    match listed.split_once("/hq720.jpg?") {
+        Some((video, _)) => Some(format!("{video}/hq720.jpg")),
+        None => Some(listed),
+    }
+}
+
 /// The largest thumbnail, asked of Google's image server at `COVER_LARGE` on its longer edge
 /// when the api offers less. YouTube Music hands out 544 pixels at most, though the server
 /// scales the same picture to any size.
@@ -228,10 +240,14 @@ pub fn channel_banner(url: &str) -> String {
     }
 }
 
-/// Shrinks matching width and height options or a longest-side option on a Google cover URL.
-/// Without `-c` the server fits the picture inside that square rather than cropping it, so the
-/// side leaves room for a wide one. Returns `None` if no smaller size covers `edge`.
+/// The copy of a cover to draw as a square of `edge` pixels, or `None` to draw `url` itself. The
+/// still of a video grows to its HD copy, which some videos lack, so a caller falls back to `url`.
+/// A picture on Google's image server only shrinks. Without `-c` that server fits the picture
+/// inside the square rather than cropping it, so the side leaves room for a wide one.
 pub fn thumbnail_at(url: &str, edge: u32) -> Option<String> {
+    if let Some(still) = url.strip_prefix(STILLS) {
+        return hd_still(still, edge);
+    }
     let (base, options) = url.rsplit_once('=')?;
     let host = base.strip_prefix("https://")?.split('/').next()?;
     if !(host.ends_with(".googleusercontent.com") || host.ends_with(".ggpht.com"))
@@ -270,6 +286,19 @@ pub fn thumbnail_at(url: &str, edge: u32) -> Option<String> {
         .collect::<Vec<_>>()
         .join("-");
     Some(format!("{base}={options}"))
+}
+
+/// The 1280 by 720 copy of a video still, when the one listed is too low to fill `edge`. YouTube
+/// Music signs its own crops, so the full picture is the only other size its address can name.
+fn hd_still(still: &str, edge: u32) -> Option<String> {
+    let (video, file) = still.split_once('/')?;
+    // the tallest crop YouTube Music lists of each file
+    let height = match file.split_once('?') {
+        Some(("hq720.jpg", _)) => 479,
+        Some(("hqdefault.jpg" | "sddefault.jpg", _)) => 270,
+        _ => return None,
+    };
+    (edge > height).then(|| format!("{STILLS}{video}/hq720.jpg"))
 }
 
 /// Rewrites the `=w<width>-h<height>` options of a googleusercontent url so its longer edge is
@@ -337,5 +366,18 @@ mod tests {
         assert_eq!(at("s544"), shrunk("s128"));
         assert_eq!(at("s544-c"), shrunk("s64-c"));
         assert_eq!(at("w544-h306-l90-rj"), None);
+    }
+
+    /// A still grows only once it is drawn larger than its crop, and the full picture stays.
+    #[test]
+    fn a_video_still_drawn_large_becomes_the_hd_one() {
+        let still = |file: &str| format!("https://i.ytimg.com/vi/3Xf1Wt7Z-RY/{file}");
+        let at = |file: &str, edge| thumbnail_at(&still(file), edge);
+        let hd = Some(still("hq720.jpg"));
+        assert_eq!(at("hqdefault.jpg?sqp=-oay&rs=AMzJ", 1200), hd);
+        assert_eq!(at("hqdefault.jpg?sqp=-oay&rs=AMzJ", 96), None);
+        assert_eq!(at("hq720.jpg?sqp=-oay&rs=AMzJ", 1200), hd);
+        assert_eq!(at("hq720.jpg?sqp=-oay&rs=AMzJ", 400), None);
+        assert_eq!(at("hq720.jpg", 1200), None);
     }
 }
