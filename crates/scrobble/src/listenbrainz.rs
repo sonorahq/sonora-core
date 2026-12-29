@@ -108,10 +108,13 @@ impl Service for ListenBrainz {
         true
     }
 
+    async fn find_favorite(&self, play: &Play) -> Result<()> {
+        self.musicbrainz().recording(play).await.map(|_| ())
+    }
+
     async fn favorite(&self, account: &Account, play: &Play, saved: bool) -> Result<()> {
-        let identity = self.musicbrainz().try_identify(play).await?;
-        let recording = identity.as_ref().map(|found| found.recording.as_str());
-        feedback(account, recording, saved).await
+        let recording = self.musicbrainz().recording(play).await?;
+        feedback(account, recording.as_deref(), saved).await
     }
 
     async fn scrobble(&self, account: &Account, plays: &[Play]) -> Result<()> {
@@ -379,7 +382,6 @@ mod tests {
     {
         let mut mb_replies = vec![("503 Service Unavailable", "{}".into()); musicbrainz::ATTEMPTS];
         mb_replies.push(("200 OK", matched_recording_body()));
-        mb_replies.push(("200 OK", r#"{"releases":[]}"#.into()));
         let mb = Scripted::start(mb_replies).await;
         let lb = Scripted::start(vec![("200 OK", "{}".into()), ("200 OK", "{}".into())]).await;
         let service = service_against(mb.url());
@@ -396,7 +398,7 @@ mod tests {
         assert_eq!(mb.requests().len(), musicbrainz::ATTEMPTS);
 
         service.favorite(&account, &listen, true).await.unwrap();
-        assert_eq!(mb.requests().len(), musicbrainz::ATTEMPTS + 2);
+        assert_eq!(mb.requests().len(), musicbrainz::ATTEMPTS + 1);
         let requests = lb.requests();
         assert_eq!(requests.len(), 1);
         assert!(
@@ -413,7 +415,7 @@ mod tests {
         );
 
         service.favorite(&account, &listen, false).await.unwrap();
-        assert_eq!(mb.requests().len(), musicbrainz::ATTEMPTS + 2);
+        assert_eq!(mb.requests().len(), musicbrainz::ATTEMPTS + 1);
         let requests = lb.requests();
         assert_eq!(requests.len(), 2);
         assert_eq!(
@@ -452,7 +454,6 @@ mod tests {
             ("502 Bad Gateway", "{}".into()),
             ("502 Bad Gateway", "{}".into()),
             ("200 OK", matched_recording_body()),
-            ("200 OK", r#"{"releases":[]}"#.into()),
         ])
         .await;
         let lb = Scripted::start(vec![
@@ -479,7 +480,7 @@ mod tests {
             .unwrap();
         service.favorite(&account, &listen, true).await.unwrap();
 
-        assert_eq!(mb.requests().len(), 4);
+        assert_eq!(mb.requests().len(), 3);
         let requests = lb.requests();
         assert_eq!(requests.len(), 3);
         let now_playing: Value = serde_json::from_str(&requests[0].1).unwrap();

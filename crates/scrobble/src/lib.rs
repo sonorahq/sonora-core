@@ -379,6 +379,13 @@ pub trait Service: Send + Sync {
         false
     }
 
+    /// Looks up what `favorite` has to know about `play` and keeps the answer, so that `favorite`
+    /// only has its own request left. Dropping the call is safe, since nothing has been shared yet.
+    async fn find_favorite(&self, play: &Play) -> Result<()> {
+        let _ = play;
+        Ok(())
+    }
+
     /// Shares a confirmed like or unlike, even for a track that has never played.
     /// Services without favorites make no request.
     async fn favorite(&self, account: &Account, play: &Play, saved: bool) -> Result<()> {

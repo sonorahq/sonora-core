@@ -65,7 +65,9 @@ pub(crate) struct Client {
     api: String,
     spacing: Duration,
     busy_wait: Duration,
-    answers: Mutex<VecDeque<(Key, Option<Identity>)>>,
+    answers: Recent<Identity>,
+    /// The ids of recordings that were looked up without the rest of their identity.
+    recordings: Recent<String>,
     last: tokio::sync::Mutex<Option<Instant>>,
 }
 
@@ -78,7 +80,8 @@ impl Client {
             api,
             spacing,
             busy_wait,
-            answers: Mutex::new(VecDeque::new()),
+            answers: Recent::default(),
+            recordings: Recent::default(),
             last: tokio::sync::Mutex::const_new(None),
         }
     }
@@ -89,11 +92,29 @@ impl Client {
     /// matching, while lookup failures stay uncached and propagate for retry classification.
     pub(crate) async fn try_identify(&self, play: &Play) -> Result<Option<Identity>> {
         let key = Key::of(play);
-        if let Some(known) = self.recall(&key) {
+        if let Some(known) = self.answers.recall(&key) {
             return Ok(known);
         }
-        let found = self.lookup(play).await?;
-        self.remember(key, found.clone());
+        let found = match self.find(play).await? {
+            Some(recording) => Some(self.identity(&recording, play).await),
+            None => None,
+        };
+        self.answers.remember(key, found.clone());
+        Ok(found)
+    }
+
+    /// The id of the recording `play` is, matched and kept like [`Self::try_identify`] but without
+    /// the requests for its release and track.
+    pub(crate) async fn recording(&self, play: &Play) -> Result<Option<String>> {
+        let key = Key::of(play);
+        if let Some(known) = self.answers.recall(&key) {
+            return Ok(known.map(|found| found.recording));
+        }
+        if let Some(known) = self.recordings.recall(&key) {
+            return Ok(known);
+        }
+        let found = self.find(play).await?.map(|recording| recording.id);
+        self.recordings.remember(key, found.clone());
         Ok(found)
     }
 
@@ -111,32 +132,12 @@ impl Client {
 
     /// The answer already kept for `play`, without asking MusicBrainz.
     pub(crate) fn known(&self, play: &Play) -> Option<Identity> {
-        self.recall(&Key::of(play)).flatten()
-    }
-
-    /// The answer kept for `key`, `Some(None)` when MusicBrainz was asked and knew nothing.
-    fn recall(&self, key: &Key) -> Option<Option<Identity>> {
-        let remembered = self.answers.lock().ok()?;
-        remembered
-            .iter()
-            .find(|(known, _)| known == key)
-            .map(|(_, found)| found.clone())
-    }
-
-    fn remember(&self, key: Key, found: Option<Identity>) {
-        let Ok(mut remembered) = self.answers.lock() else {
-            return;
-        };
-        remembered.retain(|(known, _)| *known != key);
-        if remembered.len() >= REMEMBERED {
-            remembered.pop_front();
-        }
-        remembered.push_back((key, found));
+        self.answers.recall(&Key::of(play)).flatten()
     }
 
     /// Asks by ISRC first, then by title and artist. An ISRC MusicBrainz does not know falls
     /// through to the search, since many recordings there carry none.
-    async fn lookup(&self, play: &Play) -> Result<Option<Identity>> {
+    async fn find(&self, play: &Play) -> Result<Option<Recording>> {
         if let Some(isrc) = play.isrc.as_deref().filter(|isrc| !isrc.is_empty()) {
             let found = self
                 .recordings(&format!("isrc:\"{}\"", quoted(isrc)))
@@ -144,10 +145,10 @@ impl Client {
             let titles = titles(&play.title);
             let chosen = found
                 .iter()
-                .find(|recording| titles.contains(&fold(&recording.title)))
-                .or_else(|| found.first());
-            if let Some(recording) = chosen {
-                return Ok(Some(self.identity(recording, play).await));
+                .position(|recording| titles.contains(&fold(&recording.title)))
+                .unwrap_or_default();
+            if let Some(recording) = found.into_iter().nth(chosen) {
+                return Ok(Some(recording));
             }
         }
 
@@ -162,13 +163,9 @@ impl Client {
             .join(" OR ");
         let query = format!("({terms}) AND artist:\"{}\"", quoted(&play.artist));
         let found = self.recordings(&query).await?;
-        let Some(recording) = found
-            .iter()
-            .find(|recording| matches(recording, play, &titles))
-        else {
-            return Ok(None);
-        };
-        Ok(Some(self.identity(recording, play).await))
+        Ok(found
+            .into_iter()
+            .find(|recording| matches(recording, play, &titles)))
     }
 
     /// The recordings a search finds, best scored first.
@@ -319,6 +316,37 @@ impl Client {
                 .filter(|isrc| !isrc.is_empty())
                 .or_else(|| recording.isrcs.first().cloned()),
         }
+    }
+}
+
+/// The last [`REMEMBERED`] answers of one kind, by the play they were found for.
+struct Recent<T>(Mutex<VecDeque<(Key, Option<T>)>>);
+
+impl<T> Default for Recent<T> {
+    fn default() -> Self {
+        Self(Mutex::new(VecDeque::new()))
+    }
+}
+
+impl<T: Clone> Recent<T> {
+    /// The answer kept for `key`, `Some(None)` when MusicBrainz was asked and knew nothing.
+    fn recall(&self, key: &Key) -> Option<Option<T>> {
+        let remembered = self.0.lock().ok()?;
+        remembered
+            .iter()
+            .find(|(known, _)| known == key)
+            .map(|(_, found)| found.clone())
+    }
+
+    fn remember(&self, key: Key, found: Option<T>) {
+        let Ok(mut remembered) = self.0.lock() else {
+            return;
+        };
+        remembered.retain(|(known, _)| *known != key);
+        if remembered.len() >= REMEMBERED {
+            remembered.pop_front();
+        }
+        remembered.push_back((key, found));
     }
 }
 
@@ -580,17 +608,17 @@ mod tests {
 
         let busy = client.try_identify(&listen).await.unwrap_err();
         assert!(crate::Temporary::in_error(&busy));
-        assert!(client.recall(&Key::of(&listen)).is_none());
+        assert!(client.answers.recall(&Key::of(&listen)).is_none());
         assert_eq!(server.requests().len(), ATTEMPTS);
 
         let gateway = client.try_identify(&listen).await.unwrap_err();
         assert!(crate::Temporary::in_error(&gateway));
-        assert!(client.recall(&Key::of(&listen)).is_none());
+        assert!(client.answers.recall(&Key::of(&listen)).is_none());
         assert_eq!(server.requests().len(), ATTEMPTS + 1);
 
         let forbidden = client.try_identify(&listen).await.unwrap_err();
         assert!(!crate::Temporary::in_error(&forbidden));
-        assert!(client.recall(&Key::of(&listen)).is_none());
+        assert!(client.answers.recall(&Key::of(&listen)).is_none());
         assert_eq!(server.requests().len(), ATTEMPTS + 2);
 
         let found = client.try_identify(&listen).await.unwrap().unwrap();
@@ -609,7 +637,7 @@ mod tests {
         let listen = play(None);
 
         assert!(client.try_identify(&listen).await.unwrap().is_none());
-        assert_eq!(client.recall(&Key::of(&listen)), Some(None));
+        assert_eq!(client.answers.recall(&Key::of(&listen)), Some(None));
         assert_eq!(server.requests().len(), 1);
 
         assert!(client.try_identify(&listen).await.unwrap().is_none());
@@ -628,7 +656,7 @@ mod tests {
         let listen = play(None);
 
         assert!(client.identify(&listen).await.is_none());
-        assert!(client.recall(&Key::of(&listen)).is_none());
+        assert!(client.answers.recall(&Key::of(&listen)).is_none());
         assert_eq!(server.requests().len(), 1);
 
         let found = client.identify(&listen).await.unwrap();

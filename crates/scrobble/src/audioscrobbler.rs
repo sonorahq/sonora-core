@@ -358,8 +358,8 @@ async fn post(endpoint: &str, secret: &str, mut form: Vec<(String, String)>) -> 
         if REJECTED.contains(&code) {
             return Err(Rejected(format!("({code}) {message}")).into());
         }
-        // Operation failed, service offline, or temporarily unavailable.
-        if matches!(code, 8 | 11 | 16) {
+        // Operation failed, service offline, temporarily unavailable, or too many requests.
+        if matches!(code, 8 | 11 | 16 | 29) {
             return Err(super::Temporary(format!("({code}) {message}")).into());
         }
         bail!("the scrobbling service refused the request ({code}): {message}");
