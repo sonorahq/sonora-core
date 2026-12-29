@@ -162,10 +162,14 @@ impl Client {
             .collect::<Vec<_>>()
             .join(" OR ");
         let query = format!("({terms}) AND artist:\"{}\"", quoted(&play.artist));
-        let found = self.recordings(&query).await?;
-        Ok(found
-            .into_iter()
-            .find(|recording| matches(recording, play, &titles)))
+        let mut found = self.recordings(&query).await?;
+        // `titles` starts with the full title, which tells `Song - Live` from the studio `Song`
+        let chosen = titles.iter().find_map(|title| {
+            found
+                .iter()
+                .position(|recording| matches(recording, play, title))
+        });
+        Ok(chosen.map(|at| found.swap_remove(at)))
     }
 
     /// The recordings a search finds, best scored first.
@@ -459,8 +463,8 @@ struct Art {
     front: bool,
 }
 
-/// Whether a search result is the play rather than a namesake, a live take or another edit.
-fn matches(recording: &Recording, play: &Play, titles: &[String]) -> bool {
+/// Whether a search result with the folded `title` is the play rather than a namesake, a live take or another edit.
+fn matches(recording: &Recording, play: &Play, title: &str) -> bool {
     let artist = fold(&play.artist);
     let credited = recording
         .credit
@@ -472,7 +476,7 @@ fn matches(recording: &Recording, play: &Play, titles: &[String]) -> bool {
         }
         _ => true,
     };
-    credited && length && titles.contains(&fold(&recording.title))
+    credited && length && fold(&recording.title) == title
 }
 
 /// The release a play links to, which is where teal.fm takes its cover from. A pseudo-release,
@@ -492,7 +496,7 @@ fn best_release<'a>(releases: &'a [Release], play: &Play) -> Option<&'a Release>
     releases.iter().rev().max_by_key(|release| rank(release))
 }
 
-/// The titles a recording of the play may carry in MusicBrainz, folded: the title as the provider
+/// The titles a recording of the play may carry in MusicBrainz, folded and best first: the title as the provider
 /// gave it, without a bracketed featured-artist note, and without a ` - ` translation after it,
 /// since MusicBrainz credits featured artists apart and keeps a title in its own script.
 fn titles(title: &str) -> Vec<String> {
@@ -628,6 +632,29 @@ mod tests {
         let cached = client.try_identify(&listen).await.unwrap().unwrap();
         assert_eq!(cached, found);
         assert_eq!(server.requests().len(), ATTEMPTS + 4);
+    }
+
+    #[tokio::test]
+    async fn a_live_take_is_found_before_the_studio_recording() {
+        let recording = |id: &str, title: &str| {
+            serde_json::json!({
+                "id": id,
+                "title": title,
+                "artist-credit": [{ "name": "Artist", "artist": { "id": "a", "name": "Artist" } }]
+            })
+        };
+        let found = serde_json::json!({
+            "recordings": [recording("studio", "Title"), recording(RECORDING_MBID, "Title - Live")]
+        });
+        let server = Scripted::start(vec![("200 OK", found.to_string())]).await;
+        let client = Client::new(server.url(), Duration::ZERO, Duration::ZERO);
+        let live = Play {
+            title: "Title - Live".into(),
+            ..play(None)
+        };
+
+        let found = client.recording(&live).await.unwrap();
+        assert_eq!(found.as_deref(), Some(RECORDING_MBID));
     }
 
     #[tokio::test]

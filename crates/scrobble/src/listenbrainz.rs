@@ -204,6 +204,9 @@ async fn submit(account: &Account, kind: &str, payload: &[Listen<'_>]) -> Result
     if status == reqwest::StatusCode::BAD_REQUEST {
         return Err(Rejected(format!("listenbrainz ({status}): {body}")).into());
     }
+    if super::temporary_status(status) {
+        return Err(super::Temporary(format!("listenbrainz ({status}): {body}")).into());
+    }
     bail!("listenbrainz refused the request ({status}): {body}");
 }
 
@@ -425,6 +428,25 @@ mod tests {
                 "score": 0,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn an_outage_is_temporary_and_a_refused_listen_is_not() {
+        let replies = vec![
+            ("503 Service Unavailable", "{}".into()),
+            ("400 Bad Request", "{}".into()),
+            ("401 Unauthorized", "{}".into()),
+        ];
+        let lb = Scripted::start(replies).await;
+        let account = Account {
+            server: lb.url().into(),
+            session: "test-token".into(),
+            ..Account::default()
+        };
+        for temporary in [true, false, false] {
+            let error = submit(&account, "single", &[]).await.unwrap_err();
+            assert_eq!(crate::Temporary::in_error(&error), temporary);
+        }
     }
 
     #[tokio::test]
