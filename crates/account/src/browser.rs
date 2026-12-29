@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use music::answer::Bounded as _;
 use music::{escape, picture};
 use percent_encoding::percent_decode_str;
 use reqwest::StatusCode;
@@ -63,11 +64,11 @@ impl Browser {
             (status == StatusCode::NOT_FOUND).then_some(Refusal::NotAServer)
         })
         .await?
-        .json()
+        .json_within()
         .await
-        .map_err(|error| match error.is_decode() {
-            true => Refusal::NotAServer.into(),
-            false => anyhow::Error::new(error).context("cannot read what the server is"),
+        .map_err(|error| match error.is::<reqwest::Error>() {
+            true => error.context("cannot read what the server is"),
+            false => Refusal::NotAServer.into(),
         })?;
         if !here.app_sign_in {
             return Err(Refusal::NotAServer.into());
@@ -168,7 +169,7 @@ impl Browser {
             (status == StatusCode::FORBIDDEN).then_some(Refusal::Expired)
         })
         .await?
-        .json()
+        .json_within()
         .await
         .context("cannot read the sign-in")?;
         picture::trust(&self.server);

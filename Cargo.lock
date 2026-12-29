@@ -17,6 +17,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "storage",
+ "tempfile",
  "tokio",
  "wire",
 ]

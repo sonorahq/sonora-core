@@ -19,5 +19,9 @@ sha2.workspace = true
 tokio.workspace = true
 wire.workspace = true
 
+[dev-dependencies]
+storage.workspace = true
+tempfile.workspace = true
+
 [lints]
 workspace = true
