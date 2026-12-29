@@ -26,8 +26,9 @@ pub use refill::{Fetched, Landing, Request, Want};
 pub use sections::{QueuePosition, QueueSections, QueueSlot};
 
 const PAST_LIMIT: usize = 500;
-const KEPT_PAST: usize = 20;
-const KEPT_UPCOMING: usize = 200;
+/// How many songs ahead a saved queue holds. The next launch shuffles and repeats only what was
+/// saved, so a long playlist has to fit, while the whole queue is written on every edit.
+const KEPT_UPCOMING: usize = 2000;
 /// How many of the collection's songs play between two of smart shuffle's recommendations.
 const SMART_SPACING: usize = 3;
 /// How far ahead smart shuffle's recommendations reach before no more are wanted, in songs.
@@ -364,7 +365,6 @@ fn record<'a, O: Clone + PartialEq + 'a>(
         });
         Some(stub)
     };
-    let past = &past[past.len().saturating_sub(KEPT_PAST)..];
     let heard: HashSet<&str> = past
         .iter()
         .chain(current)
@@ -2239,9 +2239,9 @@ mod tests {
     }
 
     #[test]
-    fn a_record_caps_the_history_and_the_queue() {
+    fn a_record_keeps_the_history_and_caps_the_queue() {
         let past = listing(60);
-        let mut upcoming = listing(300);
+        let mut upcoming = listing(2100);
         upcoming[1].kind = super::QueueKind::Queued;
         let current = entry("now");
 
@@ -2253,16 +2253,16 @@ mod tests {
             resume.current.map(|stub| stub.id),
             Some(TrackId::from("now"))
         );
-        assert_eq!(resume.past.len(), 20);
+        assert_eq!(resume.past.len(), 60);
         assert_eq!(
             resume
                 .past
                 .first()
                 .map(|stub| stub.id.to_string())
                 .as_deref(),
-            Some("40")
+            Some("0")
         );
-        assert_eq!(resume.upcoming.len(), 200);
+        assert_eq!(resume.upcoming.len(), 2000);
         assert_eq!(resume.upcoming[0].kind, super::QueueKind::Context);
         assert_eq!(resume.upcoming[1].kind, super::QueueKind::Queued);
         assert_eq!(resume.manual, 0);
@@ -2463,6 +2463,27 @@ mod tests {
         order.reset();
 
         assert_eq!(held(&order), ["0", "1", "2", "3", "4", "5"]);
+    }
+
+    /// A song the saved queue leaves out is gone from every later shuffle of it.
+    #[test]
+    fn a_shuffled_playlist_is_whole_after_restarts() {
+        let songs: Vec<Track> = (0..480).map(|index| track(&index.to_string())).collect();
+        let mut order = Order::new(true);
+        order.start(songs, 0, None);
+        let whole = held(&order);
+        for _ in 0..3 {
+            for _ in 0..60 {
+                order.advance();
+            }
+            let saved = order.record("local").expect("the queue holds songs");
+            order = Order::new(true);
+            order.revive(saved);
+        }
+
+        order.reset();
+
+        assert_eq!(held(&order), whole);
     }
 
     #[test]
