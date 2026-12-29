@@ -92,17 +92,18 @@ fn ordered(response: &Value) -> Vec<String> {
             row.str_at(&["playlistItemData", "videoId"])
                 .or_else(|| target(row))
         });
-    top.into_iter()
-        .chain(rows)
-        // the id of a playlist's page is the playlist's own behind a `VL`
-        .map(|id| id.strip_prefix("VL").unwrap_or(id).to_owned())
-        .collect()
+    top.into_iter().chain(rows).map(str::to_owned).collect()
 }
 
-/// The id of what a click on `node` plays or opens.
+/// The id of what a click on `node` plays or opens. The page of a playlist is named by the
+/// playlist's own id behind a `VL`, which a video id can start with too.
 fn target(node: &Value) -> Option<&str> {
+    let page = || {
+        let id = node.str_at(&["navigationEndpoint", "browseEndpoint", "browseId"])?;
+        Some(id.strip_prefix("VL").unwrap_or(id))
+    };
     node.str_at(&["navigationEndpoint", "watchEndpoint", "videoId"])
-        .or_else(|| node.str_at(&["navigationEndpoint", "browseEndpoint", "browseId"]))
+        .or_else(page)
 }
 
 /// Where each row of `found` stands in `order`. The rows `order` leaves out follow it, the best of
@@ -260,12 +261,13 @@ mod tests {
             } },
             { "itemSectionRenderer": { "contents": [
                 row(json!({ "navigationEndpoint": opens("VLPLhits") })),
-                row(json!({ "navigationEndpoint": opens("MPREwow") }))
+                row(json!({ "navigationEndpoint": opens("MPREwow") })),
+                row(json!({ "playlistItemData": { "videoId": "VLstarlight" } }))
             ] } }
         ] });
         assert_eq!(
             ordered(&response),
-            ["UCmuse", "uprising", "PLhits", "MPREwow"]
+            ["UCmuse", "uprising", "PLhits", "MPREwow", "VLstarlight"]
         );
     }
 
