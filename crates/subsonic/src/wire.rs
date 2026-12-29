@@ -256,6 +256,7 @@ pub fn playlist(
         track_count,
         modified_at: None,
         read_only: false,
+        smart: false,
     }
     .fitted()
 }

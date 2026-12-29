@@ -89,6 +89,8 @@ const SUBTITLE_READS: usize = 4;
 /// How long a list waits for its subtitles before it shows without them, since the http client
 /// has no timeout of its own.
 const SUBTITLE_DEADLINE: Duration = Duration::from_secs(5);
+/// How long the playlists wait to learn which of them are smart before they show without it.
+const SMART_DEADLINE: Duration = Duration::from_secs(5);
 /// How long a native sign-in may take. It holds every other native request back, so one that is
 /// never answered has to end. Readers that cannot wait this long bound their whole lookup.
 const NAVIDROME_SIGN_IN_WAIT: Duration = Duration::from_secs(15);
@@ -762,6 +764,50 @@ impl SubsonicClient {
             .collect())
     }
 
+    /// Marks the smart playlists the Subsonic API leaves in doubt. Navidrome gives a smart playlist
+    /// an expiry date only once it has been opened, and until then it looks like any other
+    /// read-only one, so the rules come from Navidrome's own API. A failure leaves the playlists
+    /// as they are.
+    async fn mark_smart(&self, playlists: &mut [Playlist]) {
+        let doubtful = playlists
+            .iter()
+            .any(|playlist| playlist.read_only && !playlist.smart);
+        if !doubtful || self.navidrome_release().await.is_none() {
+            return;
+        }
+        let ruled = match tokio::time::timeout(SMART_DEADLINE, self.ruled_playlists()).await {
+            Ok(Ok(ruled)) => ruled,
+            Ok(Err(error)) => {
+                log::debug!("subsonic: cannot read navidrome's smart playlists: {error:#}");
+                return;
+            }
+            Err(_) => {
+                log::debug!("subsonic: navidrome's smart playlists took too long");
+                return;
+            }
+        };
+        for playlist in playlists {
+            playlist.smart |= ruled.contains(playlist.id.as_str());
+        }
+    }
+
+    /// The ids of every playlist with rules, from Navidrome's own API.
+    async fn ruled_playlists(&self) -> Result<HashSet<String>> {
+        let playlists: Vec<serde_json::Value> = self
+            .navidrome_send(reqwest::Method::GET, "/api/playlist", None)
+            .await?
+            .error_for_status()
+            .context("navidrome refused the playlists")?
+            .json_within()
+            .await
+            .context("navidrome answered the playlists with no json")?;
+        Ok(playlists
+            .iter()
+            .filter(|playlist| playlist["rules"].is_object())
+            .filter_map(|playlist| playlist["id"].as_str().map(str::to_owned))
+            .collect())
+    }
+
     /// The playlist and its songs as the Subsonic API lists them, with no subtitles marked.
     async fn read_playlist(&self, playlist_id: &str) -> Result<PlaylistDetail> {
         let detail = self
@@ -789,6 +835,7 @@ impl SubsonicClient {
             &self.username,
         );
         playlist.read_only = detail.readonly.unwrap_or(false);
+        playlist.smart = detail.valid_until.is_some();
         if playlist.track_count == 0 {
             playlist.track_count = tracks.len() as u32;
         }
@@ -1048,6 +1095,7 @@ impl SubsonicClient {
             .and_then(|id| self.cover_url(id, COVER));
         Playlist {
             read_only: source.readonly.unwrap_or(false),
+            smart: source.valid_until.is_some(),
             ..wire::playlist(
                 &source.id,
                 &source.name,
@@ -1643,7 +1691,7 @@ impl MusicApi for SubsonicClient {
     }
 
     async fn playlists(&self) -> Result<Vec<Playlist>> {
-        Ok(self
+        let mut playlists: Vec<Playlist> = self
             .client
             .get_playlists(None)
             .await
@@ -1651,7 +1699,9 @@ impl MusicApi for SubsonicClient {
             .context("cannot load the playlists")?
             .iter()
             .map(|playlist| self.convert_playlist(playlist))
-            .collect())
+            .collect();
+        self.mark_smart(&mut playlists).await;
+        Ok(playlists)
     }
 
     async fn create_playlist(&self, name: &str) -> Result<String> {
@@ -3763,6 +3813,18 @@ mod smart_tests {
                 }}),
             );
         }
+        if path.starts_with("/rest/getPlaylists") {
+            return (
+                200,
+                json!({"subsonic-response": {"status": "ok", "playlists": {"playlist": [
+                    {"id": "mine", "name": "Mine", "owner": "judith"},
+                    {"id": "opened", "name": "Opened", "owner": "judith", "readonly": true,
+                        "validUntil": "2026-12-26T20:57:02Z"},
+                    {"id": "pl-1", "name": "Never opened", "owner": "judith", "readonly": true},
+                    {"id": "synced", "name": "Synced file", "owner": "judith", "readonly": true}
+                ]}}}),
+            );
+        }
         if authorization != "Bearer the-token" {
             return (401, json!({"error": "unauthorized"}));
         }
@@ -3776,6 +3838,9 @@ mod smart_tests {
         if method == "POST" && path == "/api/playlist" {
             let asked: Value = serde_json::from_str(body).unwrap_or_default();
             return (200, json!({"id": "pl-new", "name": asked["name"]}));
+        }
+        if method == "GET" && path == "/api/playlist" {
+            return (200, json!(*playlists));
         }
         if let Some(id) = path.strip_prefix("/api/playlist/") {
             if id == "refused" {
@@ -3844,6 +3909,21 @@ mod smart_tests {
             .filter(|(_, path, _)| path.starts_with("/rest/ping"))
             .count();
         assert_eq!(pings, 1);
+    }
+
+    #[tokio::test]
+    async fn a_smart_playlist_is_told_from_other_read_only_ones() {
+        let server = Server::start(vec![
+            smart_playlist_json(),
+            json!({"id": "synced", "name": "Synced file", "rules": null}),
+        ]);
+        let listed = server.client().playlists().await.expect("the playlists");
+        let smart: Vec<_> = listed
+            .iter()
+            .filter(|playlist| playlist.smart)
+            .map(|playlist| playlist.id.as_str())
+            .collect();
+        assert_eq!(smart, ["opened", "pl-1"]);
     }
 
     #[tokio::test]

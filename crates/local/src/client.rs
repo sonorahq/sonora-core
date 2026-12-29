@@ -489,6 +489,7 @@ fn playlist_from(stored: Stored, tracks: &[impl Borrow<Track>]) -> Playlist {
         track_count: tracks.len() as u32,
         modified_at: Some(stored.modified_at / 1_000),
         read_only: false,
+        smart: false,
     }
 }
 

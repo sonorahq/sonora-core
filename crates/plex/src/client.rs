@@ -488,6 +488,7 @@ impl PlexClient {
 
     fn playlist_card(&self, item: Item) -> Playlist {
         let owner = self.inner.stored.user.name.clone();
+        let smart = item.smart || item.content.is_some();
         Playlist {
             revision: None,
             cover: self.image(item.composite.as_deref(), 300),
@@ -502,7 +503,8 @@ impl PlexClient {
             cover_origin: music::CoverOrigin::Unknown,
             track_count: item.leaf_count.unwrap_or(0),
             modified_at: item.updated_at,
-            read_only: item.smart || item.content.is_some(),
+            read_only: smart,
+            smart,
         }
         .fitted()
     }

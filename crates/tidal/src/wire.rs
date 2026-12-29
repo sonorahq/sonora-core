@@ -776,6 +776,7 @@ pub fn playlist(wrapper: &Value, user_id: &str) -> Option<Playlist> {
         modified_at,
         id: ItemId::provider(id),
         read_only: false,
+        smart: false,
     })
 }
 
@@ -827,6 +828,7 @@ pub fn mix(value: &Value) -> Option<Playlist> {
         track_count: 0,
         modified_at: None,
         read_only: false,
+        smart: false,
     })
 }
 

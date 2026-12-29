@@ -214,6 +214,7 @@ mod tests {
             track_count: 3,
             modified_at: None,
             read_only: false,
+            smart: false,
         }
     }
 

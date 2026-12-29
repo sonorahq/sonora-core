@@ -609,6 +609,9 @@ pub struct Playlist {
     /// The provider chooses the tracks itself, as for a Navidrome smart playlist, so none can
     /// be added, removed or moved by hand even by its owner.
     pub read_only: bool,
+    /// The provider fills the playlist from rules, as Navidrome and Plex do. A playlist can be
+    /// read-only without them, such as another user's.
+    pub smart: bool,
     /// Revision of the provider snapshot used to build this playlist.
     #[serde(skip)]
     pub revision: Option<Vec<u8>>,

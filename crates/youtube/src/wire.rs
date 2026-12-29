@@ -131,6 +131,7 @@ pub fn playlist(source: ytmusic::Playlist, owned: bool, public: bool) -> Playlis
         track_count: source.track_count.unwrap_or(0),
         modified_at: None,
         read_only: false,
+        smart: false,
     }
 }
 

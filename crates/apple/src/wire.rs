@@ -1173,6 +1173,7 @@ pub fn playlist(value: &Resource) -> Option<Playlist> {
         },
         modified_at: moment(attributes.last_modified_date.as_str()),
         read_only: false,
+        smart: false,
     })
 }
 
@@ -1221,6 +1222,7 @@ pub fn library_playlist(value: &Resource, listener: &Contributor) -> Option<Play
         modified_at: moment(attributes.last_modified_date.as_str())
             .or_else(|| moment(attributes.date_added.as_str())),
         read_only: false,
+        smart: false,
     })
 }
 
