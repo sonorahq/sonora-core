@@ -104,6 +104,10 @@ impl Service for ListenBrainz {
         .await
     }
 
+    fn favorites(&self) -> bool {
+        true
+    }
+
     async fn favorite(&self, account: &Account, play: &Play, saved: bool) -> Result<()> {
         let identity = self.musicbrainz().try_identify(play).await?;
         let recording = identity.as_ref().map(|found| found.recording.as_str());

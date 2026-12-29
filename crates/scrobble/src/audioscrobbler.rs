@@ -193,6 +193,10 @@ impl Service for AudioScrobbler {
         self.call(account, form).await.map(|_| ())
     }
 
+    fn favorites(&self) -> bool {
+        true
+    }
+
     async fn favorite(&self, account: &Account, play: &Play, saved: bool) -> Result<()> {
         let method = match saved {
             true => "track.love",

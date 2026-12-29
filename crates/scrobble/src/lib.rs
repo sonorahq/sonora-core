@@ -374,6 +374,11 @@ pub trait Service: Send + Sync {
         Ok(())
     }
 
+    /// Whether the service keeps likes, so whether `favorite` sends anything.
+    fn favorites(&self) -> bool {
+        false
+    }
+
     /// Shares a confirmed like or unlike, even for a track that has never played.
     /// Services without favorites make no request.
     async fn favorite(&self, account: &Account, play: &Play, saved: bool) -> Result<()> {
@@ -496,6 +501,16 @@ mod tests {
             disc_number: None,
             source,
         }
+    }
+
+    #[test]
+    fn only_services_that_keep_likes_offer_them() {
+        let keeping = services()
+            .iter()
+            .filter(|service| service.favorites())
+            .map(|service| service.id())
+            .collect::<Vec<_>>();
+        assert_eq!(keeping, ["lastfm", "librefm", "listenbrainz"]);
     }
 
     async fn read_post(stream: &mut BufReader<tokio::net::TcpStream>) -> (String, String) {
