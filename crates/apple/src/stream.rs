@@ -10,6 +10,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use music::answer::Bounded as _;
 use music::cenc::Media;
 use music::hls::attributes;
 use music::vault::{Recording, Shelf};
@@ -350,7 +351,7 @@ pub async fn resolve(
         .context("cannot reach apple web playback")?;
     let status = response.status();
     let answered: serde_json::Value = response
-        .json()
+        .json_within()
         .await
         .with_context(|| format!("cannot read the web playback answer (http {status})"))?;
     if !status.is_success() {
@@ -512,9 +513,8 @@ async fn read_playlist(http: &reqwest::Client, url: &str) -> Result<String> {
         bail!("the media playlist is implausibly long");
     }
     let text = response
-        .text()
+        .text_within()
         .await
-        .map_err(reqwest::Error::without_url)
         .context("cannot read the media playlist")?;
     match text.len() > TEXT_CEILING {
         true => bail!("the media playlist is implausibly long"),
@@ -608,7 +608,7 @@ async fn license(
         .context("cannot reach the apple license endpoint")?;
     let status = response.status();
     let answered: serde_json::Value = response
-        .json()
+        .json_within()
         .await
         .with_context(|| format!("cannot read the license answer (http {status})"))?;
     if !status.is_success() {

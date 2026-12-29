@@ -221,6 +221,7 @@ fn moment(content: &Value, video: &str) -> Option<Duration> {
             .then(|| watch["startTimeSeconds"].as_u64())
             .flatten()
             .map(Duration::from_secs)
+            .map(music::length)
     })
 }
 

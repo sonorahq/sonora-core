@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use music::answer::Bounded as _;
 use music::credentials;
 use serde::{Deserialize, Serialize};
 
@@ -196,7 +197,7 @@ fn keep(token: &str) {
 fn expiry(token: &str) -> Option<SystemTime> {
     let payload = URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?;
     let claims: serde_json::Value = serde_json::from_slice(&payload).ok()?;
-    Some(UNIX_EPOCH + Duration::from_secs(claims.get("exp")?.as_u64()?))
+    UNIX_EPOCH.checked_add(Duration::from_secs(claims.get("exp")?.as_u64()?))
 }
 
 /// Reads the token off music.apple.com: out of the page itself, or out of the script bundle the
@@ -211,7 +212,7 @@ async fn read_bearer(http: &reqwest::Client) -> Result<String> {
         .context("cannot reach music.apple.com")?
         .error_for_status()
         .context("music.apple.com refused the request")?
-        .text()
+        .text_within()
         .await
         .context("cannot read music.apple.com")?;
 
@@ -228,7 +229,7 @@ async fn read_bearer(http: &reqwest::Client) -> Result<String> {
         .context("cannot fetch the apple music script bundle")?
         .error_for_status()
         .context("apple refused the script bundle")?
-        .text()
+        .text_within()
         .await
         .context("cannot read the apple music script bundle")?;
     jwt(&script)

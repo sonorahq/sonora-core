@@ -28,6 +28,9 @@ const SPATIAL: &[&str] = &["ec-3", "eac3", "ac-3", "ac3", "ac-4", "ac4", "mha1",
 /// bounds what a wrong `r` or `duration` attribute can cost.
 const SEGMENT_CEILING: usize = 20_000;
 
+/// The longest address a segment template may expand to.
+const ADDRESS_CEILING: usize = 4096;
+
 /// The widest `%0Nd` a segment template may pad a number to. A `u64` has at most 20 digits, so
 /// anything wider is padding alone, and an absurd width would make the url too big to allocate.
 const WIDEST: usize = 20;
@@ -171,8 +174,9 @@ fn dash(text: &str) -> Result<Manifest> {
     }
     let starts = ticks
         .iter()
-        .map(|at| Duration::from_secs_f64(at.saturating_sub(offset) as f64 / timescale as f64))
-        .collect();
+        .map(|at| Duration::try_from_secs_f64(at.saturating_sub(offset) as f64 / timescale as f64))
+        .collect::<Result<_, _>>()
+        .context("a tidal segment starts at no real time")?;
 
     let base = base_url(representation)?;
     let fields = Fields {
@@ -316,12 +320,13 @@ fn resolve(base: Option<&Url>, url: &str) -> Result<String> {
 }
 
 /// Fills in the `$…$` identifiers of a segment template. A numeric one may carry a `%0Nd`
-/// width, and `$$` stands for a dollar sign.
+/// width, and `$$` stands for a dollar sign. Fails past `ADDRESS_CEILING`.
 fn expand(template: &str, fields: Fields) -> Result<String> {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(open) = rest.find('$') {
         out.push_str(&rest[..open]);
+        within(&out)?;
         let after = &rest[open + 1..];
         let close = after
             .find('$')
@@ -364,7 +369,15 @@ fn expand(template: &str, fields: Fields) -> Result<String> {
         write!(out, "{value:0width$}").ok();
     }
     out.push_str(rest);
+    within(&out)?;
     Ok(out)
+}
+
+fn within(address: &str) -> Result<()> {
+    if address.len() > ADDRESS_CEILING {
+        bail!("a tidal segment address is too long");
+    }
+    Ok(())
 }
 
 /// Reads an ISO 8601 duration such as `PT3M25.4S` into seconds. Years and months have no fixed
@@ -410,4 +423,32 @@ fn child<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<Node<'a, 'inp
 /// An attribute of `node` read as a whole number.
 fn number(node: Node, name: &str) -> Option<u64> {
     node.attribute(name)?.trim().parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mpd(id: &str, media: &str, timeline: &str) -> Result<Manifest> {
+        let text = format!(
+            r#"<MPD><Period><AdaptationSet><Representation id="{id}" codecs="flac">
+            <SegmentTemplate timescale="1" initialization="https://a.example/i" media="{media}">
+            <SegmentTimeline>{timeline}</SegmentTimeline>
+            </SegmentTemplate></Representation></AdaptationSet></Period></MPD>"#
+        );
+        Manifest::read(DASH, &STANDARD.encode(text))
+    }
+
+    #[test]
+    fn a_start_no_duration_holds_is_refused() {
+        let start = r#"<S t="18446744073709551615" d="1"/>"#;
+        assert!(mpd("1", "https://a.example/$Number$", start).is_err());
+    }
+
+    #[test]
+    fn a_template_cannot_expand_without_end() {
+        let media = format!("https://a.example/{}", "$RepresentationID$".repeat(100));
+        assert!(mpd(&"a".repeat(10_000), &media, r#"<S d="1"/>"#).is_err());
+        assert!(mpd("1", "https://a.example/$Number$", r#"<S d="1" r="9"/>"#).is_ok());
+    }
 }

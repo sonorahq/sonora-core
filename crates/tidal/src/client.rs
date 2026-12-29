@@ -17,6 +17,7 @@ use engine::Loudness;
 use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use jiff::civil::Date;
 use md5::{Digest as _, Md5};
+use music::answer::Bounded as _;
 use music::cover::{self, CoverLimits};
 use music::features::{
     CollectionRadio, FolderEdits, IsrcLookup, NewReleases, PlaylistCovers, PlaylistFolders,
@@ -290,7 +291,7 @@ impl TidalClient {
             )
             .await
             .context("tidal refused the session")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the tidal session")?;
         if let Some(country) = wire::text(&session, "countryCode") {
@@ -440,7 +441,7 @@ impl TidalClient {
                 slowed = true;
                 continue;
             }
-            let refusal: Value = response.json().await.unwrap_or(Value::Null);
+            let refusal: Value = response.json_within().await.unwrap_or(Value::Null);
             let sub_status = wire::number(&refusal, "subStatus").unwrap_or(0);
             let session =
                 scope == Scope::Session || sub_status == 0 || TOKEN_TROUBLE.contains(&sub_status);
@@ -512,7 +513,7 @@ impl TidalClient {
             None,
         )
         .await?
-        .json()
+        .json_within()
         .await
         .with_context(|| format!("cannot read the tidal answer for {path}"))
     }
@@ -562,7 +563,7 @@ impl TidalClient {
             .map(str::to_owned)
             .context("tidal answered the playlist with no etag")?;
         let playlist = response
-            .json()
+            .json_within()
             .await
             .context("cannot read the tidal playlist")?;
         Ok((etag, playlist))
@@ -618,7 +619,7 @@ impl TidalClient {
             )
             .await
             .context("cannot create the artwork")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the created artwork")?;
         let id = created
@@ -661,7 +662,7 @@ impl TidalClient {
             .context("cannot upload the artwork")?;
         let status = sent.status();
         if !status.is_success() {
-            let body = sent.text().await.unwrap_or_default();
+            let body = sent.text_within().await.unwrap_or_default();
             bail!("tidal's storage refused the artwork with {status}: {body}");
         }
 
@@ -1636,7 +1637,7 @@ impl MusicApi for TidalClient {
             )
             .await
             .context("cannot create the playlist")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the created playlist")?;
         wire::text(&created, "uuid")
@@ -2119,7 +2120,7 @@ impl FolderEdits for TidalClient {
             )
             .await
             .context("cannot create the folder")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the created folder")?;
         let id = created

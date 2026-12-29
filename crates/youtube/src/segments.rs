@@ -123,10 +123,10 @@ fn index(sidx: &[u8], end: usize, head: usize) -> Option<Segments> {
         }
         segments.push(Segment {
             at: offset,
-            start: Duration::from_secs_f64(ticks as f64 / timescale as f64),
+            start: Duration::try_from_secs_f64(ticks as f64 / timescale as f64).ok()?,
         });
         offset = offset.checked_add((reference & 0x7fff_ffff) as usize)?;
-        ticks += u64::from(duration);
+        ticks = ticks.checked_add(u64::from(duration))?;
     }
     Some(Segments { head, segments })
 }
@@ -137,4 +137,20 @@ fn read_u32(data: &[u8], at: usize) -> Option<u32> {
 
 fn read_u64(data: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_be_bytes(data.get(at..at + 8)?.try_into().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_index_with_a_start_no_duration_holds_is_refused() {
+        let mut sidx = vec![1, 0, 0, 0, 0, 0, 0, 1];
+        sidx.extend_from_slice(&1u32.to_be_bytes());
+        sidx.extend_from_slice(&u64::MAX.to_be_bytes());
+        sidx.extend_from_slice(&0u64.to_be_bytes());
+        sidx.extend_from_slice(&[0, 0, 0, 1]);
+        sidx.extend_from_slice(&[0; 12]);
+        assert!(index(&sidx, 0, 0).is_none());
+    }
 }

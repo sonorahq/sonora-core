@@ -191,17 +191,12 @@ fn child(data: &[u8], body: usize, end: usize, kind: &[u8; 4]) -> Option<Bx> {
         .map(|(_, bx)| bx)
 }
 
-/// The first box of `kind` anywhere under `body`, depth first.
-fn descendant(data: &[u8], body: usize, end: usize, kind: &[u8; 4]) -> Option<Bx> {
-    for (_, bx) in children(data, body, end) {
-        if &bx.kind == kind {
-            return Some(bx);
-        }
-        if let Some(found) = descendant(data, bx.body, bx.end, kind) {
-            return Some(found);
-        }
-    }
-    None
+/// The sample descriptions of a track, at the one place in it the format puts them.
+fn sample_descriptions(data: &[u8], trak: &Bx) -> Option<Bx> {
+    let mdia = child(data, trak.body, trak.end, b"mdia")?;
+    let minf = child(data, mdia.body, mdia.end, b"minf")?;
+    let stbl = child(data, minf.body, minf.end, b"stbl")?;
+    child(data, stbl.body, stbl.end, b"stsd")
 }
 
 /// Reads the init segment out of the front of the file. `None` means `moov` has not arrived
@@ -227,7 +222,7 @@ pub fn read_init(data: &[u8]) -> Option<Init> {
         if let Some(ticks) = timescale(data, trak.body, trak.end) {
             init.timescale = ticks;
         }
-        let Some(stsd) = descendant(data, trak.body, trak.end, b"stsd") else {
+        let Some(stsd) = sample_descriptions(data, &trak) else {
             continue;
         };
         // stsd body: version and flags, an entry count, then the sample entries.
@@ -332,9 +327,10 @@ pub fn read_fragment(window: &[u8], origin: usize, tracks: &[Encrypted]) -> Step
 
     let mut samples = Vec::new();
     let mut decode = None;
+    let mut room = SAMPLE_LIMIT;
     for (_, traf) in children(window, moof.body, moof.end).filter(|(_, bx)| &bx.kind == b"traf") {
         decode = decode.or_else(|| decode_time(window, &traf));
-        let found = read_traf(window, origin, &mdat, &traf, tracks);
+        let found = read_traf(window, origin, &mdat, &traf, tracks, &mut room);
         match samples.is_empty() {
             true => samples = found,
             false => samples.extend(found),
@@ -357,13 +353,15 @@ fn decode_time(data: &[u8], traf: &Bx) -> Option<u64> {
 }
 
 /// The encrypted samples of one track fragment, read out of a window that starts at the
-/// fragment's `moof` and sits at `origin` in the file.
+/// fragment's `moof` and sits at `origin` in the file. `room` is how many samples the fragment may
+/// still declare.
 fn read_traf(
     data: &[u8],
     origin: usize,
     mdat: &Bx,
     traf: &Bx,
     tracks: &[Encrypted],
+    room: &mut usize,
 ) -> Vec<Sample> {
     let head = child(data, traf.body, traf.end, b"tfhd");
     let track = head.and_then(|tfhd| be32(data, tfhd.body + 4)).unwrap_or(0);
@@ -381,7 +379,7 @@ fn read_traf(
         return Vec::new();
     };
     let tfhd = head.map(|tfhd| read_tfhd(data, &tfhd)).unwrap_or_default();
-    let Some(run) = read_trun(data, &trun, &tfhd) else {
+    let Some(run) = read_trun(data, &trun, &tfhd, room) else {
         return Vec::new();
     };
 
@@ -474,14 +472,15 @@ struct Trun {
 
 /// Reads a `trun`: the header fields its flags named, then one record per sample, of which
 /// only the size is wanted. A record's fields are fixed width, so the ones that are not read
-/// are stepped over.
-fn read_trun(data: &[u8], trun: &Bx, tfhd: &Tfhd) -> Option<Trun> {
+/// are stepped over. The samples it declares are taken off `room`.
+fn read_trun(data: &[u8], trun: &Bx, tfhd: &Tfhd, room: &mut usize) -> Option<Trun> {
     let flags = be32(data, trun.body)? & FLAGS;
     let count = be32(data, trun.body + 4)? as usize;
-    if count > SAMPLE_LIMIT {
+    let Some(left) = room.checked_sub(count) else {
         log::warn!("cenc: a trun declares {count} samples, which is not a real fragment");
         return None;
-    }
+    };
+    *room = left;
     let mut at = trun.body + 8;
     let offset = match flags & TRUN_DATA_OFFSET != 0 {
         true => {
@@ -826,6 +825,50 @@ mod tests {
         trun_body.extend_from_slice(&u32::MAX.to_be_bytes());
         let data = boxed(b"trun", &trun_body);
         let trun = read(&data, 0).unwrap();
-        assert!(read_trun(&data, &trun, &Tfhd::default()).is_none());
+        let mut room = SAMPLE_LIMIT;
+        assert!(read_trun(&data, &trun, &Tfhd::default(), &mut room).is_none());
+    }
+
+    #[test]
+    fn a_deep_nest_of_boxes_does_not_run_the_stack_out() {
+        const DEPTH: usize = 400_000;
+        let mut nest = Vec::with_capacity(DEPTH * 8);
+        for left in (1..=DEPTH).rev() {
+            nest.extend_from_slice(&((left * 8) as u32).to_be_bytes());
+            nest.extend_from_slice(b"free");
+        }
+        let data = boxed(b"moov", &boxed(b"trak", &nest));
+        assert!(read_init(&data).unwrap().tracks.is_empty());
+    }
+
+    #[test]
+    fn the_runs_of_one_fragment_share_one_limit() {
+        // flags 0x000010: a default size of one byte for every sample.
+        let mut tfhd = vec![0, 0, 0, 0x10];
+        tfhd.extend_from_slice(&1u32.to_be_bytes());
+        tfhd.extend_from_slice(&1u32.to_be_bytes());
+        let count = SAMPLE_LIMIT as u32 / 2;
+        let mut trun = vec![0, 0, 0, 0x01];
+        trun.extend_from_slice(&count.to_be_bytes());
+        let tfhd = boxed(b"tfhd", &tfhd);
+        // the offset of every run has to land in the mdat, so the moof is built twice
+        let moof = |offset: u32| {
+            let run = boxed(
+                b"trun",
+                &[trun.clone(), offset.to_be_bytes().to_vec()].concat(),
+            );
+            let traf = boxed(b"traf", &joined(&[tfhd.clone(), run]));
+            boxed(b"moof", &traf.repeat(5))
+        };
+        let offset = moof(0).len() as u32 + 8;
+        let data = joined(&[moof(offset), boxed(b"mdat", &vec![0u8; count as usize])]);
+        let tracks = [Encrypted {
+            track: 1,
+            iv_size: 0,
+        }];
+        let Step::Fragment { samples, .. } = read_fragment(&data, 0, &tracks) else {
+            panic!("the fragment is whole");
+        };
+        assert_eq!(samples.len(), SAMPLE_LIMIT);
     }
 }

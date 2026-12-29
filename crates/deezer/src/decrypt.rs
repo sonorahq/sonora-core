@@ -7,6 +7,7 @@ use anyhow::{Context as _, Result, bail};
 use blowfish::Blowfish;
 use blowfish::cipher::{BlockModeDecrypt, InnerIvInit, KeyInit, block_padding::NoPadding};
 use md5::{Digest, Md5};
+use music::answer::Bounded as _;
 
 /// Deezer's encryption block size.
 pub const BLOCK: usize = 2048;
@@ -156,7 +157,7 @@ async fn fetch_secret(http: &reqwest::Client) -> Result<Secret> {
         .context("cannot reach the deezer web player")?
         .error_for_status()
         .context("the deezer web player refused the visit")?
-        .text()
+        .text_within()
         .await
         .context("cannot read the deezer web player page")?;
 
@@ -168,7 +169,7 @@ async fn fetch_secret(http: &reqwest::Client) -> Result<Secret> {
         .context("cannot fetch the web player bundle")?
         .error_for_status()
         .context("the web player bundle refused the visit")?
-        .text()
+        .text_within()
         .await
         .context("cannot read the web player bundle")?;
 

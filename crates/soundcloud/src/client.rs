@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result, anyhow};
+use music::answer::Bounded as _;
 use music::{Page, Pages, SignInFailure, SignInProblem, Throttled, Track};
 use reqwest::{Method, StatusCode, header};
 use serde_json::Value;
@@ -432,7 +433,7 @@ impl SoundCloudClient {
                 if method != Method::GET {
                     log::debug!("soundcloud: {} {} went through", method, shown(path));
                 }
-                let text = response.text().await.with_context(|| {
+                let text = response.text_within().await.with_context(|| {
                     format!("cannot read soundcloud's answer for {}", shown(path))
                 })?;
                 if text.trim().is_empty() {
@@ -453,7 +454,7 @@ impl SoundCloudClient {
                 .and_then(|after| after.to_str().ok()?.parse().ok())
                 .map_or(Duration::from_secs(2), Duration::from_secs)
                 .min(SLOW_DOWN_CEILING);
-            let text = response.text().await.unwrap_or_default();
+            let text = response.text_within().await.unwrap_or_default();
             if status == StatusCode::FORBIDDEN && (protected || text.contains("captcha-delivery")) {
                 let url = serde_json::from_str::<Value>(&text)
                     .ok()

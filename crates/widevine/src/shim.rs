@@ -92,6 +92,10 @@ impl Shim {
     /// count of each subsample one after the other, and is empty when the whole buffer is
     /// encrypted.
     pub fn decrypt(&self, data: &[u8], key_id: &[u8], iv: &[u8], subs: &[u32]) -> Result<Vec<u8>> {
+        // the module reads as far as the runs say, whatever length comes with them
+        if subs.iter().map(|run| u64::from(*run)).sum::<u64>() > data.len() as u64 {
+            bail!("the subsamples run past their sample");
+        }
         let mut out = std::ptr::null_mut();
         let mut len = 0u32;
         let code = unsafe {

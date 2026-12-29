@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use engine::Loudness;
 use futures::stream::{self, StreamExt as _};
 use jiff::civil::Date;
+use music::answer::Bounded as _;
 use music::cover::{self, CoverLimits};
 use music::features::{
     CollectionRadio, IsrcLookup, NewReleases, PlaylistCovers, PlaylistOrder, Radio,
@@ -368,7 +369,7 @@ impl DeezerClient {
             .context("cannot reach the deezer gateway for deezer.ping")?;
         self.adopt_cookies(response.headers()).await;
         let text = response
-            .text()
+            .text_within()
             .await
             .context("cannot read the deezer gateway answer")?;
         let answer: Value = serde_json::from_str(&text)
@@ -517,7 +518,7 @@ impl DeezerClient {
             .context("cannot reach deezer's login")?
             .error_for_status()
             .context("deezer refused the arl login")?
-            .json()
+            .json_within()
             .await
             .context("deezer's login answered no json")?;
         wire::text(&answer, &["jwt"])
@@ -550,7 +551,7 @@ impl DeezerClient {
             .context("cannot reach deezer's upload")?
             .error_for_status()
             .context("deezer refused the picture")?
-            .json()
+            .json_within()
             .await
             .context("deezer's upload answered no json")?;
         match &answer["error"] {
@@ -597,7 +598,7 @@ impl DeezerClient {
             .context("cannot reach deezer's pipe")?
             .error_for_status()
             .context("deezer's pipe refused the request")?
-            .json()
+            .json_within()
             .await
             .context("deezer's pipe answered no json")
     }
@@ -697,7 +698,7 @@ impl DeezerClient {
         }
         self.adopt_cookies(response.headers()).await;
         let text = response
-            .text()
+            .text_within()
             .await
             .context("cannot read the deezer gateway answer")?;
         let answer: Value = serde_json::from_str(&text)
@@ -839,7 +840,7 @@ impl DeezerClient {
             return Err(Busy(response.status().as_u16().into()).into());
         }
         let text = response
-            .text()
+            .text_within()
             .await
             .context("cannot read the deezer api answer")?;
         let answer: Value = serde_json::from_str(&text)
@@ -1240,7 +1241,7 @@ impl DeezerClient {
             .send()
             .await
             .context("cannot reach the deezer media api")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the deezer media api answer")?;
         let entry = &answer["data"][0];

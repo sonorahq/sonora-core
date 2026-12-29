@@ -34,6 +34,9 @@ const UPDATER_VERSION: &str = "151.0.7922.173";
 /// The version the request claims to have, old enough that any answer is an update.
 const HAVE: &str = "1.4.9.1088";
 
+/// The most bytes the archive may take, several times what it does.
+const LARGEST_ARCHIVE: usize = 128 * 1024 * 1024;
+
 /// Google's terms, at the archive root.
 const LICENSE: &str = "LICENSE";
 
@@ -220,8 +223,8 @@ fn release(text: &str) -> Result<Release> {
         .filter_map(|url| url["url"].as_str())
         .map(str::to_string)
         .collect();
-    // https first: the service lists a plain http mirror ahead of it.
-    urls.sort_by_key(|url| !url.starts_with("https://"));
+    // the service lists plain http mirrors as well
+    urls.retain(|url| url.starts_with("https://"));
     ensure!(!urls.is_empty(), "the offer names nowhere to download from");
     Ok(Release {
         version,
@@ -242,18 +245,26 @@ async fn download(http: &reqwest::Client, release: &Release) -> Result<Vec<u8>> 
             .await
             .and_then(|response| response.error_for_status())
         {
-            Ok(response) => {
-                let bytes = response
-                    .bytes()
+            Ok(mut response) => {
+                let mut bytes = Vec::new();
+                while let Some(chunk) = response
+                    .chunk()
                     .await
-                    .context("cannot read the module archive")?;
+                    .context("cannot read the module archive")?
+                {
+                    ensure!(
+                        bytes.len() + chunk.len() <= LARGEST_ARCHIVE,
+                        "the module archive is too large"
+                    );
+                    bytes.extend_from_slice(&chunk);
+                }
                 let digest = Sha256::digest(&bytes);
                 let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
                 ensure!(
                     hex == release.sha256,
                     "the module archive does not match the checksum google announced"
                 );
-                return Ok(bytes.to_vec());
+                return Ok(bytes);
             }
             Err(error) => {
                 log::warn!("widevine: {url} did not answer: {error:#}");

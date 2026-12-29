@@ -107,7 +107,8 @@ pub(crate) fn parse(text: &str, base: &str) -> Result<Playlist> {
                 .split(',')
                 .next()
                 .and_then(|seconds| seconds.trim().parse::<f64>().ok())
-                .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
+                .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+                .map(music::length);
         } else if line.starts_with("#EXT-X-BYTERANGE") {
             // Segments that are ranges of one file would each be fetched whole.
             bail!("the playlist cuts its segments by byte range");
@@ -247,4 +248,20 @@ fn hex(text: &str) -> Option<Vec<u8>> {
         .step_by(2)
         .map(|at| u8::from_str_radix(digits.get(at..at + 2)?, 16).ok())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segments_of_absurd_length_still_add_up() {
+        let playlist = parse(
+            "#EXTM3U\n#EXTINF:18000000000000000000,\na\n#EXTINF:18000000000000000000,\nb\n#EXT-X-ENDLIST",
+            "https://a.example/p",
+        )
+        .unwrap();
+        assert_eq!(playlist.starts().len(), 2);
+        assert!(playlist.length() >= playlist.starts()[1]);
+    }
 }

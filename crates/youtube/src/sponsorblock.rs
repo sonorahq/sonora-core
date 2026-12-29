@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use music::SkipSegment;
+use music::answer::Bounded as _;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
@@ -71,7 +72,7 @@ impl SponsorBlock {
         let videos: Vec<Video> = response
             .error_for_status()
             .context("sponsorblock refused the lookup")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the sponsorblock response")?;
         Ok(videos

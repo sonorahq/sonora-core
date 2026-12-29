@@ -16,6 +16,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
+use music::answer::Bounded as _;
 use music::{PromptSink, SignInFailure, SignInProblem, SignInPrompt, credentials};
 use serde::{Deserialize, Serialize};
 
@@ -175,7 +176,7 @@ pub(crate) async fn device(http: &reqwest::Client, prompt: &PromptSink) -> Resul
         .context("cannot reach tidal to start the sign-in")?
         .error_for_status()
         .context("tidal refused to start the sign-in")?
-        .json()
+        .json_within()
         .await
         .context("cannot read the tidal sign-in code")?;
     // Tidal answers both links without a scheme, and may leave either out.
@@ -230,13 +231,13 @@ pub(crate) async fn device(http: &reqwest::Client, prompt: &PromptSink) -> Resul
         // Tidal hands an approval out once, so an answer that cannot be read means approving
         // a new code.
         if response.status().is_success() {
-            let token: Token = response.json().await.context(
+            let token: Token = response.json_within().await.context(
                 "cannot read the tidal sign-in approval, so the code has to be approved again",
             )?;
             return credentials_from(token, None);
         }
         let status = response.status();
-        let refusal: Refusal = response.json().await.unwrap_or_default();
+        let refusal: Refusal = response.json_within().await.unwrap_or_default();
         match refusal.error.as_str() {
             "authorization_pending" => {}
             // A busy or failing Tidal names no OAuth error, and is given more room the way a
@@ -378,7 +379,7 @@ async fn renew(http: &reqwest::Client, stale: &Credentials, client: Client) -> R
         .context("cannot reach tidal to renew the session")?;
     let status = response.status();
     if !status.is_success() {
-        let refusal: Refusal = response.json().await.unwrap_or_default();
+        let refusal: Refusal = response.json_within().await.unwrap_or_default();
         let reason = format!(
             "tidal would not renew the session: {} ({status}, {})",
             refusal.error,
@@ -395,7 +396,7 @@ async fn renew(http: &reqwest::Client, stale: &Credentials, client: Client) -> R
         };
     }
     let token: Token = response
-        .json()
+        .json_within()
         .await
         .context("cannot read the renewed tidal session")?;
     credentials_from(token, Some(stale))

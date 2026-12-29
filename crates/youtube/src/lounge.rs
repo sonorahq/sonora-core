@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE;
+use music::answer::Bounded as _;
 use reqwest::{RequestBuilder, StatusCode};
 use serde_json::Value;
 use sha1::{Digest as _, Sha1};
@@ -182,7 +183,7 @@ impl Lounge {
             .error_for_status()
             .context("youtube refused the bind to the screen")?;
         let text = response
-            .text()
+            .text_within()
             .await
             .context("cannot read the youtube bind")?;
         {
@@ -339,7 +340,7 @@ impl Lounge {
             .context("cannot ask youtube for a lounge token")?
             .error_for_status()
             .context("youtube refused a lounge token")?
-            .json()
+            .json_within()
             .await
             .context("cannot read the lounge token")?;
         answer["screens"][0]["loungeToken"]

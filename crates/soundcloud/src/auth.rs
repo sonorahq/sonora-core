@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use music::answer::Bounded as _;
 use music::credentials;
 use reqwest::header::HeaderName;
 use serde::{Deserialize, Serialize};
@@ -308,9 +309,8 @@ async fn fetch(http: &reqwest::Client, url: &str) -> Result<String> {
         .send()
         .await?
         .error_for_status()?
-        .text()
+        .text_within()
         .await
-        .map_err(Into::into)
 }
 
 /// Every script bundle url the page names, in page order.

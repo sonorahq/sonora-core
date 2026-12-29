@@ -2,6 +2,7 @@
 //! levels SoundCloud keeps as a JSON file beside the track's media.
 
 use anyhow::{Context as _, Result};
+use music::answer::Bounded as _;
 use serde_json::Value;
 
 use crate::client::{PATIENCE, SoundCloudClient};
@@ -31,7 +32,7 @@ impl SoundCloudClient {
             .send()
             .await?
             .error_for_status()?
-            .json()
+            .json_within()
             .await
             .context("cannot read the waveform")?;
         Ok(levels(&drawn))

@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
 use music::Stream;
+use music::answer::Bounded as _;
 use music::connect::Collection;
 use serde_json::{Value, json};
 
@@ -92,7 +93,7 @@ pub(crate) async fn send(client: &TidalClient, event: &Value) -> Result<()> {
         .await
         .context("cannot reach tidal to report the play")?;
     let status = response.status();
-    let answer = response.text().await.unwrap_or_default();
+    let answer = response.text_within().await.unwrap_or_default();
     // the batch is answered with a 200 even when it takes no event
     if !status.is_success() || !answer.contains("<SendMessageBatchResultEntry>") {
         bail!("tidal did not take the play ({status})");
