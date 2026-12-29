@@ -63,7 +63,7 @@ pub async fn search(api: &YtMusic, query: &str) -> Result<Vec<SavedArtist>> {
 
 /// An artist out of a library or search row. Only a channel id (`UC…`) counts, which leaves
 /// out the profiles and podcasts a row can also point at.
-fn saved_artist(renderer: &Value) -> Option<SavedArtist> {
+pub(crate) fn saved_artist(renderer: &Value) -> Option<SavedArtist> {
     let id = renderer
         .str_at(&["navigationEndpoint", "browseEndpoint", "browseId"])
         .or_else(|| {

@@ -1,15 +1,19 @@
-//! Track search and the order of a whole search. Both go out signed out, as every search of this
-//! provider does, because YouTube files each signed-in search in the account's search history and
-//! the app searches while the query is still being typed.
+//! Track search, the order of a whole search and the rows YouTube Music suggests for a query. All
+//! of them go out signed out, as every search of this provider does, because YouTube files each
+//! signed-in search in the account's search history and the app searches while the query is still
+//! being typed.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use music::{Found, Mixed};
 use serde_json::{Value, json};
 use ytmusic::nav::Nav as _;
 use ytmusic::{Client, Track, YtMusic, parse};
+
+use crate::{subscriptions, wire};
 
 /// How long the results wait on an optional search before going out without it.
 const OPTIONAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -30,6 +34,114 @@ const VIDEO_WORDS: &[&str] = &[
 ];
 /// The words that open a list of guests in the brackets of a title.
 const GUEST_WORDS: &[&str] = &["feat", "feat.", "featuring", "ft", "ft.", "with"];
+/// How long no search is sent after Google refused one. A refusal lasts about ten minutes, and
+/// asking on keeps the network refused for longer.
+const PAUSE: Duration = Duration::from_secs(10 * 60);
+
+/// When Google last refused a search from this network. It refuses the searches alone, so the
+/// suggestions and every page still load meanwhile.
+#[derive(Default)]
+pub struct Refusal(Mutex<Option<Instant>>);
+
+impl Refusal {
+    pub fn note(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    }
+
+    /// Whether a search sent now would most likely be refused again.
+    pub fn stands(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some_and(|at| at.elapsed() < PAUSE)
+    }
+}
+
+/// What YouTube Music suggests while a query is typed, sorted by kind.
+#[derive(Default)]
+pub struct Suggested {
+    pub tracks: Vec<Track>,
+    pub albums: Vec<ytmusic::Album>,
+    pub playlists: Vec<ytmusic::Playlist>,
+    pub artists: Vec<music::SavedArtist>,
+    mixed: Mixed,
+}
+
+impl Suggested {
+    /// Reads the rows of a suggestions answer, which come in one ranking across every kind.
+    fn read(response: &Value) -> Self {
+        let mut suggested = Self::default();
+        let rows = parse::find_renderers(response, "musicResponsiveListItemRenderer");
+        for (at, row) in rows.into_iter().enumerate() {
+            if let Some(album) = parse::list_item_album(row) {
+                suggested.albums.push(album);
+                suggested.mixed.albums.push(at);
+            } else if let Some(playlist) = parse::list_item_playlist(row) {
+                suggested.playlists.push(playlist);
+                suggested.mixed.playlists.push(at);
+            } else if let Some(artist) = subscriptions::saved_artist(row) {
+                suggested.artists.push(artist);
+                suggested.mixed.artists.push(at);
+            } else if let Some(track) =
+                parse::list_item_track(row).filter(|track| track.video_id.is_some())
+            {
+                suggested.tracks.push(credited(track));
+                suggested.mixed.tracks.push(at);
+            }
+        }
+        suggested
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tracks.is_empty()
+            && self.albums.is_empty()
+            && self.playlists.is_empty()
+            && self.artists.is_empty()
+    }
+
+    /// The rows as the answer to a search, in YouTube's order.
+    pub fn found(self) -> Found {
+        Found {
+            tracks: Ok(self.tracks.into_iter().map(wire::track).collect()),
+            albums: Ok(self.albums.into_iter().map(wire::album).collect()),
+            playlists: Ok(self
+                .playlists
+                .into_iter()
+                .map(|playlist| wire::playlist(playlist, false, false))
+                .collect()),
+            artists: Ok(self.artists),
+            mixed: Some(self.mixed),
+        }
+    }
+}
+
+/// Drops the kind and the play count from the artists of a suggested row. The parser takes every
+/// text of a subtitle without links for a name.
+fn credited(mut track: Track) -> Track {
+    if track.artists.iter().all(|artist| artist.id.is_none()) {
+        track.artists.retain(|artist| {
+            !matches!(artist.name.as_str(), "Song" | "Video")
+                && !artist.name.ends_with(" plays")
+                && !artist.name.ends_with(" views")
+        });
+    }
+    track
+}
+
+/// The songs, albums, playlists and artists YouTube Music suggests for `query`, a handful at most
+/// and none for a query it does not know.
+pub async fn suggestions(api: &YtMusic, query: &str) -> Result<Suggested> {
+    let response = api
+        .execute_with(
+            "music/get_search_suggestions",
+            Client::Music,
+            json!({ "input": query }),
+            false,
+        )
+        .await
+        .context("cannot read the search suggestions")?;
+    Ok(Suggested::read(&response))
+}
 
 /// Songs first, then music videos, since YouTube Music indexes both and a video may be the only
 /// upload of a track. A failed or slow video search leaves the songs standing.
@@ -329,5 +441,70 @@ mod tests {
             recording("Get Lucky")
         );
         assert_ne!(recording("Thriller (2003 Edit)"), recording("Thriller"));
+    }
+
+    /// A suggested row with a title that leads to `target` and the texts of its subtitle.
+    fn row(title: &str, target: Value, subtitle: Value) -> Value {
+        let column = |runs: Value| json!({ "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": runs } } });
+        json!({
+            "musicResponsiveListItemRenderer": {
+                "navigationEndpoint": target,
+                "flexColumns": [
+                    column(json!([{ "text": title, "navigationEndpoint": target }])),
+                    column(subtitle),
+                ],
+            }
+        })
+    }
+
+    fn page(id: &str, kind: &str) -> Value {
+        json!({
+            "browseEndpoint": {
+                "browseId": id,
+                "browseEndpointContextSupportedConfigs": {
+                    "browseEndpointContextMusicConfig": { "pageType": kind }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn suggested_rows_are_sorted_by_kind_and_keep_their_places() {
+        let watch = |id: &str| json!({ "watchEndpoint": { "videoId": id } });
+        let dot = json!({ "text": " • " });
+        let response = json!({ "contents": [
+            { "searchSuggestionRenderer": { "suggestion": { "runs": [{ "text": "queen" }] } } },
+            row("Queen", page("UCqueen", "MUSIC_PAGE_TYPE_ARTIST"), json!([{ "text": "9M" }])),
+            row(
+                "Bohemian Rhapsody",
+                watch("song"),
+                json!([
+                    { "text": "Song" },
+                    dot,
+                    { "text": "Queen", "navigationEndpoint": page("UCqueen", "MUSIC_PAGE_TYPE_ARTIST") },
+                    dot,
+                    { "text": "2.7B plays" },
+                ]),
+            ),
+            row(
+                "Jazz",
+                page("MPREb_jazz", "MUSIC_PAGE_TYPE_ALBUM"),
+                json!([{ "text": "Album" }, dot, { "text": "Queen" }, dot, { "text": "1978" }]),
+            ),
+            row(
+                "Live Aid",
+                watch("video"),
+                json!([{ "text": "Video" }, dot, { "text": "59M views" }]),
+            ),
+        ] });
+
+        let suggested = Suggested::read(&response);
+
+        assert_eq!(suggested.mixed.artists, [0]);
+        assert_eq!(suggested.mixed.tracks, [1, 3]);
+        assert_eq!(suggested.mixed.albums, [2]);
+        assert_eq!(suggested.tracks[0].artists[0].name, "Queen");
+        assert!(suggested.tracks[1].artists.is_empty());
+        assert_eq!(suggested.albums[0].year, Some(1978));
     }
 }
