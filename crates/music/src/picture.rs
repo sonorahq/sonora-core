@@ -132,6 +132,12 @@ pub fn is_distrusted(address: &str) -> bool {
     })
 }
 
+/// Whether `address` is one on the web. Anything else can name a file, a device or a share on the network,
+/// so what a server says of a picture has to pass this before it is drawn.
+pub fn is_web(address: &str) -> bool {
+    Url::parse(address).is_ok_and(|url| on_web(&url))
+}
+
 /// Whether a picture address another listener sent may be used at all. It has to be a short https
 /// one that names neither a private address nor a server of this listener's own.
 pub fn accepts(address: &str) -> bool {

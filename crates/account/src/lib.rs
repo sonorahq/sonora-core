@@ -267,10 +267,13 @@ pub fn song(provider: &str, track: &Track) -> Song {
 }
 
 /// The track that `song` stands for on a device signed in to the same service. It cannot be played
-/// when it is a file of another device.
+/// when it is a file of another device. What the server says may only name a song of a service and a
+/// cover on the web, never a file, a share or a stream for this device to open.
 pub fn track(song: &Song) -> Track {
     let names: Vec<&str> = song.artists.iter().map(|artist| &*artist.name).collect();
-    let id = (!song.track.is_empty()).then(|| TrackId::from(song.track.as_str()));
+    let id = (!song.track.is_empty())
+        .then(|| TrackId::from(song.track.as_str()))
+        .filter(|id| id.provider().is_some());
     Track {
         playable: id.is_some(),
         id,
@@ -287,8 +290,12 @@ pub fn track(song: &Song) -> Track {
             .collect(),
         album: song.album.as_str().into(),
         album_id: song.album_id.as_deref().map(ItemId::read),
-        cover: song.cover.as_deref().map(Into::into),
-        duration: Duration::from_millis(song.duration_ms),
+        cover: song
+            .cover
+            .as_deref()
+            .filter(|cover| picture::is_web(cover))
+            .map(Into::into),
+        duration: music::length(Duration::from_millis(song.duration_ms)),
         explicit: song.explicit,
         ..Track::default()
     }
@@ -410,5 +417,37 @@ mod tests {
         ] {
             assert_eq!(super::address(typed).as_deref(), address, "{typed}");
         }
+    }
+
+    #[test]
+    fn a_song_of_the_account_names_nothing_on_this_device() {
+        let told = |id: &str, cover: &str| {
+            track(&Song {
+                track: id.to_owned(),
+                cover: Some(cover.to_owned()),
+                duration_ms: u64::MAX,
+                ..Song::default()
+            })
+        };
+        for id in [
+            "local:/home/ada/Song.flac",
+            r"local:\\files.example\share\Song.flac",
+            "station:http://192.168.0.1/",
+        ] {
+            let track = told(id, "https://a.example/1.jpg");
+            assert!(track.id.is_none() && !track.playable, "{id}");
+            assert!(track.cover.is_some());
+        }
+        for cover in [
+            "file:///dev/zero",
+            r"file://\\files.example\share\1.png",
+            r"\\files.example\share\1.png",
+            "/home/ada/1.png",
+        ] {
+            let track = told("7", cover);
+            assert_eq!(track.cover, None, "{cover}");
+            assert!(track.id.is_some() && track.playable);
+        }
+        assert_eq!(told("7", "").duration, music::LONGEST_TRACK);
     }
 }

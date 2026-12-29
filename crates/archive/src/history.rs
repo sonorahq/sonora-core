@@ -996,6 +996,46 @@ mod tests {
         }
 
         #[test]
+        fn a_play_of_another_device_names_nothing_on_this_one() {
+            use wire::{Play, Song};
+
+            let (_folder, store) = device();
+            store.join().unwrap();
+            let play = |id: &str, cover: &str, at: i64| Play {
+                at,
+                song: Song {
+                    provider: "local".into(),
+                    track: id.into(),
+                    name: id.into(),
+                    cover: Some(cover.into()),
+                    duration_ms: u64::MAX,
+                    ..Song::default()
+                },
+                ..Play::default()
+            };
+            let told = History {
+                plays: vec![
+                    play("local:/home/ada/Song.flac", "https://a.example/1", HOUR),
+                    play("station:http://192.168.0.1/", "https://a.example/1", HOUR),
+                    play("1", "file:///dev/zero", HOUR),
+                    play("2", "https://a.example/1", 2 * HOUR),
+                ],
+                ..History::default()
+            };
+            assert!(exchange(&store, told).1);
+            let shown = store.load("spotify:ada", Some("local")).unwrap();
+            let shown: Vec<_> = shown
+                .iter()
+                .map(|track| (&*track.name, track.cover.as_deref(), track.duration))
+                .collect();
+            let long = music::LONGEST_TRACK;
+            assert_eq!(
+                shown,
+                [("2", Some("https://a.example/1"), long), ("1", None, long)]
+            );
+        }
+
+        #[test]
         fn removals_travel_and_an_edit_made_meanwhile_wins() {
             let (_folder, store) = device();
             store

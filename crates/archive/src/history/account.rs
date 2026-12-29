@@ -4,10 +4,11 @@
 //! `account_changes` until the server has it.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use music::cover::is_public;
-use music::{ArtistRef, ItemId, TrackId};
+use music::{ArtistRef, ItemId, TrackId, picture};
 use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
 use sha2::{Digest as _, Sha256};
 use wire::{Artist, History, MOST_CHANGES, Play, PlayKey, SAME_PLAY_MS, Song, Sync, Synced};
@@ -226,8 +227,12 @@ impl Store {
 
     /// Writes a play of another device into the log, unless the log has it. Returns whether it was
     /// new. One without a cover, which the server never holds for a song of the listener's own server,
-    /// takes the cover the log has for that song.
+    /// takes the cover the log has for that song. No device tells of a file or a station by its address,
+    /// so a play that names one stays out.
     fn learn_play(&self, transaction: &Transaction, play: &Play, key: &PlayKey) -> Result<bool> {
+        if TrackId::from(play.song.track.as_str()).provider().is_none() {
+            return Ok(false);
+        }
         hear(
             transaction,
             &key.provider,
@@ -281,8 +286,8 @@ impl Store {
                     serde_json::to_string(&artists).unwrap_or_default(),
                     song.album,
                     song.album_id,
-                    song.cover,
-                    song.duration_ms as i64,
+                    song.cover.as_deref().filter(|cover| picture::is_web(cover)),
+                    music::length(Duration::from_millis(song.duration_ms)).as_millis() as i64,
                     song.explicit,
                 ])
             })
