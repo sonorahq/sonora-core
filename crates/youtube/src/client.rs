@@ -146,7 +146,8 @@ impl YouTubeClient {
     }
 
     /// Fills in the length of every track that came without one, as the cards of a shelf do. The
-    /// queue endpoint answers for all of them at once, and a track it leaves out stays without.
+    /// queue endpoint answers for all of them at once, and a track it leaves out stays without. It
+    /// also names the artists of a track listed without any, as a suggested video is.
     pub(crate) async fn hydrate_durations(&self, tracks: &mut [ytmusic::Track]) {
         let bare: Vec<&str> = tracks
             .iter()
@@ -171,17 +172,20 @@ impl YouTubeClient {
                 return;
             }
         };
-        let lengths: HashMap<String, Duration> =
+        let listed: HashMap<String, ytmusic::Track> =
             ytmusic::parse::find_renderers(&queue, "playlistPanelVideoRenderer")
                 .into_iter()
                 .filter_map(ytmusic::parse::panel_track)
-                .filter_map(|track| Some((track.video_id?, track.duration?)))
+                .filter_map(|track| Some((track.video_id.clone()?, track)))
                 .collect();
         for track in tracks.iter_mut().filter(|track| track.duration.is_none()) {
-            track.duration = track
-                .video_id
-                .as_ref()
-                .and_then(|id| lengths.get(id).copied());
+            let Some(queued) = track.video_id.as_ref().and_then(|id| listed.get(id)) else {
+                continue;
+            };
+            track.duration = queued.duration;
+            if track.artists.is_empty() {
+                track.artists = queued.artists.clone();
+            }
         }
     }
 
