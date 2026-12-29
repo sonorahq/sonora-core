@@ -635,7 +635,11 @@ fn separate_background(line: &mut LyricsLine) {
             continue;
         }
         let words = placements.as_ref().and_then(|placements| {
-            let words = folded(line.words.as_ref()?.iter().zip(placements).filter_map(
+            // words are placed in order, so the ones a span holds stand together
+            let from = placements.partition_point(|placed| placed.end <= span.inner.start);
+            let to = placements.partition_point(|placed| placed.start < span.inner.end);
+            let held = line.words.as_ref()?.get(from..to)?;
+            let words = folded(held.iter().zip(&placements[from..to]).filter_map(
                 |(word, placed)| {
                     let start = placed.start.max(span.inner.start);
                     let end = placed.end.min(span.inner.end);
@@ -747,9 +751,10 @@ fn without_spans(text: &str, spans: &[Parenthetical]) -> String {
 fn word_without_spans(text: &str, placed: &Range<usize>, spans: &[Parenthetical]) -> String {
     let mut primary = String::new();
     let mut cursor = placed.start;
-    for span in spans
+    let from = spans.partition_point(|span| span.outer.end <= placed.start);
+    for span in spans[from..]
         .iter()
-        .filter(|span| span.outer.start < placed.end && span.outer.end > placed.start)
+        .take_while(|span| span.outer.start < placed.end)
     {
         let end = span.outer.start.min(placed.end);
         if cursor < end {

@@ -250,7 +250,10 @@ struct Piece {
 
 fn writers(text: &str) -> Vec<String> {
     let mut writers = Vec::new();
-    for line in text.lines().filter(|line| line.starts_with('{')) {
+    for line in lyrics::fitting(text)
+        .lines()
+        .filter(|line| line.starts_with('{'))
+    {
         let Ok(credit) = serde_json::from_str::<Credit>(line) else {
             continue;
         };

@@ -1,10 +1,11 @@
-//! Names cut to a length that can be drawn. A file's tags, a session member and a server on the
-//! listener's own network can call a song anything, and measuring a name of a few hundred kilobytes
-//! made of combining marks holds the window for minutes, again at each launch while it is saved.
+//! Names cut to a length that can be drawn. A file's tags, a session member, a published lyrics
+//! sheet and a server on the listener's own network can call a song anything, and measuring a name
+//! of a few hundred kilobytes made of combining marks holds the window for minutes, again at each
+//! launch while it is saved.
 
 use std::sync::Arc;
 
-use crate::{Album, ArtistRef, Credit, Playlist, SavedArtist, Track};
+use crate::{Album, ArtistRef, Credit, LyricsHit, Playlist, SavedArtist, Track};
 
 /// The most bytes a name keeps, as the official session server allows.
 const LONGEST: usize = 1024;
@@ -109,6 +110,25 @@ impl Credit {
     pub fn fitted(mut self) -> Self {
         name(&mut self.name);
         name(&mut self.role);
+        self
+    }
+}
+
+impl LyricsHit {
+    /// The hit with every name on it cut to a length that can be drawn. The sheet itself stays as
+    /// it is.
+    pub fn fitted(mut self) -> Self {
+        name(&mut self.title);
+        name(&mut self.artist);
+        self.album.iter_mut().for_each(name);
+        list(&mut self.writers);
+        if let Some(submitter) = self
+            .attribution
+            .as_mut()
+            .and_then(|attribution| attribution.submitter.as_mut())
+        {
+            name(&mut submitter.name);
+        }
         self
     }
 }

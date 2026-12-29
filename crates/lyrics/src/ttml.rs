@@ -13,6 +13,10 @@ const ORIGIN: &str = "https://lrc.red/ns/src";
 const BACKGROUND: &str = "x-bg";
 /// How deep a sheet may nest its elements. Real ones stay under ten.
 const DEEPEST: usize = 64;
+/// The most attributes one element may have, and the most namespaces a sheet may declare. Real ones
+/// have a handful. The parser compares every attribute with the others of its element and copies the
+/// namespaces of a parent to each child that declares one, so both grow with the square of a sheet.
+const MOST_MARKS: usize = 1_000;
 const ASIDES: [&str; 2] = ["x-translation", "x-roman"];
 
 pub struct Sheet {
@@ -22,11 +26,14 @@ pub struct Sheet {
     pub origin: Option<String>,
 }
 
-/// Reads a TTML sheet, and refuses one larger than [`LARGEST_SHEET`](crate::LARGEST_SHEET) or nested
-/// deeper than any song needs.
+/// Reads a TTML sheet, and refuses one larger than [`LARGEST_SHEET`](crate::LARGEST_SHEET), nested
+/// deeper than any song needs or marked up with more than [`MOST_MARKS`].
 pub fn parse(xml: &str) -> Result<Sheet> {
     if xml.len() > crate::LARGEST_SHEET {
         bail!("the ttml is too large");
+    }
+    if !is_plainly_marked(xml) {
+        bail!("the ttml has too many attributes");
     }
     let document = Document::parse(xml).context("cannot read the ttml")?;
     if !is_shallow(&document) {
@@ -65,6 +72,15 @@ pub fn parse(xml: &str) -> Result<Sheet> {
             .attribute((ORIGIN, "src"))
             .map(str::to_owned),
     })
+}
+
+/// Whether a sheet stays within [`MOST_MARKS`], told before it is parsed. No attribute may hold a `<`,
+/// so what stands between two of them has every attribute of an element.
+fn is_plainly_marked(xml: &str) -> bool {
+    xml.matches("xmlns").count() <= MOST_MARKS
+        && xml
+            .split('<')
+            .all(|element| element.matches('=').count() <= MOST_MARKS)
 }
 
 /// Whether no element sits deeper than [`DEEPEST`], since spans are read by recursion. Nodes come in
@@ -286,6 +302,22 @@ mod tests {
             "</span>".repeat(deep)
         );
         assert!(parse(&xml).is_err());
+    }
+
+    /// Each child that declares a namespace takes a copy of every one above it, which costs hundreds of
+    /// megabytes at the size a sheet may have.
+    #[test]
+    fn a_sheet_of_nothing_but_marks_is_refused() {
+        let many =
+            |mark: &str| -> String { (0..20_000).map(|at| format!(" {mark}{at}=\"a\"")).collect() };
+        for marks in [many("xmlns:n"), many("n")] {
+            let xml = format!(
+                "<tt{marks}><body>{}</body></tt>",
+                "<p xmlns:own=\"a\"/>".repeat(100)
+            );
+            assert!(xml.len() < crate::LARGEST_SHEET);
+            assert!(parse(&xml).is_err());
+        }
     }
 
     #[test]

@@ -38,8 +38,8 @@ pub fn fitting(text: &str) -> &str {
 const MOST_LINES: usize = 3_000;
 /// The most bytes of one line, enough for a verse written without a break.
 const LONGEST_LINE: usize = 4_096;
-/// The most bytes of a line timed word by word. A phone draws every letter of such a line as a piece of
-/// its own.
+/// The most bytes of a line timed word by word, and the most words it has. A phone draws every letter
+/// of such a line as a piece of its own.
 const LONGEST_TIMED: usize = 1_500;
 /// The most voices beside the lead of one line.
 const MOST_LANES: usize = 8;
@@ -64,7 +64,12 @@ fn fit(lyrics: &mut Lyrics) {
         }
         Lyrics::Synced { lines } => {
             let short = |text: &str, words: &Option<Vec<LyricsWord>>| match words {
-                Some(_) => text.len() <= LONGEST_TIMED,
+                // a sheet can time words its line does not say, so they are counted on their own
+                Some(words) => {
+                    text.len() <= LONGEST_TIMED
+                        && words.len() <= LONGEST_TIMED
+                        && words.iter().map(|word| word.text.len()).sum::<usize>() <= LONGEST_TIMED
+                }
                 None => text.len() <= LONGEST_LINE,
             };
             let fits = |line: &LyricsLine| {
@@ -198,6 +203,7 @@ pub fn rank_with_priority(
     };
     let mut scored: Vec<(u8, usize, i64, LyricsHit)> = hits
         .into_iter()
+        .map(LyricsHit::fitted)
         .filter(|hit| eligible(query, hit))
         .map(|mut hit| {
             fit(&mut hit.lyrics);
@@ -532,7 +538,7 @@ pub fn active_word(words: &[LyricsWord], at: Duration) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use music::{Lyrics, Voice};
+    use music::{Lyrics, LyricsAttribution, LyricsSubmitter, Voice};
 
     fn hit(title: &str, artist: &str, seconds: u64, synced: bool) -> LyricsHit {
         LyricsHit {
@@ -954,5 +960,53 @@ mod tests {
         };
         assert_eq!(lines.len(), MOST_LINES);
         assert!(lines.iter().all(|line| line.text.len() <= LONGEST_LINE));
+    }
+
+    #[test]
+    fn a_short_line_cannot_carry_endless_words() {
+        for (count, text) in [(100_000, ""), (1, "e\u{301}".repeat(100_000).as_str())] {
+            let word = LyricsWord {
+                start: Duration::ZERO,
+                end: Duration::ZERO,
+                text: text.to_owned(),
+            };
+            let mut sheet = Lyrics::Synced {
+                lines: vec![LyricsLine {
+                    words: Some(vec![word; count]),
+                    ..line(0, 1, "la")
+                }]
+                .into(),
+            };
+            fit(&mut sheet);
+            let Lyrics::Synced { lines } = sheet else {
+                panic!("still synced");
+            };
+            assert_eq!((lines[0].text.as_str(), &lines[0].words), ("la", &None));
+        }
+    }
+
+    #[test]
+    fn the_credits_of_a_sheet_come_out_drawable() {
+        let endless = "e\u{301}".repeat(100_000);
+        let hit = LyricsHit {
+            writers: vec![endless.clone(); 500],
+            attribution: Some(LyricsAttribution {
+                submitter: Some(LyricsSubmitter {
+                    name: endless,
+                    ..LyricsSubmitter::default()
+                }),
+                ..LyricsAttribution::default()
+            }),
+            ..hit("Jaded", "Spiritbox", 263, true)
+        };
+        let ranked = rank(&query(), vec![hit]);
+        let hit = &ranked[0];
+        assert!(hit.writers.len() <= 100);
+        assert!(hit.writers.iter().all(|writer| writer.len() <= 1024));
+        let submitter = hit
+            .attribution
+            .as_ref()
+            .and_then(|credit| credit.submitter.as_ref());
+        assert!(submitter.is_some_and(|submitter| submitter.name.len() <= 1024));
     }
 }

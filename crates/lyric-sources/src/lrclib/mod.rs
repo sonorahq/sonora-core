@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -164,7 +165,13 @@ fn hit(found: Found) -> Option<LyricsHit> {
     })
 }
 
+/// The lines of a lyricsfile, or `None` for one that does not read, has none or is larger than any
+/// song needs.
 fn filed(text: &str) -> Option<Vec<LyricsLine>> {
+    if text.len() > lyrics::LARGEST_SHEET {
+        log::warn!("lyrics: a lrclib lyricsfile is too large");
+        return None;
+    }
     let file: LyricsFile = serde_saphyr::from_str(text)
         .inspect_err(|error| log::warn!("lyrics: cannot read a lrclib lyricsfile: {error}"))
         .ok()?;
@@ -191,21 +198,22 @@ fn filed(text: &str) -> Option<Vec<LyricsLine>> {
 /// Whether a lyricsfile keeps time with the LRC of its own entry. Some entries carry a
 /// lyricsfile whose every line starts seconds late, so one whose shared lines sit more than
 /// [`DRIFT`] from the LRC at the median loses to it. Fewer than [`SHARED`] shared lines count as
-/// agreeing.
+/// agreeing. The lines of `synced` are in order.
 fn agrees(filed: &[LyricsLine], synced: &[LyricsLine]) -> bool {
-    let keyed: Vec<(String, Duration)> = synced
-        .iter()
-        .map(|line| (folded(&line.text), line.start))
-        .filter(|(key, _)| !key.is_empty())
-        .collect();
+    let mut sung: HashMap<String, Vec<Duration>> = HashMap::new();
+    for line in synced {
+        sung.entry(folded(&line.text)).or_default().push(line.start);
+    }
+    sung.remove("");
     let mut gaps: Vec<i128> = filed
         .iter()
         .filter_map(|line| {
-            let key = folded(&line.text);
-            keyed
+            let starts = sung.get(&folded(&line.text))?;
+            let next = starts.partition_point(|start| *start < line.start);
+            starts[next.saturating_sub(1)..]
                 .iter()
-                .filter(|(other, _)| *other == key)
-                .map(|(_, start)| line.start.as_millis() as i128 - start.as_millis() as i128)
+                .take(2)
+                .map(|start| line.start.as_millis() as i128 - start.as_millis() as i128)
                 .min_by_key(|gap| gap.unsigned_abs())
         })
         .collect();
@@ -322,6 +330,15 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].words.is_none());
         assert_eq!(lines[0].text, "Birds flying high");
+    }
+
+    #[test]
+    fn a_lyricsfile_larger_than_any_song_is_not_read() {
+        let line = "- text: la\n  start_ms: 1\n";
+        let endless = line.repeat(lyrics::LARGEST_SHEET / line.len() + 1);
+
+        assert!(filed(&format!("lines:\n{line}")).is_some());
+        assert!(filed(&format!("lines:\n{endless}")).is_none());
     }
 
     #[test]
