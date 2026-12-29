@@ -58,6 +58,8 @@ pub(crate) fn start(remote: String, account: Option<Account>) -> Arc<Connect> {
     let http = reqwest::Client::builder()
         .connect_timeout(CONNECT)
         .read_timeout(SILENCE)
+        // the lounge headers hold what the account signs in with, which reqwest passes on
+        .redirect(music::link::same_host())
         .build()
         .unwrap_or_default();
     let shared = Arc::new(Shared {

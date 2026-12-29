@@ -357,6 +357,7 @@ impl AppleClient {
         let http = reqwest::Client::builder()
             .user_agent(AGENT)
             .connect_timeout(CONNECT)
+            .redirect(auth::redirects())
             .build()
             .context("cannot build the apple http client")?;
         let bearer = auth::bearer(&http).await?;

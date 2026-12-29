@@ -727,6 +727,8 @@ fn http() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent(auth::AGENT)
         .connect_timeout(Duration::from_secs(10))
+        // the datadome header is not among those reqwest drops on the way to another host
+        .redirect(music::link::same_host())
         .build()
         .context("cannot build the soundcloud http client")
 }

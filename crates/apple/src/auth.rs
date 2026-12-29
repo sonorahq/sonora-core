@@ -46,6 +46,9 @@ const MARGIN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// one would otherwise hold the sign-in for minutes.
 const PATIENCE: Duration = Duration::from_secs(30);
 
+/// How many redirects one request follows.
+const REDIRECTS: usize = 10;
+
 /// The bearer token this process is using. It is the same for every visitor and lasts months,
 /// so it is read once and kept on disk for the next launch.
 static BEARER: Mutex<Option<String>> = Mutex::new(None);
@@ -193,6 +196,28 @@ fn keep(token: &str) {
     }
 }
 
+/// Whether `url` is one of Apple's own servers behind tls, which is all the account token may go to.
+pub(crate) fn trusted(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|host| host == "apple.com" || host.ends_with(".apple.com"))
+}
+
+/// Follows redirects among Apple's servers and never from them to another, since reqwest passes the
+/// header with the account token on.
+pub(crate) fn redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().iter().any(trusted) && !trusted(attempt.url()) {
+            attempt.error("redirect leaves apple")
+        } else if attempt.previous().len() > REDIRECTS {
+            attempt.error("too many redirects")
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
 /// When a JWT stops being accepted, read from the `exp` claim of its payload.
 fn expiry(token: &str) -> Option<SystemTime> {
     let payload = URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?;
@@ -270,6 +295,15 @@ fn jwt(body: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_apple_behind_tls_is_trusted_with_the_account_token() {
+        let trusted = |url: &str| trusted(&reqwest::Url::parse(url).unwrap());
+        assert!(trusted("https://aod.itunes.apple.com/a"));
+        assert!(!trusted("http://aod.itunes.apple.com/a"));
+        assert!(!trusted("https://pineapple.com/a"));
+        assert!(!trusted("https://apple.com.a.example/a"));
+    }
 
     #[test]
     fn takes_the_user_token_out_of_a_cookie_header() {
