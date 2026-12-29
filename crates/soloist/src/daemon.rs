@@ -182,13 +182,22 @@ fn reap(data: &Path, program: &Path) {
     std::fs::remove_file(data.join(PID)).ok();
 }
 
+/// The full path of a program Windows ships in its system folder. A bare name is looked up beside
+/// the app first, which is often the downloads folder.
+#[cfg(windows)]
+fn system_tool(name: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+        .join("System32")
+        .join(name)
+}
+
 /// Whether process `pid` still runs the program.
 #[cfg(windows)]
 fn alive(pid: u32, program: &Path) -> bool {
     let Some(name) = program.file_name().and_then(OsStr::to_str) else {
         return false;
     };
-    binary::command(Path::new("tasklist"))
+    binary::command(&system_tool("tasklist.exe"))
         .args([
             "/NH",
             "/FI",
@@ -231,7 +240,7 @@ fn started_with(line: &str, program: &Path, data: &Path) -> bool {
 /// Reads a verified process's command line via PowerShell.
 #[cfg(windows)]
 fn command_line(pid: u32) -> Option<String> {
-    let output = binary::command(Path::new("powershell"))
+    let output = binary::command(&system_tool(r"WindowsPowerShell\v1.0\powershell.exe"))
         .args([
             "-NoProfile",
             "-Command",
@@ -254,7 +263,7 @@ fn ended(pid: u32, program: &Path, data: &Path) -> bool {
     };
     let ours = alive(pid, program)
         && command_line(pid).is_some_and(|line| started_with(&line, program, data));
-    ours && binary::command(Path::new("taskkill"))
+    ours && binary::command(&system_tool("taskkill.exe"))
         .args([
             "/F",
             "/PID",
