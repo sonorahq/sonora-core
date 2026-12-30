@@ -15,6 +15,8 @@ pub struct SignalPath {
     pub track: Option<TrackSignal>,
     /// The equalizer, while it is on.
     pub equalizer: Option<Equalizing>,
+    /// The Sound Enhancer amount on tracks that pass through it, including the lowest setting.
+    pub enhancer: Option<u8>,
     /// The volume as the slider shows it, from 0 to 1.
     pub level: f32,
     /// The gain the volume applies, 1 at full volume.
@@ -50,6 +52,7 @@ pub enum Change {
         to: u32,
     },
     Equalized,
+    Enhanced,
     /// The volume's gain as a factor.
     Volume(f32),
     Remixed {
@@ -92,6 +95,9 @@ impl SignalPath {
             .is_some_and(|eq| eq.preamp_db != 0. || !eq.passes_through)
         {
             changes.push(Change::Equalized);
+        }
+        if self.enhancer.is_some() {
+            changes.push(Change::Enhanced);
         }
         if self.volume != 1. {
             changes.push(Change::Volume(self.volume));

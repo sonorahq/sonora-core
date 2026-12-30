@@ -1043,11 +1043,14 @@ impl Output {
     /// Joins the shared stream for packets resampled to its rate already, and runs every sample
     /// through the equalizer and then the volume ramp before it reaches the mixer. `changed`
     /// hears when the stream has to reopen, playing or not.
-    pub fn open(chain: Chain, changed: UnboundedSender<()>) -> Result<Self> {
+    pub fn open(
+        chain: Chain,
+        format: audio::PublishedFormat,
+        changed: UnboundedSender<()>,
+    ) -> Result<Self> {
         let device = Device::acquire()?;
         device.listen(changed);
         let (sink, source) = rodio::Player::new();
-        let format = audio::PublishedFormat::default();
         let integer = matches!(device.info.format.sample, Sample::Integer(_));
         device.add(chain.apply(source, format.clone(), device.info.format.rate, integer));
         Ok(Self {

@@ -41,6 +41,7 @@ fn config() -> PlaybackConfig {
         position_interval: TICK,
         gain: 1.,
         equalizer: EqualizerWriter::new(false, false, Curve::bands(&[])).reader(),
+        enhancer: Default::default(),
         meter: Default::default(),
         analyzer: Default::default(),
         vault: None,

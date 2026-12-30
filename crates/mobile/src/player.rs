@@ -1522,6 +1522,7 @@ impl Deck {
             position_interval: POSITION_INTERVAL,
             gain: 1.,
             equalizer: self.accounts.settings.equalizer(),
+            enhancer: Default::default(),
             meter: music::Meter::default(),
             analyzer: music::Analyzer::default(),
             vault: self.stock.vault(),

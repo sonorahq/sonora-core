@@ -6,6 +6,7 @@ use std::time::Duration;
 use rodio::source::SeekError;
 use rodio::{ChannelCount, SampleRate, Source};
 
+use crate::enhancer::{EnhancerStage, SoundEnhancer};
 use crate::equalizer::{Equalizer, FilterStage, Limiter};
 use crate::spectrum::{Analyzer, Probe, Spectrum, Tap};
 
@@ -73,20 +74,41 @@ impl Meter {
 
 /// The rate, channel count and cue generation each chunk publishes as it yields its first sample.
 /// Zero tells the chain to pass through queue silence without processing it.
-#[derive(Clone, Default)]
-pub(crate) struct PublishedFormat(Arc<AtomicU64>);
+#[derive(Clone)]
+pub(crate) struct PublishedFormat(Arc<Publication>);
+
+/// The full generation of the playing chunk and the live cue let a buffered sample
+/// retire even when the queue has not yet been pulled again.
+struct Publication {
+    word: AtomicU64,
+    born: AtomicU32,
+    generation: Arc<AtomicU32>,
+}
 
 impl PublishedFormat {
+    pub(crate) fn new(generation: Arc<AtomicU32>) -> Self {
+        Self(Arc::new(Publication {
+            word: AtomicU64::new(0),
+            born: AtomicU32::new(0),
+            generation,
+        }))
+    }
+
+    fn retired(&self) -> bool {
+        self.0.born.load(Ordering::Relaxed) != self.0.generation.load(Ordering::Acquire)
+    }
+
     pub(crate) fn publish(&self, rate: SampleRate, channels: ChannelCount, born: u32) {
         let word =
             u64::from(born as u16) << 48 | u64::from(rate.get()) << 16 | u64::from(channels.get());
-        self.0.store(word, Ordering::Relaxed);
+        self.0.born.store(born, Ordering::Relaxed);
+        self.0.word.store(word, Ordering::Relaxed);
     }
 
     /// Marks the queue empty on the audio thread. The chain passes silence through until
     /// another chunk publishes its format.
     pub(crate) fn clear(&self) {
-        self.0.store(0, Ordering::Relaxed);
+        self.0.word.store(0, Ordering::Relaxed);
     }
 }
 
@@ -129,7 +151,7 @@ impl Frames {
     ) -> Option<(f32, Option<Place>)> {
         let sample = input.next()?;
         // The chunk publishes during the pull, so the word is read after it.
-        let word = self.format.0.load(Ordering::Relaxed);
+        let word = self.format.0.word.load(Ordering::Relaxed);
         if word != self.seen {
             self.seen = word;
             self.channel = 0;
@@ -166,6 +188,7 @@ pub struct Chain {
     /// Hears the music ahead of the equalizer for the equalizer screen, shared like `meter`.
     pub analyzer: Analyzer,
     pub equalizer: Equalizer,
+    pub enhancer: SoundEnhancer,
     pub spectrum: Spectrum,
     pub meter: Meter,
 }
@@ -195,6 +218,9 @@ pub(crate) struct Chained<I> {
     probe: Probe,
     equalizer: FilterStage,
     limiter: Limiter,
+    enhancer: SoundEnhancer,
+    stage: EnhancerStage,
+    pending: Option<f32>,
     volume: Volume,
     tap: Tap,
     /// Whether the tap hears the samples from before the gain. It is read once per frame so
@@ -238,6 +264,9 @@ impl<I: Source> Chained<I> {
             probe: chain.analyzer.probe(),
             equalizer: FilterStage::new(chain.equalizer.clone()),
             limiter: Limiter::new(),
+            enhancer: chain.enhancer.clone(),
+            stage: EnhancerStage::default(),
+            pending: None,
             volume: chain.volume.clone(),
             tap: chain.spectrum.attach(),
             unscaled: false,
@@ -262,6 +291,7 @@ impl<I: Source> Chained<I> {
         let channels = self.frames.channels();
         self.equalizer.set_format(rate, channels);
         self.limiter.set_format(rate, channels);
+        self.stage = EnhancerStage::default();
         self.probe.format(rate, channels);
         self.tap.format(rate, channels);
         self.ramp_frames = (RAMP.as_secs_f64() * rate as f64).round().max(1.0) as u32;
@@ -281,20 +311,64 @@ impl<I: Source> Chained<I> {
         self.meter_left = self.meter_left.saturating_sub(1);
         metered
     }
+
+    /// Applies the frame's volume and reports the processed sample before any integer clamp.
+    fn finish(&mut self, channel: u16, sample: f32) -> f32 {
+        let output = self
+            .limiter
+            .process(usize::from(channel), sample * self.current);
+        let heard = match self.unscaled {
+            true => sample,
+            false => output,
+        };
+        self.tap.push(channel, heard);
+        if self.metering {
+            self.meter.record(output);
+        }
+        match self.clamped {
+            true => output.clamp(-1., FULL_SCALE),
+            false => output,
+        }
+    }
 }
 
 impl<I: Source> Iterator for Chained<I> {
     type Item = f32;
 
+    /// Stereo widening needs both samples before it can return the left one. A skip between
+    /// pulls can instead bring the first sample of the next track, which still needs processing.
     fn next(&mut self) -> Option<Self::Item> {
-        let (sample, place) = self.frames.pull(&mut self.input)?;
-        let Some(place) = place else {
-            return Some(sample);
-        };
-
-        if place.changed {
-            self.resync();
+        if let Some(right) = self.pending.take() {
+            return Some(match self.frames.format.retired() {
+                true => 0.,
+                false => self.finish(1, right),
+            });
         }
+
+        let mut pulled = self.frames.pull(&mut self.input)?;
+        let (sample, place, enhance, right) = loop {
+            let (sample, Some(place)) = pulled else {
+                return Some(pulled.0);
+            };
+            if place.changed {
+                self.resync();
+            }
+            let enhance = place.channel == 0
+                && self
+                    .stage
+                    .begin(&self.enhancer, self.frames.rate(), self.frames.channels());
+            if enhance
+                && self.frames.channels() == 2
+                && let Some(next) = self.frames.pull(&mut self.input)
+            {
+                if matches!(next.1, Some(Place { channel: 1, .. })) {
+                    break (sample, place, true, Some(next.0));
+                }
+                pulled = next;
+                continue;
+            }
+            break (sample, place, enhance, None);
+        };
         self.probe.hear(place.channel, sample);
         if place.channel == 0 {
             self.equalizer.begin();
@@ -320,35 +394,42 @@ impl<I: Source> Iterator for Chained<I> {
         }
 
         let equalized = self.equalizer.process(usize::from(place.channel), sample);
-        let output = self
-            .limiter
-            .process(usize::from(place.channel), equalized * self.current);
-        let heard = match self.unscaled {
-            true => equalized,
-            false => output,
-        };
-        self.tap.push(place.channel, heard);
-        if self.metering {
-            self.meter.record(output);
+        if !enhance {
+            return Some(self.finish(place.channel, equalized));
         }
-
-        Some(match self.clamped {
-            true => output.clamp(-1., FULL_SCALE),
-            false => output,
-        })
+        if let Some(right) = right {
+            self.probe.hear(1, right);
+            let right = self.equalizer.process(1, right);
+            let [left, right] = self.stage.stereo(equalized, right);
+            self.pending = Some(right);
+            return Some(self.finish(0, left));
+        }
+        let mono = self.stage.mono(equalized);
+        Some(self.finish(0, mono))
     }
 }
 
 impl<I: Source> Source for Chained<I> {
     fn current_span_len(&self) -> Option<usize> {
-        self.input.current_span_len()
+        match self.pending {
+            Some(_) => Some(1),
+            None => self.input.current_span_len(),
+        }
     }
 
     fn channels(&self) -> NonZero<u16> {
-        self.input.channels()
+        match self.pending {
+            Some(_) => ChannelCount::new(2).unwrap(),
+            None => self.input.channels(),
+        }
     }
 
     fn sample_rate(&self) -> NonZero<u32> {
+        if self.pending.is_some()
+            && let Some(rate) = SampleRate::new(self.frames.rate())
+        {
+            return rate;
+        }
         match self.idle_rate {
             Some(rate) if self.frames.rate() == 0 => rate,
             _ => self.input.sample_rate(),
@@ -362,6 +443,8 @@ impl<I: Source> Source for Chained<I> {
     fn try_seek(&mut self, position: Duration) -> Result<(), SeekError> {
         self.input.try_seek(position)?;
         self.equalizer.reset();
+        self.stage = EnhancerStage::default();
+        self.pending = None;
         Ok(())
     }
 }
@@ -457,4 +540,156 @@ impl<I: Source> Source for Trimmed<I> {
 /// lands between the channels of one frame and swaps them for the rest of the track.
 fn whole_frames(span: Duration, rate: u64, channels: u64) -> u64 {
     ((span.as_secs_f64() * rate as f64).round() as u64).saturating_mul(channels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::equalizer::{Curve, EqualizerWriter};
+    use rodio::buffer::SamplesBuffer;
+
+    fn chain() -> Chain {
+        Chain {
+            volume: Volume::new(1.),
+            analyzer: Analyzer::default(),
+            equalizer: EqualizerWriter::new(false, false, Curve::bands(&[])).reader(),
+            enhancer: SoundEnhancer::default(),
+            spectrum: Spectrum::new(),
+            meter: Meter::default(),
+        }
+    }
+
+    fn play(chain: &Chain, rate: u32, channels: u16, data: Vec<f32>) -> impl Source {
+        let format = PublishedFormat::new(Arc::default());
+        let rate = SampleRate::new(rate).unwrap();
+        let channels = ChannelCount::new(channels).unwrap();
+        format.publish(rate, channels, 0);
+        chain.apply(
+            SamplesBuffer::new(channels, rate, data),
+            format,
+            rate.get(),
+            false,
+        )
+    }
+
+    /// Music 1.7.2's output for a left impulse, silence and deterministic noise at every
+    /// slider tick. The digest covers all 860,160 little-endian float samples in playback order.
+    #[test]
+    fn every_enhancer_tick_matches_the_reference() {
+        use ring::digest::{Context, SHA256};
+
+        let chain = chain();
+        let mut digest = Context::new(&SHA256);
+        for rate in [
+            8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000,
+            352800, 384000,
+        ] {
+            for channels in 1..=2 {
+                let mut seed = 879431_u32;
+                let samples: Vec<_> = (0..4096 * channels)
+                    .map(|index| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        match index {
+                            0 => 1.,
+                            i if i < 512 * channels => 0.,
+                            _ => seed as i32 as f32 / 8589934592.,
+                        }
+                    })
+                    .collect();
+                for amount in SoundEnhancer::STEPS {
+                    chain.enhancer.set(true, amount);
+                    for sample in play(&chain, rate, channels, samples.clone()) {
+                        digest.update(&sample.to_le_bytes());
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            digest.finish().as_ref(),
+            &[
+                0xca, 0xf4, 0x25, 0xd1, 0x9a, 0xb0, 0x75, 0xae, 0x24, 0x33, 0x42, 0xfd, 0xce, 0x37,
+                0x28, 0x56, 0x44, 0xe1, 0x56, 0x4a, 0xd5, 0xf9, 0xa6, 0x80, 0x79, 0xe0, 0x3c, 0x49,
+                0xf6, 0x3f, 0x1f, 0xb4,
+            ]
+        );
+    }
+
+    #[test]
+    fn limiter_catches_peaks_on_both_channels_after_widening() {
+        let mut chain = chain();
+        chain.equalizer = EqualizerWriter::new(true, true, Curve::bands(&[])).reader();
+        chain.enhancer.set(true, 255);
+        for channel in [0, 1] {
+            let mut samples = vec![0.; 4096];
+            samples[2048 + channel] = 1.;
+            let peak = play(&chain, 44_100, 2, samples)
+                .map(f32::abs)
+                .fold(0., f32::max);
+            assert!(peak > 0.9 && peak < 1., "{peak}");
+        }
+    }
+
+    #[test]
+    fn a_seek_during_stereo_lookahead_starts_with_the_new_left() {
+        let chain = chain();
+        chain.enhancer.set(true, 255);
+        let generation = Arc::new(AtomicU32::new(0));
+        let format = PublishedFormat::new(generation.clone());
+        let rate = SampleRate::new(48_000).unwrap();
+        let channels = ChannelCount::new(2).unwrap();
+        format.publish(rate, channels, 0);
+        let pair = [0.25, -0.125];
+        let samples = [1., pair[0], pair[1]]
+            .into_iter()
+            .enumerate()
+            .map(|(i, sample)| {
+                if i == 1 {
+                    generation.store(1, Ordering::Release);
+                    format.publish(rate, channels, 1);
+                }
+                sample
+            });
+        let input = rodio::source::from_iter(samples, channels, rate);
+        let heard = chain.apply(input, format.clone(), rate.get(), false);
+        let fresh = play(&chain, rate.get(), 2, pair.to_vec());
+        assert_eq!(heard.collect::<Vec<_>>(), fresh.collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn switching_off_between_channels_finishes_the_pair_and_clears_the_tail() {
+        let chain = chain();
+        chain.enhancer.set(true, 255);
+        let mut output = play(&chain, 44_100, 2, vec![1., 0., 0.25, -0.5, 0., 0.]);
+        assert_eq!(output.next(), Some(2.4268599));
+        chain.enhancer.set(false, 255);
+        assert_eq!(output.next(), Some(-1.0052326));
+        assert_eq!(output.next(), Some(0.25));
+        assert_eq!(output.next(), Some(-0.5));
+        chain.enhancer.set(true, 255);
+        assert_eq!(output.collect::<Vec<_>>(), [0., 0.]);
+    }
+
+    #[test]
+    fn enhancer_filters_mono_and_leaves_surround_untouched() {
+        let chain = chain();
+        chain.enhancer.set(true, 127);
+        let samples = [1., 0., 0., 0., 0., 0.];
+        let mono = play(&chain, 96_000, 1, samples.to_vec());
+        let stereo = play(
+            &chain,
+            96_000,
+            2,
+            samples.iter().flat_map(|s| [*s; 2]).collect(),
+        );
+        let mono: Vec<_> = mono.collect();
+        assert_ne!(mono, samples);
+        assert_eq!(
+            stereo.collect::<Vec<_>>(),
+            mono.iter().flat_map(|s| [*s; 2]).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            play(&chain, 96_000, 6, samples.to_vec()).collect::<Vec<_>>(),
+            samples
+        );
+    }
 }

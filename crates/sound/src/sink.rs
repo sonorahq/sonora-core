@@ -401,7 +401,8 @@ struct Queue {
 impl Paced {
     /// Claims the output device, paused until the caller starts it.
     pub fn open(cue: Cue, chain: Chain, changed: UnboundedSender<()>) -> Result<Self> {
-        let output = Output::open(chain, changed.clone())?;
+        let format = PublishedFormat::new(cue.generation.clone());
+        let output = Output::open(chain, format, changed.clone())?;
         output.sink().pause();
         let queue = Queue::new(
             output.sink().clone(),
@@ -773,16 +774,16 @@ mod tests {
         let mono: Vec<f32> = (0..256).map(tone).collect();
         let stereo: Vec<f32> = (1..1_025).flat_map(|i| [tone(i), 0.]).collect();
 
-        let (player, chain, format) = open();
+        let (player, chain, format) = open(&cue, false);
         append(&player, &format, &stereo, 2);
         let alone: Vec<f32> = chain.take(stereo.len()).collect();
 
-        let (player, chain, format) = open();
+        let (player, chain, format) = open(&cue, false);
         append(&player, &format, &mono[..3], 1);
         append(&player, &format, &stereo, 2);
         let ended: Vec<f32> = chain.skip(3).take(stereo.len()).collect();
 
-        let (player, mut chain, format) = open();
+        let (player, mut chain, format) = open(&cue, false);
         for _ in 0..3 {
             append(&player, &format, &mono, 1);
         }
@@ -801,13 +802,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_last_right_sample_stays_stereo_before_a_mono_packet() {
+        let (cue, _) = Cue::new();
+        let (player, mut chain, format) = open(&cue, true);
+        let mut queue = Queue::new(Arc::new(player), format, 48_000, cue);
+        queue.write(packet(vec![0.25, 0.], 2, 48_000).unwrap());
+        queue.write(packet(vec![0.5; 4], 1, 48_000).unwrap());
+        assert_ne!(chain.next().unwrap(), 0.);
+        assert_eq!(chain.channels().get(), 2);
+        assert_eq!(chain.current_span_len(), Some(1));
+        assert_ne!(chain.next().unwrap(), 0.);
+        assert_eq!(chain.channels().get(), 1);
+    }
+
+    #[test]
+    fn clearing_between_channels_silences_the_old_right_and_preserves_the_next_pair() {
+        for rearm in [false, true] {
+            let (cue, _) = Cue::new();
+            let (player, mut chain, format) = open(&cue, true);
+            let mut queue = Queue::new(Arc::new(player), format, 48_000, cue.clone());
+            let impulse = || packet(vec![0.25, 0., 0., 0.], 2, 48_000).unwrap();
+            queue.write(impulse());
+            let left = chain.next().unwrap();
+            assert_ne!(left, 0.);
+            cue.clear();
+            if rearm {
+                cue.arm();
+                queue.write(impulse());
+            }
+            assert_eq!(chain.next(), Some(0.));
+            if rearm {
+                assert_eq!(chain.next(), Some(left));
+                assert_ne!(chain.next().unwrap(), 0.);
+            } else {
+                assert!(chain.take(4).all(|sample| sample == 0.));
+            }
+        }
+    }
+
     /// A track armed while the output is paused stays silent until it plays, even though the
     /// player runs on to let out what the clear retired, as it does while another output keeps
     /// the shared stream pulling.
     #[test]
     fn a_track_armed_while_paused_waits_for_play() {
         let (cue, _) = Cue::new();
-        let (player, mut chain, format) = open();
+        let (player, mut chain, format) = open(&cue, false);
         let player = Arc::new(player);
         let mut queue = Queue::new(player.clone(), format, 48_000, cue.clone());
         cue.clear();
@@ -841,7 +881,7 @@ mod tests {
             for following in [0, 6] {
                 let (cue, _) = Cue::new();
                 let (player, source) = rodio::Player::new();
-                let format = PublishedFormat::default();
+                let format = PublishedFormat::new(cue.generation.clone());
                 let mut queue = Queue::new(Arc::new(player), format, DEVICE, cue.clone());
                 let mut join: u64 = (0..6).map(|_| write(&mut queue, 0.25, rate)).sum();
                 join += queue.held_back() as u64;
@@ -876,7 +916,7 @@ mod tests {
     fn a_cut_inside_a_frame_leaves_the_frame_whole() {
         let (cue, _) = Cue::new();
         let (player, source) = rodio::Player::new();
-        let format = PublishedFormat::default();
+        let format = PublishedFormat::new(cue.generation.clone());
         let mut queue = Queue::new(Arc::new(player), format, 48_000, cue.clone());
         queue.write(packet(vec![0.25; 101], 1, 48_000).unwrap());
         queue.write(packet(vec![0.5; 200], 2, 48_000).unwrap());
@@ -886,17 +926,19 @@ mod tests {
     }
 
     /// A player and the chain its queue plays through, as an output opens them.
-    fn open() -> (rodio::Player, impl Iterator<Item = f32>, PublishedFormat) {
+    fn open(cue: &Cue, enhance: bool) -> (rodio::Player, impl Source + use<>, PublishedFormat) {
         let (player, queue) = rodio::Player::new();
-        let format = PublishedFormat::default();
+        let format = PublishedFormat::new(cue.generation.clone());
         let writer = EqualizerWriter::new(true, false, Curve::bands(&[12.; 10]));
         let chain = Chain {
             volume: Volume::new(0.5),
             equalizer: writer.reader(),
+            enhancer: Default::default(),
             spectrum: Spectrum::new(),
             meter: Meter::default(),
             analyzer: Analyzer::default(),
         };
+        chain.enhancer.set(enhance, 255);
         (
             player,
             chain.apply(queue, format.clone(), 48_000, false),

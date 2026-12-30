@@ -1201,6 +1201,7 @@ impl Downloads {
             position_interval: Duration::from_secs(1),
             gain: 1.,
             equalizer: self.accounts.settings.equalizer(),
+            enhancer: Default::default(),
             meter: music::Meter::default(),
             analyzer: music::Analyzer::default(),
             vault: Some(self.vault.clone()),
