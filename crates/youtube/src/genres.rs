@@ -284,6 +284,7 @@ fn track(item: &Value) -> Option<ytmusic::Track> {
         available: true,
         kind,
         set_video_id: None,
+        added_at: None,
         liked: None,
         views: None,
     })

@@ -4324,7 +4324,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -5465,7 +5465,7 @@ dependencies = [
 [[package]]
 name = "ytmusic"
 version = "0.1.0"
-source = "git+https://github.com/sonorahq/ytmusic-rs?rev=f2f65a713e097698a18e8a30689a48c09da22923#f2f65a713e097698a18e8a30689a48c09da22923"
+source = "git+https://github.com/sonorahq/ytmusic-rs?rev=5c5773549979e83080ff8d771871c2cdacda9f25#5c5773549979e83080ff8d771871c2cdacda9f25"
 dependencies = [
  "anyhow",
  "async-trait",

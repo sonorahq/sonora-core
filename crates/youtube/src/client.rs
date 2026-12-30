@@ -560,7 +560,7 @@ impl MusicApi for YouTubeClient {
             .liked_songs_resolved()
             .await?
             .into_iter()
-            .map(wire::track)
+            .map(wire::listed_track)
             .collect())
     }
 
@@ -616,6 +616,7 @@ impl MusicApi for YouTubeClient {
             available: true,
             kind: ytmusic::TrackKind::Song,
             set_video_id: None,
+            added_at: None,
             liked: None,
             views: None,
         };

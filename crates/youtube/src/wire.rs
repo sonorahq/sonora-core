@@ -14,7 +14,8 @@ const COVER_LARGE: u32 = 1200;
 const STILLS: &str = "https://i.ytimg.com/vi/";
 
 /// A song as YouTube Music lists it. Only an album listing knows the song's place, so the track
-/// and disc numbers stay unknown here and [`album_detail`] sets them.
+/// and disc numbers stay unknown here and [`album_detail`] sets them. A date the row carries is
+/// dropped, since albums and charts are playlists too and only [`listed_track`] knows better.
 pub fn track(source: ytmusic::Track) -> Track {
     let artists = source
         .artists
@@ -55,6 +56,15 @@ pub fn track(source: ytmusic::Track) -> Track {
         popularity: 0,
         explicit: source.explicit,
         ..Track::default()
+    }
+}
+
+/// A song of a playlist or of Liked Music, with the day it was added there.
+pub fn listed_track(source: ytmusic::Track) -> Track {
+    let added_at = source.added_at;
+    Track {
+        added_at,
+        ..track(source)
     }
 }
 
@@ -140,7 +150,7 @@ pub fn playlist(source: ytmusic::Playlist, owned: bool, public: bool) -> Playlis
 pub fn playlist_detail(source: ytmusic::PlaylistDetail) -> PlaylistDetail {
     let owned = source.playlist.owned;
     let public = source.public;
-    let tracks = source.tracks.into_iter().map(track).collect();
+    let tracks = source.tracks.into_iter().map(listed_track).collect();
     PlaylistDetail {
         playlist: playlist(source.playlist, owned, public),
         tracks,
@@ -149,7 +159,7 @@ pub fn playlist_detail(source: ytmusic::PlaylistDetail) -> PlaylistDetail {
 }
 
 pub fn playlist_page(source: ytmusic::PlaylistPage) -> (Vec<Track>, Option<String>) {
-    let tracks = source.tracks.into_iter().map(track).collect();
+    let tracks = source.tracks.into_iter().map(listed_track).collect();
     (tracks, source.continuation)
 }
 
@@ -380,5 +390,16 @@ mod tests {
         assert_eq!(at("hq720.jpg?sqp=-oay&rs=AMzJ", 1200), hd);
         assert_eq!(at("hq720.jpg?sqp=-oay&rs=AMzJ", 400), None);
         assert_eq!(at("hq720.jpg", 1200), None);
+    }
+
+    /// Album tracks come from a playlist too, so its rows are dated by the day YouTube made it.
+    #[test]
+    fn only_playlist_rows_keep_the_day_they_were_added() {
+        let row = ytmusic::Track {
+            added_at: Some(1_760_051_523),
+            ..ytmusic::Track::default()
+        };
+        assert_eq!(listed_track(row.clone()).added_at, Some(1_760_051_523));
+        assert_eq!(track(row).added_at, None);
     }
 }

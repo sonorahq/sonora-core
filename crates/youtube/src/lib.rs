@@ -33,13 +33,13 @@ use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use music::features::{
     AccountFollows, AiMarks, ArtistBios, CollectionRadio, Comments, Downloads, Keeps, NewReleases,
-    PlaylistArrival, PlaylistCovers, PlaylistOrder, PlaylistVisibility, Profiles, PublicService,
-    Qualities, Radio, ServiceIds, SkipSegments, SongArrival, SongPages,
+    PlaylistCovers, PlaylistOrder, PlaylistVisibility, Profiles, PublicService, Qualities, Radio,
+    ServiceIds, SkipSegments, SongPages,
 };
 use music::{
-    AccountChoices, AccountKind, Arrival, Features, Identity, InputSource, MusicProvider,
-    PlaybackFactory, PromptSink, ProviderSession, RadioSeed, Shape, SignIn, SignInFailure,
-    SignInProblem, SignInPrompt, UserProfile, WebSignIn, credentials,
+    AccountChoices, AccountKind, Features, Identity, InputSource, MusicProvider, PlaybackFactory,
+    PromptSink, ProviderSession, RadioSeed, Shape, SignIn, SignInFailure, SignInProblem,
+    SignInPrompt, UserProfile, WebSignIn, credentials,
 };
 use serde::{Deserialize, Serialize};
 use ytmusic::YtMusic;
@@ -205,14 +205,11 @@ impl YouTubeProvider {
             playback: playback::factory(api),
             shape: Shape::Saved,
             authenticated: true,
-            // Your own playlists carry no dates, and add a song at the bottom unless set
-            // otherwise.
             features: features(&client)
                 .with::<dyn PlaylistCovers>(client.clone())
                 .with::<dyn PlaylistOrder>(client.clone())
                 .with::<dyn NewReleases>(client.clone())
-                .with::<dyn AccountFollows>(client.clone())
-                .fact(PlaylistArrival(Arrival::OldestFirst)),
+                .with::<dyn AccountFollows>(client.clone()),
             api: client,
         }
     }
@@ -401,8 +398,7 @@ impl YouTubeProvider {
     }
 }
 
-/// What a YouTube session offers whether or not it is signed in. Liked music carries no dates,
-/// but it lists the latest like first.
+/// What a YouTube session offers whether or not it is signed in.
 fn features(client: &Arc<YouTubeClient>) -> Features {
     Features::default()
         .fact(ArtistBios)
@@ -417,7 +413,6 @@ fn features(client: &Arc<YouTubeClient>) -> Features {
         .fact(Keeps)
         .fact(Downloads)
         .fact(Qualities(playback::QUALITIES))
-        .fact(SongArrival(Arrival::NewestFirst))
         .fact(PublicService {
             domain: "music.youtube.com",
             ids: ServiceIds::YouTube,
