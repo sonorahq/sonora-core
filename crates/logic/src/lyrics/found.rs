@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use lyrics::LOCAL;
 use lyrics::romanize::{Romanizer, Scripts};
+use lyrics::{LOCAL, Preference};
 use music::{Isrc, LyricsHit, LyricsProvider, LyricsQuery, Track, TrackId, TrackKey};
 
 use crate::lyrics::ordered_with_romanizer;
@@ -97,14 +97,14 @@ impl Found {
 }
 
 /// What ranks hits for the screen besides the hits: the track asked about, the sources the
-/// listener has on and their order, whether word-by-word lyrics come first, and the scripts read
+/// listener has on and their order, the kind of lyrics that comes first, and the scripts read
 /// romanized.
 #[derive(Clone, PartialEq)]
 pub struct Ranking {
     pub query: LyricsQuery,
     pub enabled: Vec<String>,
     pub priority: Vec<String>,
-    pub worded_first: bool,
+    pub preference: Preference,
     pub scripts: Scripts,
 }
 
@@ -115,7 +115,7 @@ impl Ranking {
         self.query.asks_same(&other.query)
             && self.enabled == other.enabled
             && self.priority == other.priority
-            && self.worded_first == other.worded_first
+            && self.preference == other.preference
             && self.scripts == other.scripts
     }
 
@@ -125,7 +125,7 @@ impl Ranking {
             &self.query,
             hits,
             &self.priority,
-            self.worded_first,
+            self.preference,
             romanizer,
         )
     }

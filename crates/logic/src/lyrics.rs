@@ -6,6 +6,7 @@ pub mod sources;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use lyrics::Preference;
 use lyrics::romanize::{Romanizer, Scripts};
 use music::{LyricsHit, LyricsProvider, LyricsQuery};
 use tokio::task::JoinSet;
@@ -27,13 +28,13 @@ pub fn ordered(
     query: &LyricsQuery,
     hits: Vec<LyricsHit>,
     priority: &[String],
-    worded_first: bool,
+    preference: Preference,
 ) -> Vec<LyricsHit> {
     ordered_with_romanizer(
         query,
         hits,
         priority,
-        worded_first,
+        preference,
         &mut Romanizer::new(Scripts::ALL),
     )
 }
@@ -43,10 +44,10 @@ pub fn ordered_with_romanizer(
     query: &LyricsQuery,
     hits: Vec<LyricsHit>,
     priority: &[String],
-    worded_first: bool,
+    preference: Preference,
     romanizer: &mut Romanizer,
 ) -> Vec<LyricsHit> {
-    let mut ranked = lyrics::rank_with_priority(query, hits, priority, worded_first);
+    let mut ranked = lyrics::rank_with_priority(query, hits, priority, preference);
     lyrics::reshape(&mut ranked);
     romanizer.hits(&mut ranked);
     ranked
@@ -61,7 +62,7 @@ pub fn unsynced(
     priority: &[String],
     romanizer: &mut Romanizer,
 ) -> Vec<LyricsHit> {
-    let mut ranked = lyrics::rank_with_priority(query, hits, priority, false);
+    let mut ranked = lyrics::rank_with_priority(query, hits, priority, Preference::SourceOrder);
     for hit in &mut ranked {
         hit.lyrics = lyrics::unsynced(&hit.lyrics);
     }
@@ -71,21 +72,20 @@ pub fn unsynced(
     ranked
 }
 
-/// Whether a source still to answer could take the place of `shown`, the hit on display. The
-/// best kind of lyrics can only lose to a source ranked higher, anything else to whichever
-/// source answers next.
+/// Whether a source still to answer could take the place of `shown`, the hit on display. One ranked
+/// lower can only do so with a better kind of lyrics.
 pub fn awaits_better(
     query: &LyricsQuery,
     shown: &LyricsHit,
     pending: &[&str],
     priority: &[String],
-    worded_first: bool,
+    preference: Preference,
 ) -> bool {
-    let place = match lyrics::best_kind(query, &shown.lyrics, worded_first) {
-        true => rank_in(priority, shown.source),
-        false => usize::MAX,
-    };
-    pending.iter().any(|name| rank_in(priority, name) < place)
+    let place = rank_in(priority, shown.source);
+    pending.iter().any(|name| {
+        let ahead = rank_in(priority, name) < place;
+        lyrics::could_beat(query, &shown.lyrics, name, ahead, preference)
+    })
 }
 
 /// Asks every provider at once and sends each one's name and hits for the queried track as

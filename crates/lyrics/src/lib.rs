@@ -138,9 +138,43 @@ const WORDED: u32 = 400;
 const DRIFTED: u32 = 50;
 const TRUNCATED: u32 = 500;
 const TRUSTED: u32 = 25;
-/// The grade of a full synced sheet, and of one timed word by word when those rank apart.
-const SYNCED_GRADE: u8 = 2;
-const WORDED_GRADE: u8 = 3;
+
+/// The kind of lyrics shown ahead of the others, whatever source has them. The order of the sources
+/// settles the rest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Preference {
+    /// No kind of synced lyrics, so the order of the sources decides between them.
+    SourceOrder,
+    /// Lyrics timed word by word.
+    #[default]
+    WordSynced,
+    /// Lyrics that tell the singers apart, then the ones timed word by word.
+    Duets,
+}
+
+/// What kind of lyrics a sheet is, the worst first. A [`Preference`] that does not tell two kinds
+/// apart grades both as the lower one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Grade {
+    /// Ends well before the track does.
+    Truncated,
+    Plain,
+    Synced,
+    Worded,
+    Duet,
+    WordedDuet,
+}
+
+/// The sources whose sheets never tell the singers apart.
+const SINGLE_VOICE: [&str; 6] = [
+    "Jellyfin",
+    "Spotify",
+    "YouTube Music",
+    "Kugou",
+    "NetEase",
+    "Genius",
+];
+
 /// The selectors that ask for text or emoji presentation of a symbol, so `♥` and `♥️` compare
 /// equal.
 const VARIATION_SELECTORS: [char; 2] = ['\u{fe0e}', '\u{fe0f}'];
@@ -181,19 +215,18 @@ pub fn credit(source: &str) -> Option<LyricsCredit> {
 }
 
 pub fn rank(query: &LyricsQuery, hits: Vec<LyricsHit>) -> Vec<LyricsHit> {
-    rank_with_priority(query, hits, &[], false)
+    rank_with_priority(query, hits, &[], Preference::SourceOrder)
 }
 
 /// Ranks hits best first and removes duplicates. Synced lyrics beat plain ones, which beat
-/// cut-short ones, and with `worded_first` lyrics timed word by word beat every other kind.
-/// Within one of those kinds the source earlier in `priority` wins, and the match score, which
-/// favours word-by-word timing, settles the rest. Sources missing from `priority` come after
-/// the rest.
+/// cut-short ones, and the kinds `preference` names beat every other synced one. Within one of
+/// those kinds the source earlier in `priority` wins, and the match score, which favours
+/// word-by-word timing, settles the rest. Sources missing from `priority` come after the rest.
 pub fn rank_with_priority(
     query: &LyricsQuery,
     hits: Vec<LyricsHit>,
     priority: &[String],
-    worded_first: bool,
+    preference: Preference,
 ) -> Vec<LyricsHit> {
     let position = |source: &str| {
         priority
@@ -201,14 +234,14 @@ pub fn rank_with_priority(
             .position(|name| name == source)
             .unwrap_or(priority.len())
     };
-    let mut scored: Vec<(u8, usize, i64, LyricsHit)> = hits
+    let mut scored: Vec<(Grade, usize, i64, LyricsHit)> = hits
         .into_iter()
         .map(LyricsHit::fitted)
         .filter(|hit| eligible(query, hit))
         .map(|mut hit| {
             fit(&mut hit.lyrics);
             (
-                grade(query, &hit.lyrics, worded_first),
+                grade(query, &hit.lyrics, preference),
                 position(hit.source),
                 score(query, &hit),
                 hit,
@@ -258,9 +291,7 @@ fn layered(lyrics: &Lyrics) -> bool {
     let Lyrics::Synced { lines } = lyrics else {
         return false;
     };
-    lines
-        .iter()
-        .any(|line| !line.secondary.is_empty() || !line.voice.lead())
+    lyrics.duet() || lines.iter().any(|line| !line.secondary.is_empty())
 }
 
 pub fn eligible(query: &LyricsQuery, hit: &LyricsHit) -> bool {
@@ -341,28 +372,40 @@ pub fn score(query: &LyricsQuery, hit: &LyricsHit) -> i64 {
     score
 }
 
-/// Whether a sheet is the best kind a source can offer: synced and running the length of the
-/// track, and with `worded_first` timed word by word too. Once the preferred source has one, no
-/// later answer outranks it.
-pub fn best_kind(query: &LyricsQuery, lyrics: &Lyrics, worded_first: bool) -> bool {
-    let best = match worded_first {
-        true => WORDED_GRADE,
-        false => SYNCED_GRADE,
+/// Whether a sheet from `source` could rank above `lyrics`. `ahead` says whether the source comes
+/// before the one that has them, which settles two sheets of the same kind.
+pub fn could_beat(
+    query: &LyricsQuery,
+    lyrics: &Lyrics,
+    source: &str,
+    ahead: bool,
+    preference: Preference,
+) -> bool {
+    let best = match preference {
+        Preference::SourceOrder => Grade::Synced,
+        Preference::Duets if !SINGLE_VOICE.contains(&source) => Grade::WordedDuet,
+        Preference::WordSynced | Preference::Duets => Grade::Worded,
     };
-    grade(query, lyrics, worded_first) == best
+    let held = grade(query, lyrics, preference);
+    best > held || (best == held && ahead)
 }
 
-/// What kind of lyrics a sheet is, for ranking: plain below synced, and with `worded_first`
-/// synced below timed word by word. A sheet that ends well before the track does counts as the
-/// lowest kind whatever its timing.
-fn grade(query: &LyricsQuery, lyrics: &Lyrics, worded_first: bool) -> u8 {
+/// What kind of lyrics a sheet is, for ranking. A sheet that ends well before the track does counts
+/// as the lowest kind whatever its timing.
+fn grade(query: &LyricsQuery, lyrics: &Lyrics, preference: Preference) -> Grade {
     if truncated(lyrics, query.duration) {
-        return 0;
+        return Grade::Truncated;
     }
-    match (lyrics.synced(), worded_first && lyrics.worded()) {
-        (_, true) => WORDED_GRADE,
-        (true, false) => SYNCED_GRADE,
-        (false, false) => 1,
+    if !lyrics.synced() {
+        return Grade::Plain;
+    }
+    let worded = lyrics.worded() && preference != Preference::SourceOrder;
+    let duet = lyrics.duet() && preference == Preference::Duets;
+    match (duet, worded) {
+        (true, true) => Grade::WordedDuet,
+        (true, false) => Grade::Duet,
+        (false, true) => Grade::Worded,
+        (false, false) => Grade::Synced,
     }
 }
 
@@ -808,6 +851,75 @@ mod tests {
 
         let ranked = rank(&query(), vec![hit("Jaded", "Spiritbox", 263, true), worded]);
         assert!(ranked[0].lyrics.worded());
+    }
+
+    /// A synced sheet of its own text from `source`, timed word by word or sung by two when asked.
+    fn sheet(source: &'static str, worded: bool, duet: bool) -> LyricsHit {
+        let mut hit = hit("Jaded", "Spiritbox", 263, true);
+        let mut only = line(0, 261, source);
+        only.words = worded.then(|| {
+            vec![LyricsWord {
+                start: Duration::ZERO,
+                end: Duration::from_secs(261),
+                text: source.to_owned(),
+            }]
+        });
+        only.voice = match duet {
+            true => Voice::Counter,
+            false => Voice::Lead,
+        };
+        hit.source = source;
+        hit.lyrics = Lyrics::Synced {
+            lines: vec![only].into(),
+        };
+        hit
+    }
+
+    #[test]
+    fn the_preference_decides_which_kind_comes_before_the_source_order() {
+        let priority = ["line", "word", "line duet", "word duet"].map(str::to_owned);
+        let order = |preference| {
+            let hits = vec![
+                sheet("line", false, false),
+                sheet("word", true, false),
+                sheet("line duet", false, true),
+                sheet("word duet", true, true),
+            ];
+            rank_with_priority(&query(), hits, &priority, preference)
+                .into_iter()
+                .map(|hit| hit.source)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            order(Preference::SourceOrder),
+            ["line", "word", "line duet", "word duet"]
+        );
+        assert_eq!(
+            order(Preference::WordSynced),
+            ["word", "word duet", "line", "line duet"]
+        );
+        assert_eq!(
+            order(Preference::Duets),
+            ["word duet", "line duet", "word", "line"]
+        );
+    }
+
+    #[test]
+    fn only_a_source_that_can_do_better_is_worth_waiting_for() {
+        let beats = |shown: &LyricsHit, source, ahead, preference| {
+            could_beat(&query(), &shown.lyrics, source, ahead, preference)
+        };
+        let word = sheet("word", true, false);
+        let duet = sheet("word duet", true, true);
+
+        assert!(!beats(&word, UNISON, false, Preference::WordSynced));
+        assert!(beats(&word, UNISON, true, Preference::WordSynced));
+        assert!(beats(&word, UNISON, false, Preference::Duets));
+        assert!(!beats(&word, "Kugou", false, Preference::Duets));
+        assert!(beats(&word, "Kugou", true, Preference::Duets));
+        assert!(!beats(&duet, "Kugou", true, Preference::Duets));
+        assert!(!beats(&duet, UNISON, false, Preference::Duets));
     }
 
     #[test]

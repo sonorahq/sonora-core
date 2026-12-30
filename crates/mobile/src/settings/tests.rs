@@ -26,7 +26,7 @@ fn a_first_launch_has_the_desktops_defaults() {
     assert!(!settings.sound().on && !settings.sound().limiter);
     assert_eq!(settings.sound().preset, Some(EqualizerPreset::Flat));
     let lyrics = settings.lyrics();
-    assert!(lyrics.on && lyrics.karaoke && lyrics.worded_first);
+    assert!(lyrics.on && lyrics.karaoke && lyrics.preference == Preference::WordSynced);
     let read = WritingSystem::ALL.map(|system| lyrics.reading.scripts.contains(system.into()));
     assert_eq!(read, [true, true, true, false, false, false, false]);
     settings.read(|Values { lyrics, .. }| {
@@ -86,8 +86,8 @@ fn a_file_of_the_first_version_is_still_read_and_a_bad_part_leaves_the_rest() {
         assert_eq!(settings.lasting("tidal").quality, Quality::Low);
         let lyrics = settings.lyrics();
         assert_eq!(
-            (lyrics.sources, lyrics.worded_first),
-            (vec!["LrcLib".to_owned()], false)
+            (lyrics.sources, lyrics.preference),
+            (vec!["LrcLib".to_owned()], Preference::SourceOrder)
         );
         assert!(
             lyrics.on && lyrics.karaoke && lyrics.reading.scripts != Scripts::NONE,

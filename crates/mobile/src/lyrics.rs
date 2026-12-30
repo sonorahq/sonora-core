@@ -437,7 +437,7 @@ impl Lyricist {
             let Some(best) = ranked.first().filter(|hit| hit.lyrics.synced()) else {
                 continue;
             };
-            settled = !awaits_better(&query, best, &pending, &choice.sources, choice.worded_first);
+            settled = !awaits_better(&query, best, &pending, &choice.sources, choice.preference);
             if settled || !shown {
                 shown = true;
                 stage.send_replace(Stage::Early(choice.found(&ranked)));
@@ -474,13 +474,7 @@ impl LyricsChoice {
     /// source earlier in the order wins.
     fn rank(&self, query: &LyricsQuery, hits: Vec<LyricsHit>) -> Vec<LyricsHit> {
         let mut romanizer = Romanizer::new(self.reading.scripts);
-        ordered_with_romanizer(
-            query,
-            hits,
-            &self.sources,
-            self.worded_first,
-            &mut romanizer,
-        )
+        ordered_with_romanizer(query, hits, &self.sources, self.preference, &mut romanizer)
     }
 
     fn answer(&self, query: &LyricsQuery, hits: Vec<LyricsHit>) -> LyricsAnswer {

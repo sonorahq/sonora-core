@@ -1254,6 +1254,14 @@ impl Lyrics {
         }
     }
 
+    /// Whether the sheet tells a second singer's lines apart from the lead's.
+    pub fn duet(&self) -> bool {
+        match self {
+            Self::Plain { .. } => false,
+            Self::Synced { lines } => lines.iter().any(|line| !line.voice.lead()),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         match self {
             Self::Plain { text, .. } => text.trim().is_empty(),

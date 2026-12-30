@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use lyrics::Preference;
 use lyrics::romanize::{Reading, Scripts};
 use music::equalizer::{Curve, Edit, EqualizerWriter, Preset, TONE_RANGE, Tone};
 use music::features::{AiMarks, Keeps, Qualities, SkipSegments, Transcodes};
@@ -292,8 +293,8 @@ pub(crate) struct LyricsChoice {
     pub on: bool,
     /// The names of the sources to ask, the preferred one first. No other source is asked.
     pub sources: Vec<String>,
-    /// Whether lyrics timed word by word come before any others, whatever source has them.
-    pub worded_first: bool,
+    /// The kind of lyrics that comes before any others, whatever source has them.
+    pub preference: Preference,
     /// The writing systems that get a reading in Latin letters, and whether it comes first.
     pub reading: Reading,
     /// Whether the times of single words are of use.
@@ -474,7 +475,10 @@ impl Settings {
                 .filter(|name| lyrics.sources.contains(*name))
                 .cloned()
                 .collect(),
-            worded_first: lyrics.prefer_word_synced,
+            preference: match lyrics.prefer_word_synced {
+                true => Preference::WordSynced,
+                false => Preference::SourceOrder,
+            },
             reading: Reading {
                 scripts: match lyrics.romanized {
                     true => WritingSystem::ALL
