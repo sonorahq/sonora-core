@@ -106,10 +106,14 @@ pub struct Stub {
     /// The recording's ISRC, which scrobblers use to match the track after a restart.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub isrc: Option<String>,
-    /// Whether this upcoming song is one that already played and shuffle lined up again, so a
-    /// restart counts it once in the collection.
+    /// Whether an older version lined this upcoming song up again after it had played, so a
+    /// restart counts it once in the collection. Shuffle leaves the history alone now.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub replay: bool,
+    /// Where the song stood before shuffle mixed it in, so shuffle can still be undone after a
+    /// restart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spot: Option<Spot>,
     /// Whether another listener picked the station or the cover, which holds both to public
     /// addresses after a restart too.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -132,6 +136,15 @@ impl<O> Default for Resume<O> {
     }
 }
 
+/// Where a song stood before shuffle mixed it in, and why it was there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Spot {
+    /// Orders the songs of one shuffle. The numbers may have gaps.
+    rank: usize,
+    kind: QueueKind,
+}
+
 /// One occurrence with identity, collection and provenance independent of position.
 /// Source and active orders share its immutable song metadata.
 #[derive(Clone, Debug, PartialEq)]
@@ -142,6 +155,8 @@ struct Entry<O> {
     kind: QueueKind,
     /// Whether the provider mixed the song in as a recommendation, as smart shuffle does.
     recommended: bool,
+    /// Set while the song is part of a shuffle, during which `kind` says it is the collection's.
+    spot: Option<Spot>,
 }
 
 /// Where fetched tracks go in the queue.
@@ -226,7 +241,25 @@ impl<O> Entry<O> {
             origin,
             kind,
             recommended: false,
+            spot: None,
         }
+    }
+
+    /// Where the song stood before shuffle. A song that came later has no rank, which sorts it
+    /// first.
+    fn rank(&self) -> Option<usize> {
+        self.spot.map(|spot| spot.rank)
+    }
+
+    /// Why the song is in the queue once shuffle is left aside.
+    fn own_kind(&self) -> QueueKind {
+        self.spot.map_or(self.kind, |spot| spot.kind)
+    }
+
+    /// Forgets the shuffle the song was part of.
+    fn unmix(&mut self) {
+        self.kind = self.own_kind();
+        self.spot = None;
     }
 
     fn id(&self) -> Option<&TrackId> {
@@ -302,6 +335,7 @@ fn stub(track: &Track) -> Option<Stub> {
         ai: track.meta.ai,
         isrc: track.meta.isrc.clone(),
         replay: false,
+        spot: None,
     })
 }
 
@@ -354,6 +388,7 @@ fn record<'a, O: Clone + PartialEq + 'a>(
         let mut stub = stub(&entry.track)?;
         stub.kind = entry.kind;
         stub.recommended = entry.recommended;
+        stub.spot = entry.spot;
         stub.from = entry.origin.as_ref().map(|origin| {
             match origins.iter().position(|known| known == origin) {
                 Some(index) => index,
@@ -365,19 +400,10 @@ fn record<'a, O: Clone + PartialEq + 'a>(
         });
         Some(stub)
     };
-    let heard: HashSet<&str> = past
-        .iter()
-        .chain(current)
-        .map(|entry| entry.uid.as_str())
-        .collect();
     let upcoming = upcoming
         .filter(|entry| entry.kind != QueueKind::Suggested)
         .take(KEPT_UPCOMING)
-        .filter_map(|entry| {
-            let mut stub = save(entry)?;
-            stub.replay = heard.contains(entry.uid.as_str());
-            Some(stub)
-        })
+        .filter_map(&mut save)
         .collect();
     let past = past.iter().filter_map(&mut save).collect();
     let current = current.and_then(&mut save);
@@ -418,38 +444,6 @@ fn sift<T>(
     upcoming.retain(&keep);
     source.retain(&keep);
     before != tally(past, current, upcoming, source)
-}
-
-fn scramble<O: Clone>(
-    upcoming: &mut VecDeque<Entry<O>>,
-    source: &[Entry<O>],
-    current: Option<&Entry<O>>,
-) {
-    let mut entries = unknown(upcoming, source);
-    entries.extend(
-        source
-            .iter()
-            .filter(|entry| current.is_none_or(|playing| entry.uid != playing.uid))
-            .cloned(),
-    );
-
-    fastrand::shuffle(&mut entries);
-    *upcoming = entries.into();
-}
-
-fn restore<O: Clone>(
-    upcoming: &mut VecDeque<Entry<O>>,
-    source: &[Entry<O>],
-    current: Option<&Entry<O>>,
-) {
-    let extra = unknown(upcoming, source);
-    let at = current.and_then(|playing| source.iter().position(|entry| entry.uid == playing.uid));
-    let tail = match at {
-        Some(at) => &source[at + 1..],
-        None => source,
-    };
-
-    *upcoming = tail.iter().cloned().chain(extra).collect();
 }
 
 fn move_item<T>(items: &mut VecDeque<T>, from: usize, to: usize) -> bool {
@@ -511,10 +505,6 @@ fn trim<T>(past: &mut Vec<T>, limit: usize) {
     past.drain(..past.len().saturating_sub(limit));
 }
 
-fn in_order<'a, T: PartialEq + 'a>(sequence: impl Iterator<Item = &'a T>, source: &[T]) -> bool {
-    sequence.eq(source.iter())
-}
-
 /// The index a song at `from` ends up at when it is dropped into `gap` of a list of `len`, the gap
 /// `n` being the one in front of the song at `n`. Taking the song out first moves every gap
 /// behind it down by one.
@@ -538,17 +528,11 @@ fn tagged<O: Clone>(
 fn source_of<O>(entries: impl IntoIterator<Item = Entry<O>>) -> Vec<Entry<O>> {
     entries
         .into_iter()
-        .filter(|entry| entry.kind == QueueKind::Context && !entry.recommended)
-        .collect()
-}
-
-/// The entries `upcoming` holds that are not occurrences from `source`, such as a song added by
-/// hand that the collection also has.
-fn unknown<O>(upcoming: &mut VecDeque<Entry<O>>, source: &[Entry<O>]) -> Vec<Entry<O>> {
-    let known: HashSet<&str> = source.iter().map(|entry| entry.uid.as_str()).collect();
-    upcoming
-        .drain(..)
-        .filter(|entry| !known.contains(entry.uid.as_str()))
+        .filter(|entry| entry.own_kind() == QueueKind::Context && !entry.recommended)
+        .map(|entry| Entry {
+            spot: None,
+            ..entry
+        })
         .collect()
 }
 
@@ -561,6 +545,9 @@ pub struct Order<O> {
     current: Option<Entry<O>>,
     upcoming: VecDeque<Entry<O>>,
     source: Vec<Entry<O>>,
+    /// The collection's songs turning shuffle off passed over, in its order. They come before the
+    /// song it went on from and never played, so the next shuffle mixes them in again.
+    skipped: Vec<Entry<O>>,
     /// Derived runs are rebuilt on edits, so playback-clock redraws never scan the playlist.
     pub sections: QueueSections,
     shuffle: Shuffle,
@@ -592,6 +579,7 @@ impl<O: Provenance> Order<O> {
             current: None,
             upcoming: VecDeque::new(),
             source: Vec::new(),
+            skipped: Vec::new(),
             sections: QueueSections::new(0, false, []),
             shuffle: shuffle.into(),
             revision: 0,
@@ -614,6 +602,7 @@ impl<O: Provenance> Order<O> {
         self.current = None;
         self.upcoming.clear();
         self.source.clear();
+        self.skipped.clear();
         self.suggested += 1;
         self.forget_supply();
         self.waiting = false;
@@ -649,50 +638,135 @@ impl<O: Provenance> Order<O> {
         if mode != Shuffle::Smart {
             self.forget_recommendations();
             self.upcoming
-                .retain(|entry| !entry.recommended || entry.kind == QueueKind::Queued);
+                .retain(|entry| !entry.recommended || entry.own_kind() == QueueKind::Queued);
         }
         if reorders && (self.current.is_some() || self.past.is_empty()) {
-            self.reorder();
+            match self.shuffle() {
+                true => {
+                    let skipped = std::mem::take(&mut self.skipped);
+                    self.mix(skipped);
+                }
+                false => self.unmix(),
+            }
         }
         self.changed();
     }
 
-    /// Rebuilds collection order while keeping additions and recommendations out of the source.
-    /// Shuffling mixes the hand-queued songs in with the collection, so turning shuffle off and
-    /// on again reshuffles the whole queue. Unshuffling queues every song the collection lacks
-    /// by hand again, ahead of the collection.
-    fn reorder(&mut self) {
-        let shuffle = self.shuffle();
+    /// Shuffles what is ahead, the hand-queued songs in with the collection, and notes where each
+    /// song stood. `behind` are the collection's songs before the current one that did not play,
+    /// which are mixed in too. What played stays in the history.
+    fn mix(&mut self, behind: Vec<Entry<O>>) {
         let known: HashSet<&str> = self.source.iter().map(|entry| entry.uid.as_str()).collect();
-        let mut suggested = VecDeque::new();
-        let mut manual = VecDeque::new();
-        self.upcoming.retain(|entry| match entry.kind {
-            QueueKind::Context if shuffle || known.contains(entry.uid.as_str()) => true,
-            QueueKind::Queued if shuffle => true,
-            QueueKind::Context | QueueKind::Queued => {
-                manual.push_back(Entry {
-                    kind: QueueKind::Queued,
-                    ..entry.clone()
-                });
-                false
+        let here = behind.len();
+        let mut reached = None;
+        for entry in self.past.iter_mut().chain(self.current.as_mut()) {
+            entry.unmix();
+            if known.contains(entry.uid.as_str()) {
+                reached = Some(entry);
             }
-            QueueKind::Suggested => {
-                suggested.push_back(entry.clone());
-                false
-            }
-        });
-        match shuffle {
-            true => {
-                scramble(&mut self.upcoming, &self.source, self.current.as_ref());
-                for entry in &mut self.upcoming {
-                    entry.kind = QueueKind::Context;
-                }
-            }
-            false => restore(&mut self.upcoming, &self.source, self.current.as_ref()),
         }
-        manual.append(&mut self.upcoming);
-        self.upcoming = manual;
-        self.upcoming.append(&mut suggested);
+        if let Some(entry) = reached {
+            entry.spot = Some(Spot {
+                rank: here,
+                kind: entry.kind,
+            });
+        }
+
+        let suggested = self.take_suggested();
+        let ahead = self.upcoming.drain(..).zip(here + 1..);
+        self.upcoming = behind
+            .into_iter()
+            .zip(0..)
+            .chain(ahead)
+            .map(|(entry, rank)| Entry {
+                spot: Some(Spot {
+                    rank,
+                    kind: entry.kind,
+                }),
+                kind: QueueKind::Context,
+                ..entry
+            })
+            .collect();
+        fastrand::shuffle(self.upcoming.make_contiguous());
+        self.upcoming.extend(suggested);
+    }
+
+    /// Mixes what a shuffled queue got since into the rest, keeping where every song stood.
+    fn mix_again(&mut self) {
+        let suggested = self.take_suggested();
+        fastrand::shuffle(self.upcoming.make_contiguous());
+        self.upcoming.extend(suggested);
+    }
+
+    /// Puts what is ahead back in the order it had before shuffle, without what played meanwhile.
+    /// The collection goes on after the last of its songs that played. Songs added during the
+    /// shuffle come first, as queued by hand.
+    fn unmix(&mut self) {
+        let known: HashSet<&str> = self.source.iter().map(|entry| entry.uid.as_str()).collect();
+        let reached = self
+            .past
+            .iter()
+            .chain(&self.current)
+            .rfind(|entry| known.contains(entry.uid.as_str()))
+            .and_then(Entry::rank);
+        let (suggested, mut songs): (Vec<_>, Vec<_>) = self
+            .upcoming
+            .drain(..)
+            .partition(|entry| entry.kind == QueueKind::Suggested);
+        songs.sort_by_key(Entry::rank);
+        let (skipped, songs): (Vec<_>, Vec<_>) = songs.into_iter().partition(|entry| {
+            entry.rank().is_some_and(|rank| Some(rank) < reached)
+                && known.contains(entry.uid.as_str())
+        });
+        self.upcoming = songs
+            .into_iter()
+            .map(|entry| match entry.spot {
+                None if !known.contains(entry.uid.as_str()) => Entry {
+                    kind: QueueKind::Queued,
+                    ..entry
+                },
+                _ => entry,
+            })
+            .chain(suggested)
+            .collect();
+        self.skipped = skipped;
+        self.past
+            .iter_mut()
+            .chain(self.current.as_mut())
+            .chain(&mut self.upcoming)
+            .chain(&mut self.skipped)
+            .for_each(Entry::unmix);
+    }
+
+    /// Takes the similar songs out of what is ahead, since they stay behind everything else.
+    fn take_suggested(&mut self) -> Vec<Entry<O>> {
+        let (suggested, rest): (Vec<_>, Vec<_>) = self
+            .upcoming
+            .drain(..)
+            .partition(|entry| entry.kind == QueueKind::Suggested);
+        self.upcoming = rest.into();
+        suggested
+    }
+
+    /// Has `entries`, which the queue gets now, stand behind everything else once shuffle is off.
+    fn stand_last(&self, entries: &mut [Entry<O>]) {
+        if !self.shuffle() {
+            return;
+        }
+        let end = self
+            .past
+            .iter()
+            .chain(&self.current)
+            .chain(&self.upcoming)
+            .filter_map(Entry::rank)
+            .max()
+            .map_or(0, |rank| rank + 1);
+        for (entry, rank) in entries.iter_mut().zip(end..) {
+            entry.spot = Some(Spot {
+                rank,
+                kind: entry.kind,
+            });
+        }
     }
 
     fn changed(&mut self) {
@@ -735,8 +809,10 @@ impl<O: Provenance> Order<O> {
             let kind = stub.kind;
             let recommended = stub.recommended;
             let origin = stub.from.and_then(|index| origins.get(index).cloned());
+            let spot = stub.spot;
             Entry {
                 recommended,
+                spot,
                 ..Entry::new(hydrate(stub), origin, kind)
             }
         };
@@ -762,13 +838,16 @@ impl<O: Provenance> Order<O> {
             .zip(&replays)
             .filter(|(_, replay)| !**replay)
             .map(|(entry, _)| entry);
-        self.source = source_of(
-            self.past
-                .iter()
-                .chain(self.current.as_ref())
-                .chain(fresh)
-                .cloned(),
-        );
+        let mut whole: Vec<_> = self
+            .past
+            .iter()
+            .chain(self.current.as_ref())
+            .chain(fresh)
+            .cloned()
+            .collect();
+        whole.sort_by_key(Entry::rank);
+        self.source = source_of(whole);
+        self.skipped.clear();
         // The saved station is taken as it is: its tracks may all be in the past by now, while
         // a hand-queued song plays, and it still goes on after that.
         self.forget_supply();
@@ -799,6 +878,7 @@ impl<O: Provenance> Order<O> {
             &mut self.source,
             |entry| local(&entry.track),
         );
+        self.skipped.retain(|entry| local(&entry.track));
         self.waiting &= self.current.is_some();
         if suggested || sifted {
             self.changed();
@@ -816,6 +896,7 @@ impl<O: Provenance> Order<O> {
             .chain(self.current.iter_mut())
             .chain(self.upcoming.iter_mut())
             .chain(self.source.iter_mut())
+            .chain(self.skipped.iter_mut())
         {
             let Some(track) = entry.track.id.as_ref().and_then(&fresh) else {
                 continue;
@@ -994,7 +1075,7 @@ impl<O: Provenance> Order<O> {
             .map(|entry| entry.uid.clone())
             .collect();
         let before = self.upcoming.len() + self.source.len();
-        // shuffle lines up played songs again under their own uid, so upcoming is sifted alone
+        self.skipped.retain(|entry| !uids.contains(&entry.uid));
         self.upcoming.retain(|entry| !uids.contains(&entry.uid));
         self.source
             .retain(|entry| heard.contains(&entry.uid) || !uids.contains(&entry.uid));
@@ -1009,6 +1090,7 @@ impl<O: Provenance> Order<O> {
         }
         let matches = |entry: &Entry<O>| entry.track.id.as_ref().is_some_and(|id| ids.contains(id));
         let current_removed = self.current.as_ref().is_some_and(matches);
+        self.skipped.retain(|entry| !matches(entry));
         if sift(
             &mut self.past,
             &mut self.current,
@@ -1072,6 +1154,7 @@ impl<O: Provenance> Order<O> {
             // the last answer left out what the queue held then
             self.seeded = None;
         }
+        self.skipped.clear();
         self.call_off_draw();
         Taken {
             songs,
@@ -1088,7 +1171,10 @@ impl<O: Provenance> Order<O> {
         let current = self.current.as_ref().filter(|_| self.place().is_some());
         let sequence = self.past.iter().chain(current).chain(self.upcoming.iter());
 
-        !self.source.is_empty() && !in_order(sequence, &self.source)
+        !self.source.is_empty()
+            && !sequence
+                .map(|entry| &entry.uid)
+                .eq(self.source.iter().map(|entry| &entry.uid))
     }
 
     /// Puts the collection back in its own order and drops what was queued by hand or
@@ -1127,11 +1213,13 @@ impl<O: Provenance> Order<O> {
     }
 
     /// Rebuilds play order while retaining only collection entries for reset and unshuffle.
-    fn fill(&mut self, entries: Vec<Entry<O>>, index: usize) -> Option<Track> {
+    fn fill(&mut self, mut entries: Vec<Entry<O>>, index: usize) -> Option<Track> {
         if index >= entries.len() {
             return None;
         }
 
+        entries.iter_mut().for_each(Entry::unmix);
+        self.skipped.clear();
         self.source = source_of(entries.iter().cloned());
         let mut past = entries;
         self.upcoming = past.split_off(index + 1).into();
@@ -1141,11 +1229,11 @@ impl<O: Provenance> Order<O> {
             crate::live::ListenMode::of(self.current.as_ref().map(|entry| entry.track.as_ref()));
         self.round += 1;
         self.call_off_draw();
-        if self.shuffle() && listening.reorders() {
-            self.reorder();
-            past.clear();
+        self.past.clear();
+        match self.shuffle() && listening.reorders() {
+            true => self.mix(past),
+            false => self.past = past,
         }
-        self.past = past;
         self.moved();
         self.changed();
         self.current().cloned()
@@ -1164,11 +1252,12 @@ impl<O: Provenance> Order<O> {
         self.suggested += 1;
         self.round += 1;
         self.call_off_draw();
-        if self.shuffle() {
-            self.reorder();
-            past.clear();
+        self.past.clear();
+        self.skipped.clear();
+        match self.shuffle() {
+            true => self.mix(past),
+            false => self.past = past,
         }
-        self.past = past;
         self.changed();
         self.current().cloned()
     }
@@ -1249,9 +1338,11 @@ impl<O: Provenance> Order<O> {
                         .and_then(|before| before.origin.clone())
                         .or_else(|| origin.clone()),
                 };
-                let uid = before.map_or_else(queue_uid, |before| before.uid);
+                let (uid, spot) =
+                    before.map_or_else(|| (queue_uid(), None), |before| (before.uid, before.spot));
                 Entry {
                     recommended: listed.recommended,
+                    spot: spot.filter(|_| kind == QueueKind::Context),
                     ..Entry::with_uid(uid, track, from, kind)
                 }
             })
@@ -1330,7 +1421,7 @@ impl<O: Provenance> Order<O> {
         let known: HashSet<&str> = self.source.iter().map(|entry| entry.uid.as_str()).collect();
         // the collection's songs and smart shuffle's picks the session names keep their
         // occurrence ids and markers, so the source still knows the one and not the other
-        let mut reused: HashMap<TrackId, VecDeque<(String, bool)>> = HashMap::new();
+        let mut reused: HashMap<TrackId, VecDeque<(String, bool, Option<Spot>)>> = HashMap::new();
         for entry in self.upcoming.drain(..) {
             if entry.kind == QueueKind::Suggested || entry.is_private() {
                 kept.push(entry);
@@ -1339,13 +1430,15 @@ impl<O: Provenance> Order<O> {
             let named = last.is_some() && entry.id() == last.as_ref();
             if beyond && entry.kind == QueueKind::Context {
                 tail.push(entry);
-            } else if (entry.recommended || known.contains(entry.uid.as_str()))
+            } else if (entry.recommended
+                || entry.spot.is_some()
+                || known.contains(entry.uid.as_str()))
                 && let Some(id) = entry.id().cloned()
             {
                 reused
                     .entry(id)
                     .or_default()
-                    .push_back((entry.uid, entry.recommended));
+                    .push_back((entry.uid, entry.recommended, entry.spot));
             }
             beyond |= named;
         }
@@ -1361,9 +1454,10 @@ impl<O: Provenance> Order<O> {
                 true => QueueKind::Queued,
                 false => QueueKind::Context,
             };
-            let (uid, recommended) = matched.unwrap_or_else(|| (queue_uid(), false));
+            let (uid, recommended, spot) = matched.unwrap_or_else(|| (queue_uid(), false, None));
             let mut entry = Entry::with_uid(uid, track, origin.clone(), kind);
             entry.recommended = recommended;
+            entry.spot = spot;
             entry
         });
         self.upcoming = shared.chain(tail).chain(kept).collect();
@@ -1401,7 +1495,11 @@ impl<O: Provenance> Order<O> {
                 (at, kind)
             }
         };
-        self.insert_entries(at, tagged(tracks, origin, kind));
+        let mut entries: Vec<_> = tagged(tracks, origin, kind).collect();
+        if placement == QueuePlacement::Last {
+            self.stand_last(&mut entries);
+        }
+        self.insert_entries(at, entries);
         self.changed();
     }
 
@@ -1537,6 +1635,7 @@ impl<O: Provenance> Order<O> {
             // a hand-queued song is no longer the collection's, or a reshuffle would bring it
             // back from the collection a second time
             if entry.kind == QueueKind::Queued {
+                entry.spot = None;
                 let uid = entry.uid.clone();
                 self.source.retain(|kept| kept.uid != uid);
             }
@@ -1607,6 +1706,7 @@ impl<O: Provenance> Order<O> {
                 (false, kind) => kind,
             };
             if entry.kind == QueueKind::Queued {
+                entry.spot = None;
                 unqueued.insert(entry.uid.clone());
             }
         }
@@ -1655,12 +1755,15 @@ impl<O: Provenance> Order<O> {
         self.upcoming
             .retain(|entry| !restoring.contains(&entry.uid));
         for Removed {
-            entry,
+            mut entry,
             index,
             batch,
             played,
         } in removed.into_iter().rev()
         {
+            if !self.shuffle() {
+                entry.unmix();
+            }
             if played {
                 if self.position(&entry.uid).is_none() {
                     self.past.insert(index.min(self.past.len()), entry);
@@ -1704,8 +1807,8 @@ impl<O: Provenance> Order<O> {
     }
 
     /// Starts the queue over from its first song, for repeat all. What was queued by hand joins
-    /// the collection it played in, so the next loop has no stale hand-queued run. A song that
-    /// shuffle lined up again after it played comes round once.
+    /// the collection it played in, so the next loop has no stale hand-queued run. A shuffled
+    /// queue opens with the same song and shuffles the rest again.
     pub fn rewind(&mut self) -> Option<Track> {
         self.drop_suggested();
         let mut entries = std::mem::take(&mut self.past);
@@ -1714,12 +1817,17 @@ impl<O: Provenance> Order<O> {
         // smart shuffle's picks would be shuffled in as the collection's songs, so they go and
         // the next loop is mixed afresh
         entries.retain(|entry| !entry.recommended);
-        let mut seen = HashSet::new();
-        entries.retain(|entry| seen.insert(entry.uid.clone()));
+        let opening = entries.first()?.uid.clone();
+        entries.sort_by_key(Entry::rank);
         for entry in &mut entries {
             entry.kind = QueueKind::Context;
+            entry.spot = None;
         }
-        self.fill(entries, 0)
+        let index = match self.shuffle() {
+            true => entries.iter().position(|entry| entry.uid == opening)?,
+            false => 0,
+        };
+        self.fill(entries, index)
     }
 
     /// Selects a song in play order. Replaying history queues the interrupted songs first;
@@ -1856,8 +1964,8 @@ mod tests {
     use music::{ArtistRef, ItemId, Track, TrackId, picture, stations};
 
     use super::{
-        Entry, Order, QueuePlacement, QueuePosition, Stub, gap_target, hydrate, in_order, local,
-        move_item, record, restore, scramble, select_past, select_upcoming, sift, stub, trim,
+        Entry, Order, QueuePlacement, QueuePosition, Stub, gap_target, hydrate, local, move_item,
+        record, select_past, select_upcoming, sift, stub, trim,
     };
 
     impl crate::origin::Provenance for () {
@@ -1885,6 +1993,7 @@ mod tests {
             origin: None,
             kind: super::QueueKind::Context,
             recommended: false,
+            spot: None,
         }
     }
 
@@ -1899,80 +2008,154 @@ mod tests {
         (0..count).map(|index| entry(&index.to_string())).collect()
     }
 
-    #[test]
-    fn scrambling_keeps_every_track() {
-        let source = listing(20);
-        let mut upcoming = VecDeque::new();
+    fn listing_tracks(count: usize) -> Vec<Track> {
+        (0..count).map(|index| track(&index.to_string())).collect()
+    }
 
-        scramble(&mut upcoming, &source, None);
+    /// A queue of the songs `ids`, which plays the first of them.
+    fn playing(ids: &[&str], shuffle: bool) -> Order<()> {
+        let mut order = Order::new(shuffle);
+        order.start(ids.iter().map(|id| track(id)).collect(), 0, Some(()));
+        order
+    }
 
-        let mut seen = ids(&upcoming);
-        let mut expected = ids(&source.iter().cloned().collect());
-        seen.sort();
-        expected.sort();
-        assert_eq!(seen, expected);
+    fn ahead(order: &Order<()>) -> Vec<&str> {
+        order.upcoming().map(|track| track.name.as_str()).collect()
+    }
+
+    /// An album on its second song, with four songs of another one played next. The first of
+    /// those is the current one.
+    fn album_played_next() -> Order<()> {
+        let mut order = playing(&["a", "b", "c", "d"], false);
+        order.advance();
+        order.insert(["1", "2", "3", "4"].map(track), None, QueuePlacement::Next);
+        order.advance();
+        order
     }
 
     #[test]
-    fn restoring_returns_the_source_order() {
-        let source = listing(20);
-        let mut upcoming: VecDeque<Entry<()>> = source.iter().cloned().collect();
+    fn shuffle_mixes_only_what_is_ahead() {
+        let mut order = album_played_next();
 
-        scramble(&mut upcoming, &source, None);
-        restore(&mut upcoming, &source, None);
+        order.set_shuffle(true);
 
-        assert_eq!(ids(&upcoming), ids(&source.iter().cloned().collect()));
+        let mut mixed = ahead(&order);
+        mixed.sort();
+        assert_eq!(mixed, ["2", "3", "4", "c", "d"]);
+        let past: Vec<_> = order.past().map(|track| track.name.as_str()).collect();
+        assert_eq!(past, ["a", "b"]);
     }
 
     #[test]
-    fn restoring_puts_unknown_tracks_last() {
-        let source = vec![entry("a"), entry("b"), entry("c")];
-        let mut upcoming = VecDeque::from(vec![
-            entry("queued-one"),
-            entry("c"),
-            entry("queued-two"),
-            entry("a"),
-        ]);
-
-        restore(&mut upcoming, &source, None);
-
-        assert_eq!(ids(&upcoming), ["a", "b", "c", "queued-one", "queued-two"]);
-    }
-
-    #[test]
-    fn restoring_keeps_both_copies_of_a_repeated_track() {
-        let copy = |uid: &str| Entry {
-            uid: uid.to_owned(),
-            ..entry("a")
+    fn turning_shuffle_off_puts_every_song_back() {
+        let mut order = album_played_next();
+        order.insert([track("last")], None, QueuePlacement::Last);
+        let kinds = |order: &Order<()>| -> Vec<_> {
+            order.upcoming.iter().map(|entry| entry.kind).collect()
         };
-        let source = vec![copy("first"), entry("b"), copy("second")];
-        let mut upcoming = VecDeque::from(vec![copy("second"), copy("first"), entry("b")]);
+        let before = kinds(&order);
 
-        restore(&mut upcoming, &source, None);
-
-        let uids: Vec<_> = upcoming.iter().map(|entry| entry.uid.as_str()).collect();
-        assert_eq!(uids, ["first", "test-b", "second"]);
+        for _ in 0..5 {
+            order.set_shuffle(true);
+            order.set_shuffle(false);
+            assert_eq!(ahead(&order), ["2", "3", "4", "c", "d", "last"]);
+            assert_eq!(kinds(&order), before);
+        }
     }
 
     #[test]
-    fn restoring_continues_after_the_current_track() {
-        let source = listing(12);
-        let mut upcoming: VecDeque<Entry<()>> = source.iter().cloned().collect();
+    fn songs_played_during_a_shuffle_do_not_come_back() {
+        let mut order = album_played_next();
+        order.set_shuffle(true);
+        while order.current().unwrap().name != "3" {
+            order.advance();
+        }
+        let heard: Vec<_> = order.past().map(|track| track.name.clone()).collect();
 
-        scramble(&mut upcoming, &source, Some(&source[8]));
-        restore(&mut upcoming, &source, Some(&source[8]));
+        order.set_shuffle(false);
 
-        assert_eq!(ids(&upcoming), ids(&source[9..].iter().cloned().collect()));
+        assert!(
+            ahead(&order)
+                .iter()
+                .all(|name| !heard.contains(&(*name).to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_shuffled_collection_goes_on_after_the_current_song_and_is_mixed_whole_again() {
+        let mut order = Order::new(true);
+        order.start(listing_tracks(6), 3, Some(()));
+        assert_eq!(order.upcoming().len(), 5);
+
+        order.set_shuffle(false);
+        assert_eq!(ahead(&order), ["4", "5"]);
+
+        order.set_shuffle(true);
+        assert_eq!(held(&order), ["0", "1", "2", "3", "4", "5"]);
+        order.set_shuffle(false);
+        assert_eq!(ahead(&order), ["4", "5"]);
+    }
+
+    #[test]
+    fn songs_that_came_during_a_shuffle_keep_their_ends_of_the_queue() {
+        let mut order = playing(&["a", "b", "c"], true);
+        order.insert([track("next")], None, QueuePlacement::Next);
+        order.insert(["y", "z"].map(track), None, QueuePlacement::Last);
+        order.complete(vec![track("d"), track("e")], ());
+
+        order.set_shuffle(false);
+
+        assert_eq!(ahead(&order), ["next", "b", "c", "y", "z", "d", "e"]);
+    }
+
+    #[test]
+    fn shuffle_can_be_undone_after_a_restart() {
+        let mut order = album_played_next();
+        order.set_shuffle(true);
+        let saved = order.record("local").unwrap();
+        let mut order = Order::new(true);
+        order.revive(saved);
+
+        order.set_shuffle(false);
+
+        assert_eq!(ahead(&order), ["2", "3", "4", "c", "d"]);
+        order.reset();
+        assert_eq!(held(&order), ["1", "a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn a_shuffled_loop_keeps_the_order_of_the_collection() {
+        let mut order = playing(&["a", "b", "c", "d", "e"], true);
+        while order.advance().is_some() {}
+
+        order.rewind();
+        order.set_shuffle(false);
+
+        assert_eq!(ahead(&order), ["b", "c", "d", "e"]);
+    }
+
+    #[test]
+    fn cleared_songs_stay_away_from_the_next_shuffle() {
+        let mut order = Order::new(true);
+        order.start(listing_tracks(6), 3, Some(()));
+        order.set_shuffle(false);
+        order.clear_upcoming();
+
+        order.set_shuffle(true);
+
+        assert!(ahead(&order).is_empty());
     }
 
     #[test]
     fn spots_a_reordered_queue() {
-        let source = [1, 2, 3, 4];
-
-        assert!(in_order([1, 2, 3, 4].iter(), &source));
-        assert!(!in_order([1, 3, 2, 4].iter(), &source));
-        assert!(!in_order([1, 2, 3].iter(), &source));
-        assert!(!in_order([1, 2, 3, 4, 5].iter(), &source));
+        let mut order = playing(&["a", "b", "c", "d"], false);
+        assert!(!order.reordered());
+        order.move_upcoming_to_gap(0, 2);
+        assert!(order.reordered());
+        order.reset();
+        assert!(!order.reordered());
+        order.remove(QueuePosition::Upcoming(0));
+        assert!(order.reordered());
     }
 
     #[test]
@@ -2392,8 +2575,7 @@ mod tests {
         assert!(past.is_empty());
     }
 
-    /// Six songs queued in order, three of them played before shuffle came on and lined them up
-    /// again.
+    /// Six songs queued in order, three of them played before shuffle came on.
     fn reshuffled_midway() -> Order<()> {
         let mut order = Order::new(false);
         order.start(
@@ -2486,21 +2668,22 @@ mod tests {
         assert_eq!(held(&order), whole);
     }
 
+    /// Older versions lined played songs up again when shuffle came on, and queues saved by them
+    /// are still around.
     #[test]
-    fn a_restart_keeps_a_lined_up_again_song_apart_from_its_played_copy() {
-        let saved = reshuffled_midway()
-            .record("local")
-            .expect("the queue holds songs");
+    fn an_older_queue_counts_a_song_lined_up_again_once() {
+        let mut saved = reshuffled_midway().record("local").unwrap();
+        let again = Stub {
+            replay: true,
+            ..saved.past[0].clone()
+        };
+        saved.upcoming.push(again);
         let mut order = Order::new(true);
 
         order.revive(saved);
+        order.reset();
 
-        let again = order
-            .upcoming()
-            .position(|track| track.name == "0")
-            .expect("shuffle lined the played song up again");
-        let uid = order.uid(QueuePosition::Upcoming(again)).unwrap();
-        assert_eq!(order.position(uid), Some(QueuePosition::Upcoming(again)));
+        assert_eq!(held(&order), ["0", "1", "2", "3", "4", "5"]);
     }
 
     fn with_smart_pick() -> Order<()> {

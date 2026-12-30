@@ -1214,7 +1214,8 @@ async fn shuffle_mixes_what_is_ahead_and_unshuffling_restores_the_order() {
     rig.album(&ids, 3).send(Command::Shuffle(true));
     assert_eq!(rig.current(), "s03");
     assert_ne!(rig.upcoming(), ids[4..].join(" "));
-    assert_eq!(rig.deck.order.upcoming().len(), 39);
+    // the songs before the one it started with are history, which shuffle leaves alone
+    assert_eq!(rig.deck.order.upcoming().len(), 36);
     rig.send(Command::Shuffle(false));
     assert_eq!(
         (rig.current(), rig.upcoming()),

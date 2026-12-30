@@ -445,8 +445,9 @@ impl<O: Provenance> Order<O> {
     /// after what is queued.
     pub(super) fn extend_context(&mut self, tracks: Vec<Track>, origin: O) {
         let at = self.context_end();
-        let entries: Vec<_> = tagged(tracks, Some(origin), QueueKind::Context).collect();
+        let mut entries: Vec<_> = tagged(tracks, Some(origin), QueueKind::Context).collect();
         self.source.extend(entries.iter().cloned());
+        self.stand_last(&mut entries);
         self.insert_entries(at, entries);
         self.changed();
     }
@@ -459,7 +460,7 @@ impl<O: Provenance> Order<O> {
         }
         self.extend_context(rest, origin);
         if self.shuffle() {
-            self.reorder();
+            self.mix_again();
             self.changed();
         }
     }
