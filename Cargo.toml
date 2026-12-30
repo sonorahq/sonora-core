@@ -168,7 +168,7 @@ symphonia-adapter-libopus = "0.3"
 tempfile = "3.27"
 unicode-normalization = "0.1"
 spotiffi = { git = "https://github.com/sonorahq/spotiffi", rev = "3527217da4752195ae3bb711457000748f49b972" }
-ytmusic = { git = "https://github.com/sonorahq/ytmusic-rs", rev = "24f84c6015e450efdff7d845f287e9dcd312ca89" }
+ytmusic = { git = "https://github.com/sonorahq/ytmusic-rs", rev = "f2f65a713e097698a18e8a30689a48c09da22923" }
 uniffi = "0.33"
 
 percent-encoding = "2.3"
