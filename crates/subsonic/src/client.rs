@@ -15,7 +15,7 @@ use music::editions;
 use music::escape;
 use music::features::{
     CollectionRadio, PlaylistCovers, PlaylistOrder, PlaylistVisibility, Radio, RadioStations,
-    ServerShares, SmartPlaylists,
+    ServerShares, ShareSettings, ShareTerms, SmartPlaylists,
 };
 use music::fitted;
 use music::order;
@@ -79,6 +79,8 @@ const NAVIDROME_LIBRARIES: (u32, u32) = (0, 58);
 const NAVIDROME_SMART: (u32, u32) = (0, 64);
 /// The first Navidrome that makes share links through `createShare`.
 const NAVIDROME_SHARES: (u32, u32) = (0, 49);
+/// The first Navidrome whose share links can offer a download.
+const NAVIDROME_SHARE_DOWNLOADS: (u32, u32) = (0, 50);
 /// The first Navidrome that reads a song's subtitle tag and joins it onto the Subsonic title.
 const NAVIDROME_SUBTITLES: (u32, u32) = (0, 55);
 /// How many song ids one subtitle lookup names, which keeps its url under the 8 KB a proxy
@@ -116,6 +118,26 @@ const COVER_LARGE: i32 = 1200;
 
 /// The album ids of the chosen library and when they were read.
 type Membership = (Instant, Arc<HashSet<String>>);
+
+/// What the server lets the account share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sharing {
+    Off,
+    Links,
+    /// Links that can also offer the music as a download.
+    Downloads,
+}
+
+impl Sharing {
+    /// What a Navidrome of `version` lets an account with these roles share.
+    fn of(version: (u32, u32), shares: bool, downloads: bool) -> Self {
+        match shares && version >= NAVIDROME_SHARES {
+            true if downloads && version >= NAVIDROME_SHARE_DOWNLOADS => Self::Downloads,
+            true => Self::Links,
+            false => Self::Off,
+        }
+    }
+}
 
 /// Who Navidrome's own API says the listener is.
 #[derive(Clone, Debug, Default)]
@@ -198,6 +220,9 @@ pub struct SubsonicClient {
     /// endpoint is rate-limited, so a run of playlist calls shares one token and signs in
     /// again only after the server refuses it.
     sign_in: Arc<Mutex<NavidromeSignIn>>,
+    /// The shares made on terms of the listener's own since the sign-in, which a plain link must
+    /// not hand out. The server does not say which shares those are.
+    own_terms: Arc<Mutex<HashSet<String>>>,
 }
 
 /// The request options that take a `musicFolderId`, so `SubsonicClient::scoped` can limit any
@@ -317,6 +342,7 @@ impl SubsonicClient {
             scope: Arc::default(),
             navidrome: Arc::default(),
             sign_in: Arc::default(),
+            own_terms: Arc::default(),
         })
     }
 
@@ -471,34 +497,35 @@ impl SubsonicClient {
             .is_some_and(|version| version >= NAVIDROME_SMART)
     }
 
-    /// Whether the server is a Navidrome that makes share links and lets this account make
-    /// them. Navidrome reports its `EnableSharing` setting as the account's share role. Other
+    /// What the server lets this account share. Only a Navidrome makes share links here, and it
+    /// reports its `EnableSharing` and `EnableDownloads` settings as the account's roles. Other
     /// servers are left out because some of them read every shared id as a song's, so an
     /// album's id could share an unrelated song.
-    pub async fn takes_shares(&self) -> bool {
-        if !self
-            .navidrome_release()
-            .await
-            .is_some_and(|version| version >= NAVIDROME_SHARES)
-        {
-            return false;
-        }
+    pub async fn sharing(&self) -> Sharing {
+        let Some(version) = self.navidrome_release().await else {
+            return Sharing::Off;
+        };
         match self.client.get_user(&self.username).await {
-            Ok(user) => user.share_role == Some(true),
+            Ok(user) => Sharing::of(
+                version,
+                user.share_role == Some(true),
+                user.download_role == Some(true),
+            ),
             Err(error) => {
                 log::info!(
                     "subsonic: cannot ask whether the account may share: {}",
                     bare(error)
                 );
-                false
+                Sharing::Off
             }
         }
     }
 
     /// The url of a share of `id` this account already made that has not run out, so copying
-    /// the same item's link again hands out the same link. Only Navidrome's own API names the
-    /// item a share is of, and only the Subsonic one gives its public url. Any failure answers
-    /// `None`, and the caller makes a new share.
+    /// the same item's link again hands out the same link. Shares in `own_terms` are left out,
+    /// and of the rest one that offers no download and lasts longest comes first. Only
+    /// Navidrome's own API names the item a share is of. Any failure answers `None`, and the
+    /// caller makes a new share.
     async fn kept_share(&self, id: &str) -> Option<String> {
         let response = self
             .navidrome_send(reqwest::Method::GET, "/api/share", None)
@@ -508,8 +535,9 @@ impl SubsonicClient {
             .error_for_status()
             .ok()?;
         let listed: Vec<serde_json::Value> = response.json_within().await.ok()?;
+        let own_terms = self.own_terms.lock().await.clone();
         let now = jiff::Timestamp::now();
-        let kept = listed
+        let (_, kept) = listed
             .iter()
             .filter(|share| {
                 // Navidrome signs an account in under any spelling of its name.
@@ -518,28 +546,35 @@ impl SubsonicClient {
                         .as_str()
                         .is_some_and(|user| user.eq_ignore_ascii_case(&self.username))
             })
-            .filter(|share| {
-                share["expiresAt"]
+            .filter_map(|share| {
+                let expires = share["expiresAt"]
                     .as_str()
-                    .and_then(|expires| expires.parse::<jiff::Timestamp>().ok())
-                    .is_none_or(|expires| expires > now)
+                    .and_then(|expires| expires.parse().ok())
+                    .unwrap_or(jiff::Timestamp::MAX);
+                let plain = share["downloadable"].as_bool() != Some(true);
+                let share_id = share["id"].as_str()?;
+                (expires > now && !own_terms.contains(share_id))
+                    .then_some(((plain, expires), share_id))
             })
-            .filter_map(|share| share["id"].as_str())
-            .collect::<HashSet<_>>();
-        if kept.is_empty() {
-            return None;
-        }
-        let shares = self
-            .client
+            .max_by_key(|(rank, _)| *rank)?;
+        self.share_address(kept)
+            .await
+            .inspect_err(|error| log::info!("subsonic: cannot reuse a share: {error:#}"))
+            .ok()
+    }
+
+    /// The public url of the share `share_id`, which only the Subsonic API gives.
+    async fn share_address(&self, share_id: &str) -> Result<String> {
+        self.client
             .get_shares()
             .await
             .map_err(bare)
-            .inspect_err(|error| log::info!("subsonic: cannot list shares: {error}"))
-            .ok()?;
-        shares
+            .context("cannot list shares")?
             .into_iter()
-            .find(|share| kept.contains(share.id.as_str()) && !share.url.is_empty())
+            .find(|share| share.id == share_id)
             .map(|share| share.url)
+            .filter(|url| !url.is_empty())
+            .with_context(|| format!("the server lists no link for the share {share_id}"))
     }
 
     /// Signs in to Navidrome's own API and answers the token its requests carry and whose it is.
@@ -2386,6 +2421,39 @@ impl ServerShares for SubsonicClient {
 }
 
 #[async_trait]
+impl ShareSettings for SubsonicClient {
+    /// Goes through Navidrome's own API, since `createShare` has no standard parameter for
+    /// downloads and a Navidrome before 0.64 drops the one it does not know without a word.
+    async fn share_on_terms(&self, id: &str, terms: ShareTerms) -> Result<String> {
+        let mut share = serde_json::json!({
+            "resourceIds": id,
+            "downloadable": terms.downloadable,
+        });
+        if let Some(lifetime) = terms.lifetime {
+            let expires = jiff::Timestamp::now()
+                .checked_add(lifetime)
+                .context("the share would outlast the calendar")?;
+            share["expiresAt"] = expires.to_string().into();
+        }
+        let made: serde_json::Value = self
+            .navidrome_send(reqwest::Method::POST, "/api/share", Some(share))
+            .await?
+            .error_for_status()
+            .with_context(|| format!("navidrome refused to share {id}"))?
+            .json_within()
+            .await
+            .context("navidrome answered no json for the new share")?;
+        let made = made["id"]
+            .as_str()
+            .context("navidrome answered no id for the new share")?;
+        if terms != ShareTerms::default() {
+            self.own_terms.lock().await.insert(made.to_owned());
+        }
+        self.share_address(made).await
+    }
+}
+
+#[async_trait]
 impl RadioStations for SubsonicClient {
     /// The server's stations. Navidrome names the image uploaded for one by `coverArt`, and an
     /// empty one when there is none.
@@ -3825,6 +3893,40 @@ mod smart_tests {
                 ]}}}),
             );
         }
+        if path.starts_with("/rest/getShares") {
+            let shares: Vec<Value> = store
+                .lock()
+                .expect("the store")
+                .iter()
+                .map(|share| {
+                    let id = share["id"].as_str().unwrap_or_default();
+                    json!({
+                        "id": id,
+                        "url": format!("https://music.example/share/{id}"),
+                        "username": "judith",
+                        "created": "2026-12-01T00:00:00Z",
+                        "visitCount": 0
+                    })
+                })
+                .collect();
+            return (
+                200,
+                json!({"subsonic-response": {"status": "ok", "shares": {"share": shares}}}),
+            );
+        }
+        if path.starts_with("/rest/createShare") {
+            let share = json!({
+                "id": "plain",
+                "url": "https://music.example/share/plain",
+                "username": "judith",
+                "created": "2026-12-01T00:00:00Z",
+                "visitCount": 0
+            });
+            return (
+                200,
+                json!({"subsonic-response": {"status": "ok", "shares": {"share": [share]}}}),
+            );
+        }
         if authorization != "Bearer the-token" {
             return (401, json!({"error": "unauthorized"}));
         }
@@ -3834,7 +3936,17 @@ mod smart_tests {
                 json!([{"id": "song-1", "title": "Song", "tags": {"subtitle": ["Live"]}}]),
             );
         }
-        let playlists = store.lock().expect("the store");
+        let mut playlists = store.lock().expect("the store");
+        if path == "/api/share" {
+            if method == "GET" {
+                return (200, json!(*playlists));
+            }
+            let mut share: Value = serde_json::from_str(body).unwrap_or_default();
+            share["id"] = "made".into();
+            share["username"] = "judith".into();
+            playlists.push(share);
+            return (200, json!({"id": "made"}));
+        }
         if method == "POST" && path == "/api/playlist" {
             let asked: Value = serde_json::from_str(body).unwrap_or_default();
             return (200, json!({"id": "pl-new", "name": asked["name"]}));
@@ -4322,6 +4434,98 @@ mod smart_tests {
         assert!(format!("{error:#}").contains("not ready to save"));
         // The checks run before any sign-in: no request carried broken rules.
         assert!(server.requests().is_empty());
+    }
+
+    /// Navidrome 0.49 shares links but takes a download for one without keeping it.
+    #[test]
+    fn a_share_offers_downloads_only_where_the_server_keeps_them() {
+        assert_eq!(Sharing::of((0, 66), true, true), Sharing::Downloads);
+        assert_eq!(Sharing::of((0, 66), true, false), Sharing::Links);
+        assert_eq!(Sharing::of((0, 49), true, true), Sharing::Links);
+        assert_eq!(Sharing::of((0, 66), false, true), Sharing::Off);
+        assert_eq!(Sharing::of((0, 48), true, true), Sharing::Off);
+    }
+
+    /// The terms reach the server in one request, so a link never exists on other terms.
+    #[tokio::test]
+    async fn a_share_is_made_on_its_terms() {
+        let server = Server::start(vec![json!({"id": "older", "resourceIds": "al-1"})]);
+        let day = Duration::from_secs(24 * 60 * 60);
+        let before = jiff::Timestamp::now();
+        let terms = ShareTerms {
+            lifetime: Some(day),
+            downloadable: true,
+        };
+        let url = server.client().share_on_terms("al-1", terms).await.unwrap();
+        assert_eq!(url, "https://music.example/share/made");
+        let sent = server
+            .requests()
+            .into_iter()
+            .find(|(method, path, _)| method == "POST" && path == "/api/share")
+            .map(|(_, _, body)| serde_json::from_str::<Value>(&body).unwrap())
+            .unwrap();
+        assert_eq!(sent["resourceIds"], "al-1");
+        assert_eq!(sent["downloadable"], true);
+        let expires: jiff::Timestamp = sent["expiresAt"].as_str().unwrap().parse().unwrap();
+        assert!(expires >= before + day && expires <= jiff::Timestamp::now() + day);
+    }
+
+    /// Without a lifetime the server's own default counts, and a refused download is said
+    /// outright, since a server can be set to offer it by default.
+    #[tokio::test]
+    async fn a_share_without_a_lifetime_leaves_it_to_the_server() {
+        let server = Server::start(Vec::new());
+        server
+            .client()
+            .share_on_terms("al-1", ShareTerms::default())
+            .await
+            .unwrap();
+        let (_, _, body) = server
+            .requests()
+            .into_iter()
+            .find(|(method, path, _)| method == "POST" && path == "/api/share")
+            .unwrap();
+        let sent: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(sent, json!({"resourceIds": "al-1", "downloadable": false}));
+    }
+
+    /// A listener who let one person download must not hand that link to the next.
+    #[tokio::test]
+    async fn a_plain_link_is_never_one_made_on_the_listeners_terms() {
+        let client = Server::start(Vec::new()).client();
+        let terms = ShareTerms {
+            downloadable: true,
+            ..ShareTerms::default()
+        };
+        let made = client.share_on_terms("al-1", terms).await.unwrap();
+        assert_eq!(made, "https://music.example/share/made");
+        let plain = client.server_share(MediaKind::Album, "al-1").await.unwrap();
+        assert_eq!(plain, "https://music.example/share/plain");
+    }
+
+    #[tokio::test]
+    async fn a_plain_link_is_reused_ahead_of_one_made_on_other_terms() {
+        let share = |id: &str, expires: &str, downloadable: bool| {
+            json!({
+                "id": id,
+                "resourceIds": "al-1",
+                "username": "Judith",
+                "expiresAt": expires,
+                "downloadable": downloadable
+            })
+        };
+        let server = Server::start(vec![
+            share("ended", "2001-01-01T00:00:00Z", false),
+            share("day", "2998-01-01T00:00:00Z", false),
+            share("open", "2999-01-02T00:00:00Z", true),
+            share("plain", "2999-01-01T00:00:00Z", false),
+        ]);
+        let url = server
+            .client()
+            .server_share(MediaKind::Album, "al-1")
+            .await
+            .unwrap();
+        assert_eq!(url, "https://music.example/share/plain");
     }
 
     #[tokio::test]

@@ -15,14 +15,14 @@ use async_trait::async_trait;
 use music::features::{
     ArtistBios, CollectionRadio, Downloads, Keeps, PlainDownloads, Playcounts, PlaylistArrival,
     PlaylistCovers, PlaylistOrder, PlaylistVisibility, Profiles, Radio, RadioStations,
-    ServerShares, SmartPlaylists, Transcodes,
+    ServerShares, ShareDownloads, ShareSettings, SmartPlaylists, Transcodes,
 };
 use music::{
     Arrival, Catalog, Connection, Features, Libraries, Library, MusicApi as _, MusicProvider,
     PlaybackFactory, ProviderSession, RadioSeed, Shape, SignIn, credentials,
 };
 
-pub use client::SubsonicClient;
+pub use client::{Sharing, SubsonicClient};
 pub use lyrics::SubsonicLyrics;
 
 /// The name the provider and its lyrics source go by. It is saved in settings and in the lyrics
@@ -99,7 +99,7 @@ impl SubsonicProvider {
             .context("cannot reach the subsonic server")?;
         let covers = client.takes_playlist_covers().await;
         let smart = client.takes_smart_playlists().await;
-        let shares = client.takes_shares().await;
+        let sharing = client.sharing().await;
         auth::store(
             slug,
             &auth::Credentials {
@@ -115,7 +115,7 @@ impl SubsonicProvider {
         let api = Arc::new(client.clone());
         Ok(ProviderSession {
             profile,
-            features: features(&api, covers, smart, shares),
+            features: features(&api, covers, smart, sharing),
             api,
             playback: playback::factory(client),
             shape: Shape::Catalog(Catalog::Fixed),
@@ -149,11 +149,11 @@ impl SubsonicProvider {
             Ok(profile) => {
                 let covers = client.takes_playlist_covers().await;
                 let smart = client.takes_smart_playlists().await;
-                let shares = client.takes_shares().await;
+                let sharing = client.sharing().await;
                 let api = Arc::new(client.clone());
                 Ok(Some(ProviderSession {
                     profile,
-                    features: features(&api, covers, smart, shares),
+                    features: features(&api, covers, smart, sharing),
                     api,
                     playback: playback::factory(client),
                     shape: Shape::Catalog(Catalog::Fixed),
@@ -173,7 +173,7 @@ impl SubsonicProvider {
 /// the server, so the sign-in asks it first and passes the answers in. A playlist entry carries
 /// only the date its song reached the library, and an added song goes to the end, so playlists
 /// sort by Date added through their order.
-fn features(client: &Arc<SubsonicClient>, covers: bool, smart: bool, shares: bool) -> Features {
+fn features(client: &Arc<SubsonicClient>, covers: bool, smart: bool, sharing: Sharing) -> Features {
     Features::default()
         .fact(ArtistBios)
         .with::<dyn Radio>(client.clone())
@@ -185,7 +185,9 @@ fn features(client: &Arc<SubsonicClient>, covers: bool, smart: bool, shares: boo
         .with::<dyn RadioStations>(client.clone())
         .with_if::<dyn PlaylistCovers>(covers, || client.clone())
         .with_if::<dyn SmartPlaylists>(smart, || client.clone())
-        .with_if::<dyn ServerShares>(shares, || client.clone())
+        .with_if::<dyn ServerShares>(sharing != Sharing::Off, || client.clone())
+        .with_if::<dyn ShareSettings>(sharing != Sharing::Off, || client.clone())
+        .with_if(sharing == Sharing::Downloads, || Arc::new(ShareDownloads))
         .fact(Playcounts)
         .fact(Transcodes)
         .fact(Keeps)

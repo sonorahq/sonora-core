@@ -296,6 +296,24 @@ pub trait ServerShares: Send + Sync {
     async fn server_share(&self, kind: MediaKind, id: &str) -> Result<String>;
 }
 
+/// What a link made through [`ShareSettings`] allows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShareTerms {
+    /// How long the link works from the moment it is made. `None` leaves that to the server.
+    pub lifetime: Option<Duration>,
+    /// Whether whoever opens the link may download the music. Only a server with
+    /// [`ShareDownloads`] honours it.
+    pub downloadable: bool,
+}
+
+/// The listener sets the terms of a link their server makes, next to the plain one of
+/// [`ServerShares`].
+#[async_trait]
+pub trait ShareSettings: Send + Sync {
+    /// Makes a new public link to `id` on `terms`. Links made before keep their own terms.
+    async fn share_on_terms(&self, id: &str, terms: ShareTerms) -> Result<String>;
+}
+
 /// The listener's library is apart from their favorites, and tracks and albums are put into it
 /// and taken out, as on Apple Music. An artist is never added, since a library artist is one
 /// whose music is there.
@@ -483,6 +501,9 @@ pub struct Downloads;
 /// open. Only a service whose bytes carry no protection of their own does this.
 pub struct PlainDownloads;
 
+/// A link made through [`ShareSettings`] can let whoever opens it download the music.
+pub struct ShareDownloads;
+
 /// The stream levels the service serves, best first. Without it there is nothing to choose
 /// between, so the setting stays hidden.
 pub struct Qualities(pub &'static [Offer]);
@@ -566,6 +587,7 @@ impl Feature for dyn FolderEdits {}
 impl Feature for dyn SmartPlaylists {}
 impl Feature for dyn RadioStations {}
 impl Feature for dyn ServerShares {}
+impl Feature for dyn ShareSettings {}
 impl Feature for dyn EditableLibrary {}
 impl Feature for dyn TagEditing {}
 impl Feature for dyn FileDeletion {}
@@ -587,6 +609,7 @@ impl Feature for Transcodes {}
 impl Feature for Keeps {}
 impl Feature for Downloads {}
 impl Feature for PlainDownloads {}
+impl Feature for ShareDownloads {}
 impl Feature for Qualities {}
 impl Feature for DownloadGap {}
 impl Feature for SongArrival {}
