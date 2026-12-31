@@ -1,6 +1,6 @@
 //! The rules of a station, the radio a queue is topped up from so it never runs dry.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
@@ -27,6 +27,12 @@ const BLEND_WIDTH: usize = 3;
 
 /// How many of a collection's songs a blended radio is seeded from before it ends.
 const BLEND_SEEDS: usize = 24;
+
+/// The most songs one answer adds to a queue, more than any service or blended stretch brings.
+const LONGEST_STRETCH: usize = 500;
+
+/// How many songs of one title a new one is compared with.
+const MOST_NAMESAKES: usize = 100;
 
 /// Where a station goes on from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,14 +81,34 @@ pub fn unheard(tracks: &mut Vec<Track>, heard: &HashSet<TrackId>) {
 
 /// Drops the tracks that are a song among `held`, or one earlier in the list, under another id. A
 /// service gives a song an id on every release it is on, and its radio may open with the seed's
-/// single while the listener started the one from the album.
-pub fn unrepeated<'a>(tracks: &mut Vec<Track>, held: impl Iterator<Item = &'a Track> + Clone) {
-    for track in std::mem::take(tracks) {
-        let repeat = |song: &Track| repeats(song, &track);
-        if !held.clone().any(repeat) && !tracks.iter().any(repeat) {
-            tracks.push(track);
+/// single while the listener started the one from the album. At most [`LONGEST_STRETCH`] tracks are
+/// left, since a server may answer with any number of them.
+pub fn unrepeated<'a>(tracks: &mut Vec<Track>, held: impl Iterator<Item = &'a Track>) {
+    tracks.truncate(LONGEST_STRETCH);
+    let mut namesakes: HashMap<String, Vec<&Track>> = tracks
+        .iter()
+        .map(|track| (music::song_key(track), Vec::new()))
+        .collect();
+    for song in held {
+        if let Some(known) = namesakes.get_mut(&music::song_key(song))
+            && known.len() < MOST_NAMESAKES
+        {
+            known.push(song);
         }
     }
+    let fresh: Vec<bool> = tracks
+        .iter()
+        .map(|track| {
+            let known = namesakes.entry(music::song_key(track)).or_default();
+            let fresh = !known.iter().any(|song| repeats(song, track));
+            if fresh && known.len() < MOST_NAMESAKES {
+                known.push(track);
+            }
+            fresh
+        })
+        .collect();
+    let mut fresh = fresh.into_iter();
+    tracks.retain(|_| fresh.next().unwrap_or_default());
 }
 
 /// Whether both are one song by one artist. Two artists may have songs of one title and length.

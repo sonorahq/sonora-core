@@ -206,6 +206,11 @@ pub fn same_song(a: &Track, b: &Track) -> bool {
     without_guests(&one) == without_guests(&other) && Kept::of(a, one).is(&Kept::of(b, other))
 }
 
+/// The title [`same_song`] compares, so two songs whose keys differ are never one.
+pub fn song_key(track: &Track) -> String {
+    without_guests(&song_title(&track.name)).to_owned()
+}
+
 /// The playable songs of `items`, each where it comes first.
 fn distinct<T>(items: Vec<T>, of: impl Fn(&T) -> &Track) -> Vec<T> {
     let mut kept: HashMap<String, Vec<Kept>> = HashMap::new();

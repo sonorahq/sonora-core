@@ -748,6 +748,27 @@ mod tests {
         assert_eq!(ids, ["live", "cover", "next"]);
     }
 
+    /// A server may ignore how many songs it was asked for.
+    #[test]
+    fn a_radio_answer_of_any_size_adds_a_bounded_stretch() {
+        let song = |at: usize| Track {
+            id: Some(TrackId::from(format!("song {at}").as_str())),
+            name: format!("Jaded (feat. Guest {at})"),
+            artists: "Spiritbox".into(),
+            duration: Duration::from_secs(262),
+            playable: true,
+            ..Default::default()
+        };
+        let mut order = Order::new(false);
+        order.start(songs(&["seed"]), 0, Some(radio()));
+        order.follow(Station::opening(radio(), radio()));
+        let request = order.ask(&features()).unwrap();
+
+        order.land(request, Ok(((0..20_000).map(song).collect(), None).into()));
+
+        assert_eq!(order.upcoming().len(), 500);
+    }
+
     #[test]
     fn a_provider_without_a_radio_is_never_asked() {
         let mut order = Order::new(false);
