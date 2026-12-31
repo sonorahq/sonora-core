@@ -10,6 +10,10 @@ use rodio::source::SeekError;
 
 use crate::decode::Media;
 
+/// The most samples one frame may hold, all channels together. Frames are decoded whole on the thread
+/// that takes a skip or a pause, and encoders stay under 1,200,000 blocks a frame.
+const LARGEST_FRAME: u64 = 10_000_000;
+
 /// A decoder that keeps at most one frame of PCM and seeks by the file's frame table.
 pub(super) struct Ape {
     decoder: ApeDecoder<Media>,
@@ -30,6 +34,10 @@ impl Ape {
         ensure!(
             !info.is_floating_point && matches!(info.bits_per_sample, 8 | 16 | 24 | 32),
             "unsupported monkey's audio sample format"
+        );
+        ensure!(
+            u64::from(info.blocks_per_frame) * u64::from(info.channels) <= LARGEST_FRAME,
+            "the frames of the monkey's audio stream are too large"
         );
         let mut source = Self {
             decoder,
@@ -111,5 +119,50 @@ impl Iterator for Ape {
             _ => return None,
         };
         Some(sample)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    /// A file of one silent frame of `blocks`, at the slowest compression level.
+    fn silent(blocks: u32, channels: u16) -> Vec<u8> {
+        let mut file = b"MAC ".to_vec();
+        file.extend(3990_u16.to_le_bytes());
+        file.extend([0; 2]);
+        for size in [52_u32, 24, 4, 0, 0, 0, 0] {
+            file.extend(size.to_le_bytes());
+        }
+        file.extend([0; 16]);
+        for field in [5000_u16, 0] {
+            file.extend(field.to_le_bytes());
+        }
+        for count in [blocks, blocks, 1] {
+            file.extend(count.to_le_bytes());
+        }
+        for field in [16, channels] {
+            file.extend(field.to_le_bytes());
+        }
+        for field in [44_100_u32, 80] {
+            file.extend(field.to_le_bytes());
+        }
+        file.extend([0; 16]);
+        file
+    }
+
+    #[test]
+    fn a_frame_too_large_to_decode_in_time_is_refused() {
+        let refusal = |blocks, channels| {
+            let opened = Ape::new(Media::new(Cursor::new(silent(blocks, channels))));
+            opened.err().map(|error| error.to_string())
+        };
+        for (blocks, channels) in [(10_000_000, 2), (2_000_000, 32)] {
+            let error = refusal(blocks, channels).unwrap();
+            assert!(error.contains("too large"), "{error}");
+        }
+        assert!(refusal(1_000, 2).is_none_or(|error| !error.contains("too large")));
     }
 }
