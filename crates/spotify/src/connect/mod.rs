@@ -1810,8 +1810,7 @@ impl Uids {
 /// Derives a missing UID from the track URI's SHA-1 prefix.
 fn derived_uid(id: &str) -> String {
     let mut hash = Sha1::new();
-    hash.update(TRACK_PREFIX);
-    hash.update(id);
+    hash.update(track_uri(id));
     let digest = hash.finalize();
     let mut uid = String::with_capacity(DERIVED_UID);
     wire::append_hex(&mut uid, &digest[..DERIVED_UID / 2]);

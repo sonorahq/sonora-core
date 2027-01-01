@@ -47,6 +47,7 @@ const EDIT_SETTLE: Duration = Duration::from_secs(1);
 /// song is asked for by its uri instead.
 const START_PATIENCE: Duration = Duration::from_secs(8);
 
+const EPISODE_PREFIX: &str = "spotify:episode:";
 const TRACK_PREFIX: &str = "spotify:track:";
 /// What Soloist names in place of a song while it has none to name, as when a Jam lets go of it.
 const NO_SONG: &str = "spotify:media:0000000000000000000000";
@@ -92,7 +93,7 @@ impl Queued {
 
     /// The provider track ID, when the entry names a song.
     fn id(&self) -> Option<&str> {
-        self.uri.strip_prefix(TRACK_PREFIX)
+        id_of(&self.uri)
     }
 }
 
@@ -475,7 +476,7 @@ impl Desk {
             Command::Shuffle(mode) => return self.option("set_shuffle", mode.shuffles()),
             Command::Repeat(repeat) => return self.repeat_remote(repeat),
             Command::Enqueue { id, .. } => {
-                json!({"command": "add_to_queue", "uri": format!("{TRACK_PREFIX}{id}")})
+                json!({"command": "add_to_queue", "uri": uri_of(&id)})
             }
             _ => return,
         };
@@ -783,7 +784,7 @@ impl Desk {
     }
 
     fn load(&mut self, id: TrackId, at: Duration, playing: bool) {
-        let Some(uri) = id.provider().map(|id| format!("{TRACK_PREFIX}{id}")) else {
+        let Some(uri) = id.provider().map(uri_of) else {
             return self.emit(PlaybackEvent::Unavailable {
                 id: Some(id),
                 cause: Unplayable::Failed,
@@ -1357,7 +1358,7 @@ impl Desk {
 
     /// Maps a same-context Spotify jump to the existing Sonora occurrence.
     fn selected_occurrence(&self, want: &Want, heard: &Heard) -> Option<String> {
-        let id = heard.uri.strip_prefix(TRACK_PREFIX)?;
+        let id = id_of(&heard.uri)?;
         if let Some(uid) = &heard.uid
             && let Some((local, _, _)) = self
                 .mapped_queue(want)
@@ -1433,8 +1434,8 @@ impl Desk {
     /// from, so Sonora's queue takes it over. It plays on meanwhile and is kept once the queue
     /// loads it.
     fn hand(&mut self, heard: Heard) {
-        let Some(track) = heard.uri.strip_prefix(TRACK_PREFIX) else {
-            // an episode or an ad has no place in Sonora's queue
+        let Some(track) = id_of(&heard.uri) else {
+            // an ad has no place in Sonora's queue
             return self.ended();
         };
         log::debug!("soloist: another app started {}", heard.uri);
@@ -1836,7 +1837,7 @@ impl Desk {
     fn loose(&self) -> bool {
         self.context
             .as_deref()
-            .is_none_or(|uri| uri.is_empty() || uri.starts_with(TRACK_PREFIX))
+            .is_none_or(|uri| uri.is_empty() || id_of(uri).is_some())
     }
 
     /// Asks Soloist for its whole queue, unless a read is under way or Soloist plays nothing of
@@ -1954,7 +1955,7 @@ impl Desk {
                 .lineup
                 .upcoming
                 .first()
-                .is_some_and(|next| uri.strip_prefix(TRACK_PREFIX) == Some(next.id.as_str()))
+                .is_some_and(|next| id_of(uri) == Some(next.id.as_str()))
     }
 
     /// Hands the wanted track back as played out, so Sonora's queue picks the next one.
@@ -2010,7 +2011,7 @@ fn rebind<'a>(
 ) -> Vec<Queued> {
     tracks
         .map(|track| {
-            let uri = format!("{TRACK_PREFIX}{}", track.id);
+            let uri = uri_of(&track.id);
             let expected = bindings.get(&track.uid);
             let fits = |entry: &Queued| loose || track.queued || !entry.by_hand();
             listed
@@ -2100,9 +2101,7 @@ fn matched<'a>(
 fn entries(list: &[Value]) -> impl Iterator<Item = Queued> + '_ {
     list.iter().filter_map(|entry| {
         let uri = entry["item"]["uri"].as_str()?;
-        if !uri.starts_with(TRACK_PREFIX) {
-            return None;
-        }
+        id_of(uri)?;
         let uid = entry["uid"]
             .as_str()
             .filter(|uid| !uid.is_empty() && *uid != uri);
@@ -2187,6 +2186,29 @@ impl Want {
     fn near_end(&self, at: Duration, slack: Duration) -> bool {
         self.duration
             .is_some_and(|duration| duration.saturating_sub(at) <= slack)
+    }
+}
+
+/// Whether a track id names a song, an episode or an uploaded file Soloist can be asked to play.
+pub(crate) fn playable(id: &str) -> bool {
+    let id = id.strip_prefix(EPISODE_PREFIX).unwrap_or(id);
+    id.len() == 22 && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// The URI of a track id. The Spotify provider names a song by its base62 id, and an episode or an
+/// uploaded file by its whole URI.
+fn uri_of(id: &str) -> String {
+    match id.starts_with(EPISODE_PREFIX) {
+        true => id.to_owned(),
+        false => format!("{TRACK_PREFIX}{id}"),
+    }
+}
+
+/// The track id [`uri_of`] made `uri` from, or `None` for anything else Soloist plays, such as an ad.
+fn id_of(uri: &str) -> Option<&str> {
+    match uri.starts_with(EPISODE_PREFIX) {
+        true => Some(uri),
+        false => uri.strip_prefix(TRACK_PREFIX),
     }
 }
 
@@ -3068,5 +3090,19 @@ mod tests {
             .map(|track| track.uid)
             .collect();
         assert_eq!(uids, ["second", "first"]);
+    }
+
+    #[test]
+    fn an_upload_is_asked_for_by_the_uri_it_is_named_by() {
+        let upload = "spotify:episode:000000000000000000000a";
+        assert_eq!(
+            (uri_of(upload).as_str(), id_of(upload)),
+            (upload, Some(upload))
+        );
+        assert!(playable(upload));
+        let song = "000000000000000000000a";
+        assert_eq!(id_of(&uri_of(song)), Some(song));
+        assert!(playable(song) && !playable("spotify:episode:") && !playable("spotify:ad:a"));
+        assert_eq!(id_of("spotify:ad:a"), None);
     }
 }

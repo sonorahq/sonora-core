@@ -5,6 +5,7 @@ use crate::session::Session;
 use anyhow::{Context as _, Result, anyhow};
 use bytes::Bytes;
 use futures::StreamExt as _;
+use spotiffi::id::{track_id, track_uri};
 use spotiffi::proto::extended_metadata::ExtensionKind;
 use spotiffi::proto::list_read_service::{
     AttributeKind, Attributes, ListEntity, ListProjection, ListQuery,
@@ -17,11 +18,13 @@ use music::cover::{self, CoverLimits};
 use music::order;
 use music::{Contributor, ItemId, Playlist, PlaylistDetail, PlaylistPreview, Track, TrackId};
 
-const TRACK_PREFIX: &str = "spotify:track:";
 const PLAYLIST_PREFIX: &str = "spotify:playlist:";
 const COVER_SLACK: usize = 4;
 /// Use smaller batches for full membership reads than for cover previews.
 const MEMBERSHIP_BATCH: usize = 8;
+/// The playlist of every file the listener uploaded. Its id is the same for every account, as the
+/// one of Liked Songs is, and the rootlist leaves it out.
+pub(super) const UPLOADS: &str = "37i9dQZEVXhds8kU6ckEgw";
 /// Playlist cover limits are 640 px and 256 KiB.
 const COVER_LIMITS: CoverLimits = CoverLimits {
     side: 640,
@@ -127,7 +130,7 @@ pub async fn add_tracks(session: &Session, playlist_id: &str, track_ids: &[Strin
     if track_ids.is_empty() {
         return Ok(());
     }
-    let items = track_ids.iter().map(|id| format!("{TRACK_PREFIX}{id}"));
+    let items = track_ids.iter().map(|id| track_uri(id));
     let body = playlist_v2::changes(None, [playlist_v2::append(items)]);
 
     edit(session, playlist_id, &body)
@@ -136,7 +139,7 @@ pub async fn add_tracks(session: &Session, playlist_id: &str, track_ids: &[Strin
 }
 
 pub async fn remove_track(session: &Session, playlist_id: &str, track_id: &str) -> Result<()> {
-    let uri = format!("{TRACK_PREFIX}{track_id}");
+    let uri = track_uri(track_id);
     let content = edit_snapshot(session, playlist_id).await?;
     let index =
         position(&content, &uri).ok_or_else(|| anyhow!("cannot find the track in the playlist"))?;
@@ -158,7 +161,7 @@ pub async fn reorder(
     let uris: Vec<String> = content
         .items
         .iter()
-        .filter(|uri| uri.starts_with(TRACK_PREFIX))
+        .filter(|uri| track_id(uri).is_some())
         .cloned()
         .collect();
     let known = collection::track_covers(session, &uris).await?;
@@ -166,7 +169,7 @@ pub async fn reorder(
         .items
         .iter()
         .enumerate()
-        .filter(|(_, item)| item.starts_with(TRACK_PREFIX) && known.contains_key(*item))
+        .filter(|(_, item)| track_id(item).is_some() && known.contains_key(*item))
         .map(|(index, _)| index)
         .collect();
 
@@ -276,6 +279,10 @@ pub(super) async fn library(session: &Session) -> Result<Vec<Playlist>> {
             }
             query.offset += length;
         }
+        if !seen.contains(UPLOADS) {
+            let uploads = summaries(session, vec![UPLOADS.to_owned()]).await;
+            playlists.extend(uploads.into_iter().filter(|list| list.track_count > 0));
+        }
         profiles::playlist_owners(session, &mut playlists).await;
         session.remember_rootlist_revision(revision);
         return Ok(playlists);
@@ -374,7 +381,7 @@ async fn hydrate_tracks(
             .clone()
             .map(|item| item.uri.as_str())
             .filter(|uri| pending.insert(*uri))
-            .map(|uri| (uri, collection::TRACK_DETAILS)),
+            .map(|uri| (uri, collection::kinds_for(uri, collection::TRACK_DETAILS))),
     );
     let mut batches = std::pin::pin!(collection::metadata_batches(
         session,
@@ -412,6 +419,13 @@ async fn hydrate_tracks(
                 continue;
             };
             let mut track = track.clone();
+            if let Some(file) = item
+                .format_attributes
+                .as_ref()
+                .and_then(|attributes| attributes.entries.get("local_file_uri"))
+            {
+                collection::credit_file(&mut track, file);
+            }
             track.added_at = item
                 .added_at
                 .as_ref()
@@ -516,7 +530,7 @@ async fn track_lists<'a>(
         let (queries, counts): (Vec<_>, Vec<_>) = queries.unzip();
         let mut rows = items(session, &queries).await;
         for row in rows.iter_mut().filter_map(|row| row.as_mut().ok()) {
-            row.items.retain(|uri| uri.starts_with(TRACK_PREFIX));
+            row.items.retain(|uri| track_id(uri).is_some());
             if let Some(limit) = preview_limit {
                 row.items.truncate(limit);
             }
@@ -552,9 +566,7 @@ async fn track_lists<'a>(
             };
             let tracks = if preview_limit.is_none() {
                 uris.iter()
-                    .filter_map(|uri| {
-                        spotiffi::id::track_id(uri).map(|id| TrackId::Provider(id.to_owned()))
-                    })
+                    .filter_map(|uri| track_id(uri).map(|id| TrackId::Provider(id.to_owned())))
                     .collect()
             } else {
                 HashSet::new()
@@ -569,13 +581,14 @@ async fn track_lists<'a>(
     results
 }
 
-/// Filters playlist entries to catalogue tracks.
+/// Filters playlist entries to those that can be songs. Only their metadata tells an uploaded file
+/// from a podcast episode.
 fn track_items(content: &ListEntity) -> impl Iterator<Item = &Attributes> + Clone {
     content
         .items
         .iter()
         .filter_map(|item| item.attributes.as_ref())
-        .filter(|item| item.uri.starts_with(TRACK_PREFIX))
+        .filter(|item| track_id(&item.uri).is_some())
 }
 
 async fn snapshot(
@@ -673,11 +686,7 @@ fn move_ops(
     let items = &content.items;
     let listed: Vec<Option<&str>> = held
         .iter()
-        .map(|&index| {
-            items
-                .get(index)
-                .and_then(|item| item.strip_prefix(TRACK_PREFIX))
-        })
+        .map(|&index| items.get(index).and_then(|item| track_id(item)))
         .collect();
     order::confirm(&listed, seen)?;
     let steps = order::moves(seen, wanted)?;
@@ -713,6 +722,7 @@ const DETAIL_ITEMS: &[AttributeKind] = &[
     AttributeKind::Uri,
     AttributeKind::AddedAt,
     AttributeKind::AddedByUsername,
+    AttributeKind::FormatListAttributes,
 ];
 
 impl Snapshot {
@@ -885,7 +895,7 @@ mod tests {
     #[test]
     fn playlist_edits_use_original_positions_and_revision() {
         let content = Snapshot {
-            items: ["spotify:track:a", "spotify:episode:e", "spotify:track:b"]
+            items: ["spotify:track:a", "spotify:local:e", "spotify:track:b"]
                 .map(str::to_owned)
                 .into(),
             revision: Bytes::from_static(b"revision"),

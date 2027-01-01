@@ -84,6 +84,10 @@ impl LyricsProvider for SpotifyLyrics {
 }
 
 pub async fn lyrics(session: &Session, track_id: &str) -> Result<Option<Lyrics>> {
+    // an upload has no sheet at Spotify, so the other sources look it up by name
+    if spotiffi::id::is_episode(track_id) {
+        return Ok(None);
+    }
     let answer = session
         .api()
         .lyrics(track_id)
