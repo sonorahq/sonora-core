@@ -31,6 +31,8 @@ const MOSAIC_SIZES: [(u32, &str); 3] = [(64, "64"), (300, "300"), (640, "640")];
 /// that draws it smaller asks for a [`thumbnail_at`].
 const LISTED: u32 = 300;
 const BLEND: &str = "blend";
+/// The format of the playlist Spotify keeps every file the listener uploaded in.
+const UPLOADS: &str = "local-files";
 const BY_SIZE: [&str; 4] = ["xlarge", "large", "default", "small"];
 
 pub fn image_url(file_id: &[u8]) -> Option<String> {
@@ -241,7 +243,8 @@ pub(super) fn playlist_summary(
         id: ItemId::provider(id),
         name: playlist_label(&attrs.name),
         owner: playlist_label(&attrs.owner_username),
-        owned: attrs.owner_username == username,
+        // Spotify fills the playlist of uploads itself and takes no edits to it
+        owned: attrs.owner_username == username && attrs.format.as_deref() != Some(UPLOADS),
         owner_id: attrs.owner_username,
         collaborative: attrs
             .capabilities

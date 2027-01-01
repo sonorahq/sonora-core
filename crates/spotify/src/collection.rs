@@ -5,14 +5,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::session::Session;
 use anyhow::{Context as _, Result};
 use futures::{Stream, StreamExt as _, TryStreamExt as _, stream};
-use spotiffi::id::{base62, raw_id};
+use spotiffi::id::{base62, is_episode, raw_id, track_id};
 use spotiffi::proto::extended_metadata::{
-    Album as AlbumMessage, Artist as ArtistMessage, Track as TrackMessage,
+    Artist as ArtistMessage, Episode as EpisodeMessage, Identity, ImageGroup, Track as TrackMessage,
 };
 use spotiffi::proto::extended_metadata::{MetadataMessage, MetadataPayload};
 use tokio::sync::mpsc;
 
 use super::albums::{ALBUM_PREFIX, hydrate_saved_albums};
+use super::playlists::UPLOADS;
 use crate::{auth::sign_in_error, feeds, wire};
 use music::{
     ArtistRef, GenreItem, ItemId, Page, PinTarget, PinTargetKind, SavedCollectionPages, Track,
@@ -169,14 +170,43 @@ pub(super) async fn track_covers(
     session: &Session,
     uris: &[String],
 ) -> Result<HashMap<String, Option<String>>> {
-    project(
+    project_batch(
         session,
         uris,
-        ExtensionKind::TrackV4,
+        &[ExtensionKind::TrackV4],
         BATCH,
-        |_, track: TrackMessage| Some(track.album.as_ref().and_then(cover_url)),
+        false,
+        |data, uri| {
+            if is_episode(uri) {
+                let upload = take_upload(data, uri)?;
+                return Some(upload.cover_image.as_ref().and_then(cover_url));
+            }
+            let track: TrackMessage = take(data, ExtensionKind::TrackV4, uri)?;
+            let album = track.album.as_ref();
+            Some(album.and_then(|album| cover_url(album.cover_group.as_ref()?)))
+        },
     )
     .await
+}
+
+/// The extensions to ask for about a playlist entry. An uploaded file is kept as an episode, which
+/// answers to none of a song's.
+pub(super) fn kinds_for<'a>(uri: &str, kinds: &'a [ExtensionKind]) -> &'a [ExtensionKind] {
+    match is_episode(uri) {
+        true => &[ExtensionKind::EpisodeV4, ExtensionKind::IdentityTrait],
+        false => kinds,
+    }
+}
+
+/// Takes the metadata of a file the listener uploaded, `None` for a podcast episode.
+fn take_upload(
+    data: &mut HashMap<MetadataKey, MetadataPayload>,
+    uri: &str,
+) -> Option<EpisodeMessage> {
+    let identity: Identity = take(data, ExtensionKind::IdentityTrait, uri)?;
+    let parent = identity.parent?.uri;
+    (parent.strip_prefix("spotify:playlist:") == Some(UPLOADS))
+        .then(|| take(data, ExtensionKind::EpisodeV4, uri))?
 }
 
 /// Projects a track with any descriptors and play count returned in its batch.
@@ -184,6 +214,9 @@ pub(super) fn take_track(
     data: &mut HashMap<MetadataKey, MetadataPayload>,
     uri: &str,
 ) -> Option<Track> {
+    if is_episode(uri) {
+        return Some(upload_from(uri, &take_upload(data, uri)?));
+    }
     let mut track = track_from(uri, &take(data, ExtensionKind::TrackV4, uri)?);
     let mut moods = Vec::new();
     if let Some(descriptors) = take::<TrackDescriptors>(data, ExtensionKind::TrackDescriptor, uri) {
@@ -246,7 +279,7 @@ pub(super) async fn project_batch<T>(
         .iter()
         .map(String::as_str)
         .filter(|uri| seen.insert(*uri))
-        .map(|uri| (uri, kinds))
+        .map(|uri| (uri, kinds_for(uri, kinds)))
         .collect();
     let mut known = HashMap::with_capacity(requests.len());
     let mut batches = std::pin::pin!(metadata_batches(session, &requests, batch));
@@ -351,9 +384,7 @@ pub(super) fn track_from(uri: &str, track: &TrackMessage) -> Track {
     let (artists, artist_refs) = artists_from(&track.artist);
 
     Track {
-        id: uri
-            .strip_prefix(TRACK_PREFIX)
-            .map(|id| TrackId::Provider(id.to_owned())),
+        id: track_id(uri).map(|id| TrackId::Provider(id.to_owned())),
         playable: !track.file.is_empty() || !track.alternative.is_empty(),
         name: non_empty(track.name.as_deref())
             .unwrap_or(UNKNOWN)
@@ -380,7 +411,11 @@ pub(super) fn track_from(uri: &str, track: &TrackMessage) -> Track {
             .as_ref()
             .and_then(|album| base62(album.gid()))
             .map(ItemId::provider),
-        cover: track.album.as_ref().and_then(cover_url).map(Into::into),
+        cover: track
+            .album
+            .as_ref()
+            .and_then(|album| cover_url(album.cover_group.as_ref()?))
+            .map(Into::into),
         duration: music::length(Duration::from_millis(
             track.duration_ms.unwrap_or_default().max(0) as u64,
         )),
@@ -408,6 +443,52 @@ pub(super) fn track_from(uri: &str, track: &TrackMessage) -> Track {
     }
 }
 
+/// Maps a file the listener uploaded to the shared model. Spotify tells no artist of it, so the name
+/// of its show stands in, "Local Files" for every upload.
+fn upload_from(uri: &str, episode: &EpisodeMessage) -> Track {
+    let show = episode.show.as_ref();
+    Track {
+        id: track_id(uri).map(|id| TrackId::Provider(id.to_owned())),
+        playable: !episode.audio.is_empty(),
+        name: non_empty(episode.name.as_deref())
+            .unwrap_or(UNKNOWN)
+            .to_owned(),
+        artists: show
+            .and_then(|show| non_empty(show.name.as_deref()))
+            .unwrap_or_default()
+            .into(),
+        cover: episode
+            .cover_image
+            .as_ref()
+            .and_then(cover_url)
+            .map(Into::into),
+        duration: music::length(Duration::from_millis(
+            episode.duration_ms.unwrap_or_default().max(0) as u64,
+        )),
+        explicit: episode.explicit.unwrap_or_default(),
+        ..Track::default()
+    }
+}
+
+/// Credits an upload to the artist and album its file was tagged with, as its
+/// `spotify:local:<artist>:<album>:<title>:<seconds>` URI spells them.
+pub(super) fn credit_file(track: &mut Track, file: &str) {
+    let Some(tags) = file.strip_prefix("spotify:local:") else {
+        return;
+    };
+    let mut tags = tags.split(':').map(|tag| {
+        percent_encoding::percent_decode_str(&tag.replace('+', " "))
+            .decode_utf8_lossy()
+            .into_owned()
+    });
+    if let Some(artist) = tags.next().filter(|artist| !artist.is_empty()) {
+        track.artists = artist.into();
+    }
+    if let Some(album) = tags.next().filter(|album| !album.is_empty()) {
+        track.album = album.into();
+    }
+}
+
 pub(crate) fn artists_from(artists: &[ArtistMessage]) -> (String, Vec<ArtistRef>) {
     let refs: Vec<_> = artists
         .iter()
@@ -431,13 +512,8 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
     value.filter(|value| !value.is_empty())
 }
 
-fn cover_url(album: &AlbumMessage) -> Option<String> {
-    let images = album
-        .cover_group
-        .as_ref()?
-        .image
-        .iter()
-        .filter(|image| image.file_id.is_some());
+fn cover_url(cover: &ImageGroup) -> Option<String> {
+    let images = cover.image.iter().filter(|image| image.file_id.is_some());
 
     wire::image_url(wire::listed(images)?.file_id())
 }
@@ -616,4 +692,54 @@ pub(super) async fn pins(session: &Session) -> Result<Vec<PinTarget>> {
             }
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_uploaded_file_lists_as_a_playable_song_without_an_artist_page() {
+        use spotiffi::proto::extended_metadata::{AudioFile, EpisodeShow};
+        let uri = "spotify:episode:000000000000000000000a";
+        let upload = EpisodeMessage {
+            name: Some("Demo".into()),
+            duration_ms: Some(60_000),
+            audio: vec![AudioFile::default()],
+            show: Some(EpisodeShow {
+                name: Some("Local Files".into()),
+            }),
+            ..EpisodeMessage::default()
+        };
+        let track = upload_from(uri, &upload);
+        assert_eq!(track.provider_id(), Some(uri));
+        assert!(track.playable && track.artist_refs.is_empty());
+        assert_eq!(&*track.artists, "Local Files");
+        assert!(!upload_from(uri, &EpisodeMessage::default()).playable);
+
+        let mut track = track;
+        credit_file(&mut track, "spotify:local:::Demo:60");
+        assert_eq!((&*track.artists, &*track.album), ("Local Files", ""));
+        credit_file(&mut track, "spotify:local:Some+Band:a%2C+b%3A+c:Demo:60");
+        assert_eq!((&*track.artists, &*track.album), ("Some Band", "a, b: c"));
+    }
+
+    #[test]
+    fn a_podcast_episode_is_no_song() {
+        let uri = "spotify:episode:000000000000000000000a";
+        let taken = |parent: &str| {
+            let length = parent.len() as u8;
+            let identity = [&[0x22, length + 2, 0x12, length], parent.as_bytes()].concat();
+            let mut data = HashMap::from([
+                (ExtensionKind::IdentityTrait, identity),
+                (ExtensionKind::EpisodeV4, Vec::new()),
+            ])
+            .into_iter()
+            .map(|(kind, raw)| ((kind, uri.into()), MetadataPayload::from_bytes(raw.into())))
+            .collect();
+            take_track(&mut data, uri).is_some()
+        };
+        assert!(taken(&format!("spotify:playlist:{UPLOADS}")));
+        assert!(!taken("spotify:show:000000000000000000000a"));
+    }
 }

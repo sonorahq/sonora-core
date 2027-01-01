@@ -10,6 +10,7 @@ use music::features::{
     PlaylistFolders, PlaylistOrder, PlaylistVisibility, Radio,
 };
 use music::{MediaKind, MusicApi, Stream, escape};
+use spotiffi::id::{EPISODE_PREFIX, is_episode, track_uri};
 
 use crate::{
     albums, artists, collection, connect::sequence, folders, playlists, profiles, search, streams,
@@ -60,6 +61,7 @@ impl MusicApi for SpotifyClient {
 
     fn share_url(&self, kind: MediaKind, id: &str) -> Option<String> {
         let kind = match kind {
+            MediaKind::Track if is_episode(id) => "episode",
             MediaKind::Track => "track",
             MediaKind::Album => "album",
             MediaKind::Artist => "artist",
@@ -67,7 +69,7 @@ impl MusicApi for SpotifyClient {
         };
         Some(format!(
             "https://open.spotify.com/{kind}/{}",
-            escape::component(id)
+            escape::component(id.strip_prefix(EPISODE_PREFIX).unwrap_or(id))
         ))
     }
 
@@ -130,14 +132,14 @@ impl MusicApi for SpotifyClient {
         collection::set_saved(
             &self.session,
             collection::COLLECTION,
-            &format!("spotify:track:{track_id}"),
+            &track_uri(track_id),
             saved,
         )
         .await
     }
 
     async fn track(&self, track_id: &str) -> Result<Track> {
-        let uri = format!("{}{track_id}", collection::TRACK_PREFIX);
+        let uri = track_uri(track_id);
         collection::metadata(&self.session, std::slice::from_ref(&uri))
             .await?
             .remove(&uri)
@@ -145,6 +147,9 @@ impl MusicApi for SpotifyClient {
     }
 
     async fn credits(&self, track_id: &str) -> Result<Vec<Credit>> {
+        if is_episode(track_id) {
+            return Ok(Vec::new());
+        }
         let found = self.session.api().track_credits(track_id).await?;
         Ok(crate::credits::credits(found))
     }
