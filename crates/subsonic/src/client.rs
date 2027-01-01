@@ -65,7 +65,12 @@ const SCOPE_PAGES: i32 = 100;
 /// it again, so albums added on the server show up without a restart.
 const SCOPE_TTL: Duration = Duration::from_secs(10 * 60);
 const API_VERSION: &str = "1.16.1";
+/// The Subsonic client name the server files this app under. The phone apps keep `sonora`; desktop
+/// builds say `sonora-desktop` so a server-side plugin can tell the desktop from the phones.
+#[cfg(any(target_os = "ios", target_os = "android"))]
 const CLIENT_NAME: &str = "sonora";
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+const CLIENT_NAME: &str = "sonora-desktop";
 /// The first Navidrome that takes a playlist picture through its own API.
 const NAVIDROME_COVERS: (u32, u32) = (0, 61);
 /// The first Navidrome that keeps several libraries and reads every `musicFolderId` a request
