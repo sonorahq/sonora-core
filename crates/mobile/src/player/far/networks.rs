@@ -13,10 +13,10 @@ use music::connect::{Command as Ordered, Device as Listed, Event, Request, Roste
 use music::{Contributor, credentials};
 
 use super::*;
-use crate::connect::Network;
+use crate::connect::{Network, SPOTIFY};
 
 /// The network whose reports say when a device was paused. Any other dates them to the moment they were read.
-const DATED: &str = "spotify";
+const DATED: &str = SPOTIFY;
 /// How long ago a device may have been paused for the phone to show it without having heard it play.
 const LATELY: Duration = Duration::from_secs(10 * 60);
 
@@ -333,12 +333,37 @@ impl Stage {
         }
         if !changed.is_empty() {
             for slug in changed {
+                if slug == SPOTIFY {
+                    self.join_jams(state);
+                }
                 state.hear(Some(slug), None);
             }
             self.gather(state);
         }
         self.publish(state);
         self.introduce(state);
+    }
+
+    /// Takes in that Jams came or went with the network of Spotify.
+    fn join_jams(&self, state: &State) {
+        let joined = state.networks.get(SPOTIFY);
+        let joined = joined.filter(|joined| joined.member);
+        let asked = self.accounts.jams.joined(joined.is_some());
+        if let Some((joined, link)) = joined.zip(asked) {
+            joined.network.send(Request::Peek(link));
+        }
+    }
+
+    /// Has Spotify move the music of `source` here when it belongs to a Jam, which then goes on with the phone.
+    pub(super) fn passes_jam(&self, state: &State, source: Option<i64>) -> bool {
+        let way = source.and_then(|source| state.way(source));
+        let Some(way) = way.filter(|way| way.slug == SPOTIFY && self.accounts.jams.is_on()) else {
+            return false;
+        };
+        if let Some(phone) = way.network.device() {
+            way.network.send(Request::Transfer(phone));
+        }
+        true
     }
 
     /// Tells every network what it is to know of the player here.
@@ -564,7 +589,7 @@ impl Handle {
             Event::Roster(roster) => self.stage.reported(slug, roster),
             Event::Command(command) => self.carry_out(slug, command),
             Event::TransferFailed(device) => self.stage.refused(slug, &device),
-            _ => {}
+            event => self.accounts.jams.hear(event),
         }
     }
 

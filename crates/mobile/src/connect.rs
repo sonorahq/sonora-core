@@ -33,7 +33,7 @@ use crate::{CoreError, Sonora, systemplayer};
 pub(crate) mod rehearsal;
 
 /// The service that denies some accounts every key to its songs, on a paid plan or not.
-const SPOTIFY: &str = "spotify";
+pub(crate) const SPOTIFY: &str = "spotify";
 /// The services whose own device network the phone joins.
 const NETWORKED: [&str; 2] = [SPOTIFY, "jellyfin"];
 /// How long a device may take to play what it was asked before it counts as gone.

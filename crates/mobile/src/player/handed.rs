@@ -218,7 +218,7 @@ impl Deck {
             return;
         }
         let next = (upcoming.into_iter())
-            .filter_map(|row| Some((known.get(&row.id)?.clone(), row)))
+            .filter_map(|row| Some((credited(known.get(&row.id)?, &row), row)))
             .collect();
         let past = self.order.past().cloned();
         let past = past.zip(self.order.connect_previous());
@@ -399,11 +399,13 @@ impl Deck {
     /// Replaces the queue with the one of `state`, in its order, as far as its songs are known.
     fn lay_out(&mut self, slug: &str, state: &Snapshot, songs: &HashMap<String, Track>) {
         let known = |rows: &[QueuedTrack]| -> Vec<(Track, QueuedTrack)> {
-            let song = |row: &QueuedTrack| Some((songs.get(&row.id)?.clone(), row.clone()));
+            let song = |row: &QueuedTrack| Some((credited(songs.get(&row.id)?, row), row.clone()));
             rows.iter().filter_map(song).collect()
         };
         let (past, next) = (known(&state.previous), known(&state.upcoming));
-        let current = state.track.as_ref().and_then(|row| songs.get(&row.id));
+        let current = state.track.as_ref();
+        let current = current.and_then(|row| Some(credited(songs.get(&row.id)?, row)));
+        let current = current.as_ref();
         let index = past.len();
         let tracks = (past.iter().map(|(track, _)| track))
             .chain(current)
@@ -680,6 +682,16 @@ impl Deck {
             None => told.last().map_or(0, |last| last + 1),
         }
     }
+}
+
+/// `track` with whoever queued it, as its `row` in a queue says.
+fn credited(track: &Track, row: &QueuedTrack) -> Track {
+    let mut track = track.clone();
+    if let Some(person) = &row.added_by {
+        let person = Arc::new(music::Contributor::unnamed(person));
+        track.meta.edit(|meta| meta.added_by = Some(person));
+    }
+    track
 }
 
 /// The songs of a queue with their uids, from the current one on and the played ones last.

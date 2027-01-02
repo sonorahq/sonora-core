@@ -20,7 +20,7 @@ use music::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::connect::{self, Lineup, PlaybackDevice};
+use crate::connect::{self, Lineup, PlaybackDevice, SPOTIFY};
 use crate::guard::{attempt, caught};
 use crate::history::History;
 use crate::keeper::{Keeper, Kept, Left};
@@ -207,6 +207,8 @@ pub struct Queued {
     pub uid: String,
     pub track: Track,
     pub reason: QueuedAs,
+    /// Who queued it in a Jam, by name.
+    pub added_by: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, uniffi::Record)]
@@ -2071,6 +2073,13 @@ impl Deck {
         Some((self.owner(uid), next.id.clone()?))
     }
 
+    /// Who queued the song `uid` in the Jam that goes on, by name.
+    fn added_by(&self, uid: &str, track: &music::Track) -> Option<String> {
+        let person = track.meta.added_by.as_ref()?;
+        let jams = &self.accounts.jams;
+        (self.owner(uid) == SPOTIFY).then(|| jams.name_of(&person.id))?
+    }
+
     /// Takes in that the listener changed the queue. What is still being read for it would undo that.
     fn edited(&mut self) {
         self.reading += 1;
@@ -2878,6 +2887,7 @@ impl Deck {
                     uid: uid.to_owned(),
                     track: copiers.of(self.owner(uid)).track(track),
                     reason: reason(QueuePosition::Past(index)),
+                    added_by: self.added_by(uid, track),
                 })
                 .collect(),
             current: playback.track.clone(),
@@ -2890,6 +2900,7 @@ impl Deck {
                     uid: uid.to_owned(),
                     track: copiers.of(self.owner(uid)).track(track),
                     reason: reason(QueuePosition::Upcoming(index)),
+                    added_by: self.added_by(uid, track),
                 })
                 .collect(),
             source: self.order.context_origin().cloned(),

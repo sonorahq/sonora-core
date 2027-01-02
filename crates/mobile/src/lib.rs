@@ -24,6 +24,7 @@ mod folders;
 mod guard;
 mod history;
 mod home;
+mod jam;
 mod keeper;
 mod library;
 mod links;
@@ -76,6 +77,7 @@ pub use downloads::{
 };
 pub use folders::{PlaylistFolder, PlaylistRow};
 pub use home::HomeSink;
+pub use jam::{Jam, JamInvite, JamMember, JamNotice, JamState, JamWatcher};
 pub use library::{
     AlbumList, ArtistList, LibraryListener, LibraryPart, ListState, PlaylistList, SongList,
 };
