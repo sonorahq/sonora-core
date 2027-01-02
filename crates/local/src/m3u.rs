@@ -1,5 +1,6 @@
 //! M3U and M3U8 playlists, the plain lists of file paths most players read and write.
 
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
 use music::{Track, TrackId};
@@ -21,7 +22,8 @@ pub fn read(bytes: &[u8], folder: &Path) -> Vec<PathBuf> {
 
 /// `tracks` as an M3U8 playlist to be saved in `folder`. A track inside `folder` is written
 /// relative to it, so the folder can be moved or copied whole with its playlist, and any other
-/// track keeps its full path.
+/// track keeps its full path. A relative path that opens with a `#` starts at `.`, since the line
+/// would be a comment without it.
 pub fn write(tracks: &[Track], folder: &Path) -> String {
     let mut text = format!("{HEADER}\n");
     for track in tracks {
@@ -29,6 +31,10 @@ pub fn write(tracks: &[Track], folder: &Path) -> String {
             continue;
         };
         let path = path.strip_prefix(folder).unwrap_or(path);
+        let path = match path.as_os_str().as_encoded_bytes().starts_with(b"#") {
+            true => Cow::Owned(Path::new(".").join(path)),
+            false => Cow::Borrowed(path),
+        };
         let title = match track.artists.is_empty() {
             true => track.name.clone(),
             false => format!("{} - {}", track.artists, track.name),
@@ -93,4 +99,24 @@ fn separated(path: &str) -> PathBuf {
         .components()
         .filter(|component| !matches!(component, Component::CurDir))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_name_that_opens_with_a_hash_is_read_back() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let files = ["#9 Dream.flac", "#1/Song.mp3", "Song #2.mp3"].map(|name| folder.join(name));
+        let tracks = files.clone().map(|file| Track {
+            id: Some(TrackId::Local(file)),
+            ..Track::default()
+        });
+
+        let text = write(&tracks, folder);
+
+        assert_eq!(read(text.as_bytes(), folder), files);
+    }
 }
