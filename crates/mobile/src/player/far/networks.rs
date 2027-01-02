@@ -288,11 +288,16 @@ impl Stage {
             state.networks.insert(slug, joined);
         }
         for slug in before.into_keys() {
+            if slug == SPOTIFY {
+                self.accounts.jams.joined(false);
+            }
             state.hear(Some(slug.clone()), None);
             state.playing_there.remove(&Some(slug));
         }
         self.gather(&mut state);
         self.look_after_networks(&mut state);
+        drop(state);
+        self.accounts.jams.announce();
     }
 
     /// Takes in whether the phone is to be there for other devices at all, and whether the app is in front.
@@ -304,12 +309,14 @@ impl Stage {
         (state.awake, state.front) = (awake, front);
         self.look_after_networks(&mut state);
         drop(state);
+        self.accounts.jams.announce();
         self.show();
     }
 
     /// Takes in that the listener changed whether and how the networks list the phone.
     pub fn listing_changed(&self) {
         self.look_after_networks(&mut self.state());
+        self.accounts.jams.announce();
         self.show();
     }
 
@@ -348,7 +355,8 @@ impl Stage {
         self.introduce(state);
     }
 
-    /// Takes in that Jams came or went with the network of Spotify.
+    /// Takes in that Jams came or went with the network of Spotify. The app hears of it once the stage is not
+    /// locked any more.
     fn join_jams(&self, state: &State) {
         let joined = state.networks.get(SPOTIFY);
         let joined = joined.filter(|joined| joined.member);
@@ -440,6 +448,7 @@ impl Stage {
         let joined = state.networks.get_mut(slug);
         let Some(joined) = joined.filter(|joined| joined.member) else {
             drop(state);
+            self.accounts.jams.announce();
             return self.show();
         };
         joined.fresh &= roster.elsewhere.is_some();
@@ -447,6 +456,7 @@ impl Stage {
         self.read_there(&mut state, slug);
         self.take_in(&mut state, slug);
         drop(state);
+        self.accounts.jams.announce();
         self.show();
     }
 
@@ -602,7 +612,13 @@ impl Handle {
             Event::Roster(roster) => self.stage.reported(slug, roster),
             Event::Command(command) => self.carry_out(slug, command),
             Event::TransferFailed(device) => self.stage.refused(slug, &device),
-            event => self.accounts.jams.hear(event),
+            event => {
+                let people = matches!(event, Event::Jam(_));
+                self.accounts.jams.hear(event);
+                if people {
+                    self.send_own(Command::Credited);
+                }
+            }
         }
     }
 

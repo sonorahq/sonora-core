@@ -90,6 +90,8 @@ impl From<connect::Jam> for Jam {
 #[derive(Default)]
 struct State {
     shown: JamState,
+    /// What the app was told last.
+    told: JamState,
     /// A link that was opened before the phone was one of Spotify's devices.
     asked: Option<String>,
     /// Whether the listener asked to leave and has yet to be out.
@@ -109,8 +111,11 @@ impl Jams {
     }
 
     fn tell(&self, tell: impl FnOnce(&dyn JamWatcher)) {
-        let watcher = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
-        let watcher = watcher.clone();
+        // the app may ask for something right away, so nothing stays locked while it hears
+        let watcher = {
+            let watcher = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
+            watcher.clone()
+        };
         if let Some(watcher) = watcher {
             tell(&*watcher);
         }
@@ -118,34 +123,37 @@ impl Jams {
 
     /// Makes `change` and tells the app what came of it.
     fn change(&self, change: impl FnOnce(&mut State)) {
+        change(&mut self.state());
+        self.announce();
+    }
+
+    /// Tells the app how the Jam stands once that changed. It must not be called with the stage locked, since
+    /// the app may look at the player at once.
+    pub fn announce(&self) {
         let mut state = self.state();
-        let before = state.shown.clone();
-        change(&mut state);
-        let now = state.shown.clone();
-        drop(state);
-        if now != before {
-            self.tell(|watcher| watcher.changed(now));
+        if state.told == state.shown {
+            return;
         }
+        let now = state.shown.clone();
+        state.told = now.clone();
+        drop(state);
+        self.tell(|watcher| watcher.changed(now));
     }
 
     pub fn is_on(&self) -> bool {
         self.state().shown.jam.is_some()
     }
 
-    /// Takes in whether the phone is one of Spotify's devices. Answers the link that waited for it.
+    /// Takes in whether the phone is one of Spotify's devices. Answers the link that waited for it. The app
+    /// hears of it with the next [`Self::announce`].
     pub fn joined(&self, available: bool) -> Option<String> {
-        let mut asked = None;
-        self.change(|state| {
-            state.shown = JamState {
-                available,
-                ..JamState::default()
-            };
-            state.leaving = false;
-            if available {
-                asked = state.asked.take();
-            }
-        });
-        asked
+        let mut state = self.state();
+        state.shown = JamState {
+            available,
+            ..JamState::default()
+        };
+        state.leaving = false;
+        state.asked.take_if(|_| available)
     }
 
     /// Takes in what Spotify tells of a Jam.
@@ -156,10 +164,12 @@ impl Jams {
                 let known = state.shown.jam.take();
                 let owned = known.as_ref().is_some_and(|known| known.owner);
                 let mut jam = jam.map(Jam::from);
-                // an update to the listener's own Jam can come without its link and its owner
+                // an update to the listener's own Jam can come without its link and its owner, and a Jam with
+                // another host is not theirs
                 if let (Some(jam), Some(known)) = (&mut jam, known)
                     && known.owner
                     && jam.link.is_none()
+                    && !jam.members.iter().any(|member| member.host && !member.you)
                 {
                     (jam.owner, jam.link) = (true, known.link);
                 }
@@ -222,7 +232,11 @@ impl Sonora {
     pub fn watch_jam(&self, watcher: Arc<dyn JamWatcher>) {
         let jams = &self.accounts.jams;
         *jams.watcher.lock().unwrap_or_else(PoisonError::into_inner) = Some(watcher.clone());
-        watcher.changed(self.jam_state());
+        let mut state = jams.state();
+        let now = state.shown.clone();
+        state.told = now.clone();
+        drop(state);
+        watcher.changed(now);
     }
 
     pub fn jam_state(&self) -> JamState {
@@ -237,11 +251,13 @@ impl Sonora {
     /// Looks up the Jam that `link` leads to, which then is in [`JamState::invite`]. A link that opened the
     /// app waits until the phone is one of Spotify's devices.
     pub fn peek_jam(&self, link: String) {
-        let waits = self.accounts.settings.joins(SPOTIFY) && !self.jam_state().available;
-        match waits {
-            true => self.accounts.jams.state().asked = Some(link),
-            false => self.ask_jam(Request::Peek(link)),
+        let mut state = self.accounts.jams.state();
+        if !state.shown.available && self.accounts.settings.joins(SPOTIFY) {
+            state.asked = Some(link);
+            return;
         }
+        drop(state);
+        self.ask_jam(Request::Peek(link));
     }
 
     /// Joins the Jam of the invite on show. Spotify then has the phone play along.

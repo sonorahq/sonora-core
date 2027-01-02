@@ -498,6 +498,8 @@ impl Stage {
         state.own = Some((now, Instant::now()));
         self.pass_on(&state);
         self.look_after_networks(&mut state);
+        drop(state);
+        self.accounts.jams.announce();
     }
 
     fn pass_on(&self, state: &State) {

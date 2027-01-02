@@ -337,6 +337,8 @@ pub(crate) enum Command {
     Dressed(String, HashMap<String, music::Track>),
     /// What another device of the listener asks of the player here.
     Asked(account::Order),
+    /// Takes in that the people of the Jam changed, whose names the queue carries.
+    Credited,
     /// Has the songs of the account `slug` that come next be `upcoming`, as another of its devices arranged them.
     /// `read` is the number of the reading once the songs the phone does not know were asked for.
     Rearrange {
@@ -1129,6 +1131,7 @@ impl Deck {
             Command::Dressed(slug, songs) => self.dress(&slug, &songs),
             // it was put in the player's own terms already
             Command::Asked(_) => {}
+            Command::Credited => self.told_revision = u64::MAX,
             Command::Rearrange {
                 slug,
                 upcoming,

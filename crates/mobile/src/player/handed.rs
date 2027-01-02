@@ -531,7 +531,7 @@ impl Deck {
     pub(super) fn filled(&mut self, number: u64, filled: Filled) {
         let Filled {
             state,
-            tracks,
+            mut tracks,
             index,
             window: (past, current, next),
             name,
@@ -544,7 +544,16 @@ impl Deck {
         };
         let context = state.context.as_ref();
         let origin = context.map(|context| called(context, &state, tracks.get(index), name));
+        if let Some((track, row)) = tracks.get_mut(index).zip(state.track.as_ref()) {
+            *track = credited(track, row);
+        }
         self.order.start(tracks, index, origin);
+        let credit = |rows: Vec<(Track, QueuedTrack)>| -> Vec<_> {
+            let rows = rows.into_iter();
+            rows.map(|(track, row)| (credited(&track, &row), row))
+                .collect()
+        };
+        let (past, next) = (credit(past), credit(next));
         self.order
             .replace_remote(past, current, next, Window::Handed);
         for _ in 0..steps {
