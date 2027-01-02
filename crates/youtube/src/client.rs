@@ -8,8 +8,8 @@ use futures::{StreamExt as _, stream};
 use music::connect::Connect;
 use music::cover::{self, CoverLimits};
 use music::features::{
-    CollectionRadio, Comments, NewReleases, PlaylistCovers, PlaylistOrder, PlaylistVisibility,
-    Radio, SkipSegments, SongPages,
+    CollectionRadio, Comments, Dislikes, NewReleases, PlaylistCovers, PlaylistOrder,
+    PlaylistVisibility, Radio, SkipSegments, SongPages,
 };
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Comment,
@@ -402,7 +402,7 @@ impl YouTubeClient {
         let liked = match self.api.playlist(LIKED_SONGS).await {
             Ok(detail) => detail.tracks,
             Err(error) => {
-                log::warn!("youtube: cannot read the liked songs to unlike {track_id}: {error:#}");
+                log::warn!("youtube: cannot read the liked songs to rate {track_id}: {error:#}");
                 return vec![track_id.to_owned()];
             }
         };
@@ -901,6 +901,31 @@ impl MusicApi for YouTubeClient {
     /// The first cover on the category's own page, since the category buttons carry only a colour.
     async fn genre_cover(&self, genre_id: &str) -> Result<Option<String>> {
         Ok(genres::genre(&self.api, genre_id).await?.cover())
+    }
+}
+
+#[async_trait]
+impl Dislikes for YouTubeClient {
+    async fn set_track_disliked(&self, track_id: &str, disliked: bool) -> Result<()> {
+        let endpoint = match disliked {
+            true => "like/dislike",
+            false => "like/removelike",
+        };
+        let entries = match disliked {
+            true => self.liked_entries(track_id).await,
+            false => vec![track_id.to_owned()],
+        };
+        for video_id in entries {
+            self.api
+                .execute(
+                    endpoint,
+                    ytmusic::Client::Music,
+                    serde_json::json!({ "target": { "videoId": video_id } }),
+                )
+                .await
+                .context("cannot rate the track")?;
+        }
+        Ok(())
     }
 }
 

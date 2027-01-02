@@ -425,6 +425,16 @@ pub trait CommentWriting: Send + Sync {
     async fn delete_comment(&self, track_id: &str, comment_id: &str) -> Result<()>;
 }
 
+/// The listener can dislike a track, which teaches the provider's recommendations what not to
+/// play.
+#[async_trait]
+pub trait Dislikes: Send + Sync {
+    /// Rates a track down, or takes the dislike back. A provider that keeps one rating per
+    /// track replaces a like with the dislike, while taking the dislike back leaves the track
+    /// unrated rather than liked.
+    async fn set_track_disliked(&self, track_id: &str, disliked: bool) -> Result<()>;
+}
+
 /// The listener can repost a track to their followers.
 #[async_trait]
 pub trait Reposts: Send + Sync {
@@ -597,6 +607,7 @@ impl Feature for dyn IsrcLookup {}
 impl Feature for dyn Comments {}
 impl Feature for dyn CommentLikes {}
 impl Feature for dyn CommentWriting {}
+impl Feature for dyn Dislikes {}
 impl Feature for dyn Reposts {}
 impl Feature for dyn Waveforms {}
 impl Feature for dyn Profiles {}
