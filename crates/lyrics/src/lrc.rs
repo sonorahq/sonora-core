@@ -64,7 +64,8 @@ const WIDE_MARKS: &[(char, char)] = &[
     ('`', '\''),
 ];
 
-/// The section labels a sheet may carry as a line of its own, such as `[Chorus]`.
+/// The section labels a sheet may carry as a line of its own, such as `[Chorus]`. One may also be
+/// numbered, as in `[Verse 2]`.
 const SECTIONS: &[&str] = &[
     "intro",
     "verse",
@@ -611,6 +612,9 @@ fn structural(text: &str) -> bool {
     let label = text.trim_matches(|letter: char| {
         letter.is_whitespace() || matches!(letter, '[' | ']' | '-' | '—')
     });
+    let label = label
+        .trim_end_matches(|letter: char| letter.is_ascii_digit())
+        .trim_end();
     wrapped
         && SECTIONS
             .iter()
@@ -1216,6 +1220,16 @@ mod tests {
 
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "Actual lyric");
+    }
+
+    #[test]
+    fn numbered_section_labels_are_not_lyrics() {
+        let lines = parse(
+            "[00:01.00][Verse 1]\n[00:02.00]- Chorus 2 -\n[00:03.00][1999]\n[00:04.00]Verse 1",
+        );
+
+        let texts: Vec<_> = lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts, ["[1999]", "Verse 1"]);
     }
 
     #[test]
