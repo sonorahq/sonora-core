@@ -859,6 +859,22 @@ impl Sonora {
         self.following.account()
     }
 
+    /// Reads the picture of the signed-in Sonora account, when its server makes it available.
+    pub async fn sonora_account_avatar(&self) -> Result<Option<String>, CoreError> {
+        let following = self.following.clone();
+        self.run(async move {
+            let Some(member) = following.member() else {
+                return Ok(None);
+            };
+            let profile = account::refresh(&member).await?;
+            Ok(following
+                .holds(&member)
+                .then(|| profile.picture())
+                .flatten())
+        })
+        .await
+    }
+
     /// Tells `watcher` of the Sonora account from now on.
     pub fn watch_sonora_account(&self, watcher: Arc<dyn SonoraAccountWatcher>) {
         *self
