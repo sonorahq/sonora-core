@@ -901,6 +901,19 @@ impl<O: Provenance> Order<O> {
             let Some(track) = entry.track.id.as_ref().and_then(&fresh) else {
                 continue;
             };
+            // who queued this occurrence is nothing the provider knows
+            if let Some(person) = &entry.track.meta.added_by
+                && track.meta.added_by.is_none()
+            {
+                let mut own = track.clone();
+                own.meta
+                    .edit(|meta| meta.added_by = Some(Arc::clone(person)));
+                if *entry.track != own {
+                    entry.track = Arc::new(own);
+                    changed = true;
+                }
+                continue;
+            }
             if entry.track.as_ref() != track {
                 let copy = copies
                     .entry(std::ptr::from_ref(track))
@@ -1974,12 +1987,12 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use music::connect::Shuffle;
+    use music::connect::{QueuedTrack, Shuffle};
     use music::{ArtistRef, ItemId, Track, TrackId, picture, stations};
 
     use super::{
-        Entry, Order, QueuePlacement, QueuePosition, Stub, gap_target, hydrate, local, move_item,
-        record, select_past, select_upcoming, sift, stub, trim,
+        Entry, Order, QueuePlacement, QueuePosition, Reach, Stub, gap_target, hydrate, local,
+        move_item, record, select_past, select_upcoming, sift, stub, trim,
     };
 
     impl crate::origin::Provenance for () {
@@ -2491,6 +2504,20 @@ mod tests {
         assert_eq!(current, Some(4));
         assert_eq!(upcoming, [6]);
         assert_eq!(source, [2, 4, 6]);
+    }
+
+    #[test]
+    fn a_remote_edit_leaves_the_songs_of_other_accounts() {
+        let mut order = playing(&["now", "theirs", "ours"], false);
+        let uids: Vec<_> = order.upcoming_uids().map(str::to_owned).collect();
+        let reach = Reach::Reported {
+            past: 10,
+            upcoming: 10,
+        };
+        let new = (track("new"), QueuedTrack::new("new".to_owned(), true));
+        let current = order.connect_current();
+        order.replace_told(Vec::new(), current, vec![new], reach, |uid| uid == uids[1]);
+        assert_eq!(ahead(&order), ["new", "theirs"]);
     }
 
     #[test]

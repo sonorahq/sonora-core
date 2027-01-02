@@ -498,6 +498,8 @@ impl Stage {
         state.own = Some((now, Instant::now()));
         self.pass_on(&state);
         self.look_after_networks(&mut state);
+        drop(state);
+        self.accounts.jams.announce();
     }
 
     fn pass_on(&self, state: &State) {
@@ -1206,6 +1208,9 @@ impl Stage {
         let mut state = self.state();
         let music = self.music(&state)?;
         music.source?;
+        if self.passes_jam(&state, music.source) {
+            return None;
+        }
         let slug = self
             .accounts
             .slot_for(music.login.as_ref(), &music.provider)?;
@@ -1449,6 +1454,8 @@ impl Stage {
                             QueueKind::Suggested => QueuedAs::Similar,
                             _ => QueuedAs::Context,
                         },
+                        added_by: (row.added_by.as_ref())
+                            .and_then(|person| self.accounts.jams.name_of(person)),
                     })
                 })
                 .collect()

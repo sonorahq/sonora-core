@@ -19,6 +19,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::connect::{self, Heard, Network};
 use crate::history::{self, History};
+use crate::jam::Jams;
 use crate::models::{AccountCard, Copier, Kept};
 use crate::player::Command;
 use crate::settings::Settings;
@@ -304,6 +305,8 @@ pub(crate) struct Accounts {
     offline: Mutex<HashMap<String, Arc<dyn PlaybackFactory>>>,
     /// The devices of the accounts that may have to play on one.
     networks: Mutex<HashMap<String, Arc<Network>>>,
+    /// The Jam of the Spotify account.
+    pub jams: Jams,
     /// Where those networks tell what happens on them, and what the player reads that from once it runs.
     outlet: UnboundedSender<Heard>,
     heard: Mutex<Option<UnboundedReceiver<Heard>>>,
@@ -381,6 +384,7 @@ impl Accounts {
             keys: Mutex::default(),
             offline: Mutex::default(),
             networks: Mutex::default(),
+            jams: Jams::default(),
             outlet,
             heard: Mutex::new(Some(heard)),
             changes: watch::Sender::new(0),
@@ -610,6 +614,11 @@ impl Accounts {
                 .attach(session);
         }
         networks.get(slug).cloned()
+    }
+
+    /// The devices of the account `slug`, once its network was taken up.
+    pub fn joined(&self, slug: &str) -> Option<Arc<Network>> {
+        held(&self.networks).get(slug).cloned()
     }
 
     /// What the networks of the accounts tell while the phone is one of their devices. Taken once by the player.
