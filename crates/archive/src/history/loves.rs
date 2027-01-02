@@ -49,8 +49,12 @@ pub struct Untold {
 
 impl Store {
     /// What the account has not heard of yet, in requests to send in this order: every like that was
-    /// taken back, then the songs of `favorites` that are new to it. Nothing while nobody is signed in.
+    /// taken back, then the songs of `favorites` that are new to it. Nothing while nobody is signed in or
+    /// [`Self::share`] is off.
     pub fn untold(&self, favorites: &[Favorite]) -> Result<Vec<Untold>> {
+        if !self.shares() {
+            return Ok(Vec::new());
+        }
         let mut connection = self.open()?;
         let transaction = begin(&mut connection)?;
         if !following(&transaction)? {

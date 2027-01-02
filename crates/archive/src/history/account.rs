@@ -61,6 +61,8 @@ pub struct Outgoing {
     pub visit: i64,
     /// Whether more notes wait behind it.
     pub more: bool,
+    /// Whether `asked` tells of plays. The notes of plays stay where they are otherwise.
+    plays: bool,
 }
 
 /// A play of the log, by its place in the table.
@@ -73,7 +75,8 @@ struct Held {
 
 impl Store {
     /// Makes the log follow an account from now on. Everything in it goes to the account, whichever
-    /// provider it was played from, and everything the account holds comes in.
+    /// provider it was played from, except for the plays made while [`Self::share`] was off.
+    /// Everything the account holds comes in.
     pub fn join(&self) -> Result<()> {
         let mut connection = self.open()?;
         let transaction = begin(&mut connection)?;
@@ -97,7 +100,10 @@ impl Store {
             .and_then(|_| {
                 transaction.execute(
                     "INSERT OR IGNORE INTO account_changes (kind, provider, track_id, played_at)
-                     SELECT ?, provider, track_id, played_at FROM plays ORDER BY played_at",
+                     SELECT ?, provider, track_id, played_at FROM plays
+                     WHERE (provider, track_id, played_at) NOT IN
+                               (SELECT provider, track_id, played_at FROM unshared_plays)
+                     ORDER BY played_at",
                     [Change::Played.name()],
                 )
             })
@@ -137,14 +143,17 @@ impl Store {
             return Ok(None);
         };
         let visit = flag(&transaction, VISIT)?.unwrap_or_default();
+        let shares = self.shares();
         let notes: Vec<(i64, String, String, String, i64)> = transaction
             .prepare_cached(
                 "SELECT id, kind, provider, track_id, played_at FROM account_changes
-                 ORDER BY id LIMIT ?",
+                 WHERE ?1 OR kind != ?2
+                 ORDER BY id LIMIT ?3",
             )
             .and_then(|mut query| {
+                let asked = params![shares, Change::Played.name(), MOST_CHANGES as i64];
                 query
-                    .query_map([MOST_CHANGES as i64], |row| {
+                    .query_map(asked, |row| {
                         Ok((
                             row.get(0)?,
                             row.get(1)?,
@@ -190,6 +199,7 @@ impl Store {
             upto,
             visit,
             more,
+            plays: shares,
         }))
     }
 
@@ -204,9 +214,12 @@ impl Store {
             return Ok(false);
         }
         transaction
-            .execute("DELETE FROM account_changes WHERE id <= ?", [sent.upto])
+            .execute(
+                "DELETE FROM account_changes WHERE id <= ?1 AND (?2 OR kind != ?3)",
+                params![sent.upto, sent.plays, Change::Played.name()],
+            )
             .context("cannot forget what the account was told")?;
-        let edited = edited(&transaction)?;
+        let edited = edited(&transaction, sent.plays)?;
 
         let History {
             cleared,
@@ -321,7 +334,8 @@ impl Store {
     }
 }
 
-/// Notes a change for the server while the listener is signed in, and does nothing otherwise.
+/// Notes a change for the server while the listener is signed in, and does nothing otherwise or for a
+/// play the account is never told of.
 pub(super) fn note(
     connection: &Connection,
     change: Change,
@@ -329,7 +343,7 @@ pub(super) fn note(
     track_id: &str,
     played_at: i64,
 ) -> Result<()> {
-    if since(connection)?.is_none() {
+    if since(connection)?.is_none() || withheld(connection, provider, track_id, played_at)? {
         return Ok(());
     }
     let run = |sql: &str, change: Change| {
@@ -353,6 +367,52 @@ pub(super) fn note(
     )
     .context("cannot note a change for the account")?;
     Ok(())
+}
+
+/// Keeps a play from the account for good, also from one signed in to later.
+pub(super) fn withhold(
+    connection: &Connection,
+    provider: &str,
+    track_id: &str,
+    played_at: i64,
+) -> Result<()> {
+    connection
+        .prepare_cached(
+            "INSERT OR IGNORE INTO unshared_plays (provider, track_id, played_at) VALUES (?, ?, ?)",
+        )
+        .and_then(|mut query| query.execute(params![provider, track_id, played_at]))
+        .context("cannot keep a play from the account")?;
+    Ok(())
+}
+
+/// Takes back [`withhold`].
+pub(super) fn release(
+    connection: &Connection,
+    provider: &str,
+    track_id: &str,
+    played_at: i64,
+) -> Result<()> {
+    connection
+        .prepare_cached(
+            "DELETE FROM unshared_plays WHERE provider = ? AND track_id = ? AND played_at = ?",
+        )
+        .and_then(|mut query| query.execute(params![provider, track_id, played_at]))
+        .context("cannot share a play with the account")?;
+    Ok(())
+}
+
+fn withheld(
+    connection: &Connection,
+    provider: &str,
+    track_id: &str,
+    played_at: i64,
+) -> Result<bool> {
+    connection
+        .prepare_cached(
+            "SELECT 1 FROM unshared_plays WHERE provider = ? AND track_id = ? AND played_at = ?",
+        )
+        .and_then(|mut query| query.exists(params![provider, track_id, played_at]))
+        .context("cannot read whether a play is kept from the account")
 }
 
 /// Whether the log follows an account.
@@ -403,18 +463,22 @@ pub(super) fn hear(
 }
 
 /// Forgets how long the plays were heard that are neither in the log nor among the removed ones, which
-/// can be put back.
+/// can be put back, and whether those were kept from the account.
 pub(super) fn unhear(connection: &Connection) -> Result<()> {
-    connection
-        .execute(
-            "DELETE FROM heard_plays
-             WHERE (provider, track_id, played_at) NOT IN
-                       (SELECT provider, track_id, played_at FROM plays)
-               AND (provider, track_id, played_at) NOT IN
-                       (SELECT provider, track_id, played_at FROM forgotten_plays)",
-            [],
-        )
-        .context("cannot forget how long a play was heard")?;
+    for table in ["heard_plays", "unshared_plays"] {
+        connection
+            .execute(
+                &format!(
+                    "DELETE FROM {table}
+                     WHERE (provider, track_id, played_at) NOT IN
+                               (SELECT provider, track_id, played_at FROM plays)
+                       AND (provider, track_id, played_at) NOT IN
+                               (SELECT provider, track_id, played_at FROM forgotten_plays)"
+                ),
+                [],
+            )
+            .context("cannot forget what is known of a play")?;
+    }
     Ok(())
 }
 
@@ -505,13 +569,16 @@ fn told(provider: &str, track_id: &str) -> String {
     }
 }
 
-/// The plays edited here that the server has not been told of yet.
-fn edited(connection: &Connection) -> Result<HashSet<PlayKey>> {
+/// The plays edited here that the server has not been told of yet. Without `plays`, the ones held back
+/// as new are left out, so a removal made elsewhere still reaches them.
+fn edited(connection: &Connection, plays: bool) -> Result<HashSet<PlayKey>> {
     connection
-        .prepare_cached("SELECT provider, track_id, played_at FROM account_changes")
+        .prepare_cached(
+            "SELECT provider, track_id, played_at FROM account_changes WHERE ?1 OR kind != ?2",
+        )
         .and_then(|mut query| {
             query
-                .query_map([], |row| {
+                .query_map(params![plays, Change::Played.name()], |row| {
                     let provider: String = row.get(0)?;
                     let track: String = row.get(1)?;
                     Ok(PlayKey {

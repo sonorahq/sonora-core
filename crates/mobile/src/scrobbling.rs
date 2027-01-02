@@ -1,5 +1,6 @@
 //! The scrobbling services: which are linked, linking and unlinking them, and what the player
-//! asks before it sends them a listen. How a service is spoken to is the desktop's own crate.
+//! asks before it sends them a listen. How a service is spoken to is the desktop's own crate. The
+//! Sonora account stands first among them, although its plays travel with the history.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -12,6 +13,7 @@ use crate::player::Command;
 use crate::reports::{Scrobblers, Target};
 use crate::session::Accounts;
 use crate::settings::Settings;
+use crate::sonora_account::SonoraAccount;
 use crate::{CoreError, Sonora};
 
 /// How often the crate's listener is looked for before the page opens.
@@ -39,6 +41,9 @@ pub struct Scrobbler {
 /// What linking a service asks for. The fields go to `link_scrobbler` in the order named here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum LinkForm {
+    /// Signing in to the Sonora account, which [`Sonora::enter_sonora_account`] does in place of
+    /// `link_scrobbler`. Signing out of it is not offered here, since more than scrobbling ends then.
+    SonoraAccount,
     /// Nothing but an approval on a page.
     Approval,
     /// An API key and its secret, then an approval on a page.
@@ -240,6 +245,21 @@ impl Scrobbling {
     }
 }
 
+/// The Sonora account `member` is signed in to as a service, or one nobody is signed in to.
+fn sonora(member: Option<SonoraAccount>, settings: &Settings) -> Scrobbler {
+    Scrobbler {
+        id: account::SCROBBLER.to_owned(),
+        name: "sono.rs".to_owned(),
+        form: LinkForm::SonoraAccount,
+        alternative: None,
+        signup: None,
+        linked: member.is_some(),
+        on: settings.scrobbling_on(account::SCROBBLER),
+        account: member.map(|member| member.name),
+        refused: false,
+    }
+}
+
 /// The linked services as the player sees them, by what the settings say.
 pub(crate) struct Linked {
     pub scrobbling: Arc<Scrobbling>,
@@ -291,7 +311,7 @@ impl LinkForm {
     /// What the two fields of this form hold.
     fn secret(self, first: String, second: String) -> Secret {
         match self {
-            Self::Approval => Secret::None,
+            Self::SonoraAccount | Self::Approval => Secret::None,
             Self::Keys => Secret::Keys {
                 key: first,
                 secret: second,
@@ -314,9 +334,12 @@ impl LinkForm {
 
 #[uniffi::export]
 impl Sonora {
-    /// Every scrobbling service and how it stands.
+    /// Every scrobbling service and how it stands, the Sonora account first.
     pub fn scrobblers(&self) -> Vec<Scrobbler> {
-        self.scrobbling.list(&self.accounts.settings)
+        let settings = &self.accounts.settings;
+        let mut scrobblers = self.scrobbling.list(settings);
+        scrobblers.insert(0, sonora(self.sonora_account(), settings));
+        scrobblers
     }
 
     /// Links a scrobbling service with the two fields of `form`, which is one the service offers,
@@ -357,9 +380,13 @@ impl Sonora {
         self.player.send(Command::Scrobblers);
     }
 
-    /// Switches a linked service on or off without unlinking it.
+    /// Switches a linked service on or off without unlinking it. The Sonora account keeps everything but
+    /// the plays and favorites of the phone when it is off.
     pub fn set_scrobbler(&self, id: String, on: bool) {
         self.accounts.settings.set_scrobbling_on(&id, on);
+        if id == account::SCROBBLER {
+            return self.following.scrobble(on);
+        }
         self.player.send(Command::Scrobblers);
     }
 }

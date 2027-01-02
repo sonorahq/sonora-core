@@ -16,7 +16,7 @@ use crate::history::History;
 use crate::library::Libraries;
 use crate::player::far::{DeviceRow, Errand, Outbox, PATIENCE, Sent};
 use crate::player::{Command, Playback};
-use crate::settings::source_name;
+use crate::settings::{Settings, source_name};
 use crate::{CoreError, Sonora};
 
 /// How long a change waits for the ones that follow it, so a run of them goes out at once.
@@ -140,16 +140,21 @@ pub(crate) struct Following {
     members: watch::Sender<u64>,
     /// Whether Sonora Remote is on. Every connection is opened with or without it.
     remote: watch::Sender<bool>,
+    /// Whether the account is told of the plays and favorites of the phone.
+    scrobbles: watch::Sender<bool>,
     /// What moves the player.
     hands: OnceLock<Hands>,
     watcher: Mutex<Option<Arc<dyn SonoraAccountWatcher>>>,
 }
 
 impl Following {
-    /// Takes up the sign-in of the last launch, with Sonora Remote on or off. It reads a small file.
-    pub fn open(history: Arc<History>, outbox: Arc<Outbox>, remote: bool) -> Self {
+    /// Takes up the sign-in of the last launch, with Sonora Remote and scrobbling on or off. It reads
+    /// a small file.
+    pub fn open(history: Arc<History>, outbox: Arc<Outbox>, remote: bool, scrobbles: bool) -> Self {
+        history.store().share(scrobbles);
         let following = Self::of(history, account::restore(), outbox);
         following.remote.send_replace(remote);
+        following.scrobbles.send_replace(scrobbles);
         following
     }
 
@@ -185,6 +190,7 @@ impl Following {
             opened: watch::Sender::default(),
             members: watch::Sender::default(),
             remote: watch::Sender::new(true),
+            scrobbles: watch::Sender::new(true),
             hands: OnceLock::new(),
             watcher: Mutex::default(),
         };
@@ -264,6 +270,15 @@ impl Following {
         if self.remote.send_replace(on) != on {
             self.sync_now();
             self.tell_app(|watcher| watcher.changed());
+        }
+    }
+
+    /// Switches whether the account is told of the plays and favorites of the phone. What plays right now
+    /// still reaches friends and the other devices, and the plays of those still come in.
+    pub fn scrobble(&self, on: bool) {
+        self.history.store().share(on);
+        if self.scrobbles.send_replace(on) != on {
+            self.sync_now();
         }
     }
 
@@ -639,15 +654,20 @@ impl Following {
     }
 
     /// Tells the account of the favorite songs of every service as they change, and of all of them after
-    /// a sign-in. What could not be sent goes out with a later change.
+    /// a sign-in and once scrobbling is switched on. What could not be sent goes out with a later change.
     pub async fn pass_on_favorites(&self, library: &Libraries) {
         let (mut changes, mut members) = (library.changes(), self.members.subscribe());
+        let mut scrobbles = self.scrobbles.subscribe();
         let mut told: HashMap<String, Arc<Vec<music::Track>>> = HashMap::new();
         let mut failed = false;
         loop {
             let changed = tokio::select! {
                 changed = changes.changed() => changed,
                 changed = members.changed() => {
+                    told.clear();
+                    changed
+                }
+                changed = scrobbles.changed() => {
                     told.clear();
                     changed
                 }
@@ -695,14 +715,24 @@ impl Following {
         self.unliked.notify_one();
     }
 
-    /// Signs in with a mailed code. Everything the history here holds goes to the account.
-    async fn enter(&self, server: &str, email: &str, code: &str, device: &str) -> Result<()> {
+    /// Signs in with a mailed code. Everything the history here holds goes to the account, apart from
+    /// what was played while scrobbling to it was off. That is on again before anyone hears of the sign-in.
+    async fn enter(
+        &self,
+        settings: &Settings,
+        server: &str,
+        email: &str,
+        code: &str,
+        device: &str,
+    ) -> Result<()> {
         let member = account::enter_as(server, email, code, device).await?;
         self.history.ask(|store| store.join()).await?;
         let kept = member.clone();
         tokio::task::spawn_blocking(move || account::keep(&kept))
             .await
             .context("the write stopped")??;
+        settings.set_scrobbling_on(account::SCROBBLER, true);
+        self.scrobble(true);
         {
             let mut state = self.state();
             state.member = Some(Arc::new(member));
@@ -902,7 +932,8 @@ impl Sonora {
     }
 
     /// Signs the phone in with the code mailed to `email`. `device` is what the listener knows this
-    /// phone by in the list of their devices.
+    /// phone by in the list of their devices. Scrobbling to the account is on from then on, until
+    /// [`Sonora::set_scrobbler`] switches it off.
     pub async fn enter_sonora_account(
         &self,
         server: String,
@@ -917,10 +948,12 @@ impl Sonora {
         if code.is_empty() {
             return Ok(SonoraEntry::WrongCode);
         }
-        let following = self.following.clone();
+        let (following, accounts) = (self.following.clone(), self.accounts.clone());
         self.run(async move {
             Ok(entry(
-                following.enter(&server, email.trim(), &code, &device).await,
+                following
+                    .enter(&accounts.settings, &server, email.trim(), &code, &device)
+                    .await,
             ))
         })
         .await
