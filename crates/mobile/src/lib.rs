@@ -69,8 +69,8 @@ pub use checks::BrowserCheck;
 pub use collections::{Abilities, LibraryIds, QueueAnswer, QueuePlace, SongCredit};
 pub use comments::{CommentSheet, CommentThread, SongComment, SongComments, TimedComment};
 pub use connect::{
-    ConnectDevice, ConnectNotice, ConnectState, ConnectWatcher, DeviceWatcher, PlaybackDevice,
-    PlaybackDeviceKind,
+    ConnectDevice, ConnectNotice, ConnectState, ConnectWatcher, DeviceWatcher, JamInvite,
+    JamMember, PlaybackDevice, PlaybackDeviceKind, SpotifyJam,
 };
 pub use covers::cover_key;
 pub use downloads::{

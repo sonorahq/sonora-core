@@ -207,6 +207,7 @@ pub struct Queued {
     pub uid: String,
     pub track: Track,
     pub reason: QueuedAs,
+    pub added_by: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, uniffi::Record)]
@@ -2877,6 +2878,9 @@ impl Deck {
                     uid: uid.to_owned(),
                     track: copiers.of(self.owner(uid)).track(track),
                     reason: reason(QueuePosition::Past(index)),
+                    added_by: track.meta.added_by.as_ref().and_then(|person| {
+                        self.accounts.jam_member_name(self.owner(uid), &person.id)
+                    }),
                 })
                 .collect(),
             current: playback.track.clone(),
@@ -2889,6 +2893,9 @@ impl Deck {
                     uid: uid.to_owned(),
                     track: copiers.of(self.owner(uid)).track(track),
                     reason: reason(QueuePosition::Upcoming(index)),
+                    added_by: track.meta.added_by.as_ref().and_then(|person| {
+                        self.accounts.jam_member_name(self.owner(uid), &person.id)
+                    }),
                 })
                 .collect(),
             source: self.order.context_origin().cloned(),

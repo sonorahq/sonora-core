@@ -742,3 +742,170 @@ fn controls(requests: &mut UnboundedReceiver<Request>) -> Vec<String> {
     }
     controls
 }
+
+#[tokio::test(start_paused = true)]
+async fn jam_actions_require_publish_mode() {
+    #[derive(Default)]
+    struct Seen {
+        notices: Mutex<Vec<ConnectNotice>>,
+    }
+    impl ConnectWatcher for Seen {
+        fn state_changed(&self, _state: ConnectState) {}
+        fn volume(&self, _percent: u8) {}
+        fn notice(&self, notice: ConnectNotice) {
+            self.notices.lock().unwrap().push(notice);
+        }
+    }
+
+    let (link, mut requests, _reports) = Connect::new("phone".into());
+    let network = Network::new();
+    network.attach(Arc::new(link));
+    let watcher = Arc::new(Seen::default());
+    network.set_connect_watcher(watcher.clone());
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(!network.connect_state().enabled, "the mode starts off");
+
+    network.start_jam();
+    network.peek_jam("link".into());
+    network.join_jam("link".into());
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    assert_eq!(
+        *watcher.notices.lock().unwrap(),
+        vec![
+            ConnectNotice::JamNeedsConnect,
+            ConnectNotice::JamNeedsConnect,
+            ConnectNotice::JamNeedsConnect
+        ]
+    );
+    let mut jams = 0;
+    while let Ok(req) = requests.try_recv() {
+        if matches!(req, Request::Start | Request::Peek(_) | Request::Join(_)) {
+            jams += 1;
+        }
+    }
+    assert_eq!(jams, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn jam_requests_and_events_round_trip() {
+    #[derive(Default)]
+    struct Seen {
+        notices: Mutex<Vec<ConnectNotice>>,
+    }
+    impl ConnectWatcher for Seen {
+        fn state_changed(&self, _state: ConnectState) {}
+        fn volume(&self, _percent: u8) {}
+        fn notice(&self, notice: ConnectNotice) {
+            self.notices.lock().unwrap().push(notice);
+        }
+    }
+
+    let (link, mut requests, reports) = Connect::new("phone".into());
+    let network = Network::new();
+    network.configure(true, "Sonora (Pixel)".into());
+    network.attach(Arc::new(link));
+    let watcher = Arc::new(Seen::default());
+    network.set_connect_watcher(watcher.clone());
+
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    while requests.try_recv().is_ok() {}
+
+    network.start_jam();
+    network.peek_jam("jam-link".into());
+    network.join_jam("jam-link".into());
+    network.kick_jam_member("other".into());
+    network.leave_jam();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    let mut sent = Vec::new();
+    while let Ok(req) = requests.try_recv() {
+        sent.push(match req {
+            Request::Start => "start".into(),
+            Request::Peek(link) => format!("peek:{link}"),
+            Request::Join(link) => format!("join:{link}"),
+            Request::Kick(member) => format!("kick:{member}"),
+            Request::Leave => "leave".into(),
+            _ => continue,
+        });
+    }
+    assert_eq!(
+        sent,
+        vec!["start", "peek:jam-link", "join:jam-link", "kick:other", "leave"]
+    );
+
+    let member = |id: &str, username: &str, name: &str| MusicJamMember {
+        id: id.into(),
+        username: username.into(),
+        name: name.into(),
+        ..Default::default()
+    };
+    let jam = |members: Vec<MusicJamMember>, link: Option<&str>| MusicJam {
+        members,
+        owner: true,
+        link: link.map(str::to_owned),
+    };
+
+    reports
+        .send(Event::Invite(Some(MusicInvite {
+            link: "jam-link".into(),
+            jam: jam(vec![member("m1", "henk", "Henk")], Some("jam-link")),
+        })))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let invite = network.connect_state().invite.unwrap();
+    assert_eq!(invite.link, "jam-link");
+    assert_eq!(invite.jam.members.len(), 1);
+
+    network.dismiss_jam_invite();
+    assert!(network.connect_state().invite.is_none());
+
+    reports
+        .send(Event::Jam(Some(jam(
+            vec![
+                member("m1", "henk", "Henk"),
+                member("m2", "anna", "Anna"),
+            ],
+            Some("jam-link"),
+        ))))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let state = network.connect_state();
+    let current = state.jam.clone().unwrap();
+    assert!(state.invite.is_none());
+    assert!(current.owner);
+    assert_eq!(current.members.len(), 2);
+    assert_eq!(current.link.as_deref(), Some("jam-link"));
+    assert_eq!(network.jam_member_name("m1").as_deref(), Some("Henk"));
+    assert_eq!(network.jam_member_name("anna").as_deref(), Some("Anna"));
+
+    // A partial update carries no link, so the link of an owned Jam is kept.
+    reports
+        .send(Event::Jam(Some(jam(
+            vec![member("m1", "henk", "Henk")],
+            None,
+        ))))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let current = network.connect_state().jam.unwrap();
+    assert!(current.owner);
+    assert_eq!(current.link.as_deref(), Some("jam-link"));
+    assert_eq!(current.members.len(), 1);
+
+    reports.send(Event::Jam(None)).unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(network.connect_state().jam.is_none());
+
+    reports.send(Event::JamFailed).unwrap();
+    reports.send(Event::LeaveFailed).unwrap();
+    reports.send(Event::Invite(None)).unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(
+        *watcher.notices.lock().unwrap(),
+        vec![
+            ConnectNotice::JamFailed,
+            ConnectNotice::JamLeaveFailed,
+            ConnectNotice::JamFailed
+        ]
+    );
+}

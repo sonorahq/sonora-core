@@ -49,6 +49,10 @@ pub enum LinkAnswer {
     Nowhere,
     /// It names nothing and only brings the app forward.
     Bare,
+    /// It names a group session to join.
+    Jam {
+        link: String,
+    },
 }
 
 /// The links an item can be shared by.
@@ -283,6 +287,9 @@ impl Sonora {
                     Some(found) => linked = found,
                     None => return Ok(LinkAnswer::Nowhere),
                 }
+            }
+            if let Linked::Jam(link) = linked {
+                return Ok(LinkAnswer::Jam { link });
             }
             let found = item(&accounts, slug, &signed, linked).await?;
             Ok(found.map_or(LinkAnswer::Nowhere, |item| LinkAnswer::Item { item }))

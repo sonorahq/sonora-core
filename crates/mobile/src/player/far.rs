@@ -1358,6 +1358,7 @@ impl Stage {
                             QueueKind::Suggested => QueuedAs::Similar,
                             _ => QueuedAs::Context,
                         },
+                        added_by: None,
                     })
                 })
                 .collect()

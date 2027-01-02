@@ -440,11 +440,28 @@ impl Deck {
     /// Replaces the queue with the one of `state`, in its order, as far as its songs are known.
     fn lay_out(&mut self, slug: &str, state: &Snapshot, songs: &HashMap<String, Track>) {
         let known = |rows: &[QueuedTrack]| -> Vec<(Track, QueuedTrack)> {
-            let song = |row: &QueuedTrack| Some((songs.get(&row.id)?.clone(), row.clone()));
+            let song = |row: &QueuedTrack| {
+                let mut track = songs.get(&row.id)?.clone();
+                if let Some(who) = &row.added_by {
+                    track.meta.edit(|meta| {
+                        meta.added_by = Some(Arc::new(music::Contributor::unnamed(who)));
+                    });
+                }
+                Some((track, row.clone()))
+            };
             rows.iter().filter_map(song).collect()
         };
         let (past, next) = (known(&state.previous), known(&state.upcoming));
-        let current = state.track.as_ref().and_then(|row| songs.get(&row.id));
+        let current = state.track.as_ref().and_then(|row| {
+            let mut track = songs.get(&row.id)?.clone();
+            if let Some(who) = &row.added_by {
+                track.meta.edit(|meta| {
+                    meta.added_by = Some(Arc::new(music::Contributor::unnamed(who)));
+                });
+            }
+            Some(track)
+        });
+        let current = current.as_ref();
         let index = past.len();
         let tracks = (past.iter().map(|(track, _)| track))
             .chain(current)

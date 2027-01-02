@@ -15,8 +15,9 @@ use std::time::{Duration, SystemTime};
 use anyhow::Result;
 use async_trait::async_trait;
 use music::connect::{
-    Command as Order, Connect, Device, DeviceKind, Event, Mode, Naming, QueuedTrack, Repeat,
-    Request, Roster, Shuffle, Snapshot, Start, UPCOMING_QUEUE_LIMIT,
+    Command as Order, Connect, Device, DeviceKind, Event, Invite as MusicInvite, Jam as MusicJam,
+    JamMember as MusicJamMember, Mode, Naming, QueuedTrack, Repeat, Request, Roster, Shuffle,
+    Snapshot, Start, UPCOMING_QUEUE_LIMIT,
 };
 use music::{
     PlaybackConfig, PlaybackEvent, PlaybackEvents, PlaybackFactory, Player, TrackId, Tuning,
@@ -121,12 +122,75 @@ pub struct ConnectState {
     pub remote_playing: bool,
     /// Track playing on the active remote Spotify Connect device when metadata is known.
     pub remote_track: Option<crate::models::Track>,
+    pub jam: Option<SpotifyJam>,
+    pub invite: Option<JamInvite>,
 }
 
 /// One-shot Spotify Connect event surfaced to the listener as a notice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum ConnectNotice {
     TransferFailed,
+    JamFailed,
+    JamLeaveFailed,
+    JamNeedsConnect,
+}
+
+/// One person in a Spotify Jam.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct JamMember {
+    pub id: String,
+    pub username: String,
+    pub name: String,
+    pub image: Option<String>,
+    pub host: bool,
+    pub you: bool,
+}
+
+/// A Spotify Jam the listener takes part in.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct SpotifyJam {
+    pub members: Vec<JamMember>,
+    pub owner: bool,
+    pub link: Option<String>,
+}
+
+/// A Jam a link names, read before the listener joins it.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct JamInvite {
+    pub link: String,
+    pub jam: SpotifyJam,
+}
+
+impl From<MusicJamMember> for JamMember {
+    fn from(member: MusicJamMember) -> Self {
+        Self {
+            id: member.id,
+            username: member.username,
+            name: member.name,
+            image: member.image,
+            host: member.host,
+            you: member.you,
+        }
+    }
+}
+
+impl From<MusicJam> for SpotifyJam {
+    fn from(jam: MusicJam) -> Self {
+        Self {
+            members: jam.members.into_iter().map(JamMember::from).collect(),
+            owner: jam.owner,
+            link: jam.link,
+        }
+    }
+}
+
+impl From<MusicInvite> for JamInvite {
+    fn from(invite: MusicInvite) -> Self {
+        Self {
+            link: invite.link,
+            jam: SpotifyJam::from(invite.jam),
+        }
+    }
 }
 
 /// Receives Spotify Connect state, remote volume updates, and notices on a background thread.
@@ -336,6 +400,10 @@ struct State {
     lost: Option<String>,
     /// Counts edits of the queue, so only the last of several goes out.
     edits: u64,
+    /// The Jam the listener takes part in, as the provider last reported it.
+    jam: Option<SpotifyJam>,
+    /// What a peeked Jam link named, before the listener joined it.
+    invite: Option<JamInvite>,
 }
 
 /// The devices of one account and what Sonora plays on them.
@@ -382,6 +450,8 @@ impl Network {
                 trailing: None,
                 lost: None,
                 edits: 0,
+                jam: None,
+                invite: None,
             }),
             reports: watch::Sender::new(0),
         })
@@ -460,6 +530,121 @@ impl Network {
 
     pub fn connect_state(&self) -> ConnectState {
         self.held().connect_state()
+    }
+
+    /// Takes the Jam the provider reported, or nothing once it ended or was left.
+    fn set_jam(&self, jam: Option<MusicJam>) {
+        let snapshot = {
+            let mut state = self.held();
+            let previous = state.jam.clone();
+            state.jam = jam.map(|jam| {
+                let mut next = SpotifyJam::from(jam);
+                // A partial update from the dealer carries no link, so the invite link of an owned
+                // Jam is kept rather than flickering away.
+                if next.link.is_none()
+                    && let Some(prev) = &previous
+                    && prev.owner
+                    && next.owner
+                {
+                    next.link = prev.link.clone();
+                }
+                next
+            });
+            state.invite = None;
+            state.connect_state()
+        };
+        self.push(snapshot);
+    }
+
+    /// Takes what a peeked Jam link named. Nothing means the link named no Jam.
+    fn set_invite(&self, invite: Option<MusicInvite>) {
+        let snapshot = {
+            let mut state = self.held();
+            state.invite = invite.map(JamInvite::from);
+            state.connect_state()
+        };
+        let failed = snapshot.invite.is_none();
+        self.push(snapshot);
+        if failed {
+            self.notify(ConnectNotice::JamFailed);
+        }
+    }
+
+    /// Pushes `snapshot` to whoever watches the connection.
+    fn push(&self, snapshot: ConnectState) {
+        let watcher = self.held().connect_watcher.clone();
+        if let Some(watcher) = watcher {
+            watcher.state_changed(snapshot);
+        }
+    }
+
+    /// Whether this phone may ask for a Jam, which takes the connection of its own account.
+    fn jam_ready(&self) -> Option<Arc<Connect>> {
+        let state = self.held();
+        match (state.mode, state.link.clone()) {
+            (Mode::Publish, Some(link)) => Some(link),
+            _ => {
+                drop(state);
+                self.notify(ConnectNotice::JamNeedsConnect);
+                None
+            }
+        }
+    }
+
+    /// Starts a Jam of this account, or resumes the one it hosts.
+    pub fn start_jam(&self) {
+        if let Some(link) = self.jam_ready() {
+            link.send(Request::Start);
+        }
+    }
+
+    /// Reads the Jam a link names, without joining it.
+    pub fn peek_jam(&self, link: String) {
+        if let Some(connect) = self.jam_ready() {
+            connect.send(Request::Peek(link));
+        }
+    }
+
+    /// Joins the Jam a link names.
+    pub fn join_jam(&self, link: String) {
+        if let Some(connect) = self.jam_ready() {
+            connect.send(Request::Join(link));
+        }
+    }
+
+    /// Ends a hosted Jam or leaves a guest one.
+    pub fn leave_jam(&self) {
+        if let Some(link) = self.held().link.clone() {
+            link.send(Request::Leave);
+        }
+    }
+
+    /// Removes `member_id` from the Jam this account hosts.
+    pub fn kick_jam_member(&self, member_id: String) {
+        if let Some(link) = self.held().link.clone() {
+            link.send(Request::Kick(member_id));
+        }
+    }
+
+    /// Puts away the Jam a link named, which the listener does not join.
+    pub fn dismiss_jam_invite(&self) {
+        let snapshot = {
+            let mut state = self.held();
+            state.invite = None;
+            state.connect_state()
+        };
+        self.push(snapshot);
+    }
+
+    /// The name of the Jam member `user` goes by, when they have one to show.
+    pub fn jam_member_name(&self, user: &str) -> Option<String> {
+        let state = self.held();
+        let jam = state.jam.as_ref()?;
+        let member = jam
+            .members
+            .iter()
+            .find(|m| m.id == user || m.username == user)?;
+        (!member.name.is_empty()).then(|| member.name.clone())
     }
 
     /// Publishes local Spotify playback state when this phone owns playback in `Mode::Publish`.
@@ -985,6 +1170,10 @@ async fn listen(network: Weak<Network>, link: Weak<Connect>, mut events: Unbound
             Event::Roster(roster) => network.take(roster),
             Event::Command(order) => network.command(order),
             Event::TransferFailed(_) => network.notify(ConnectNotice::TransferFailed),
+            Event::Jam(jam) => network.set_jam(jam),
+            Event::Invite(invite) => network.set_invite(invite),
+            Event::JamFailed => network.notify(ConnectNotice::JamFailed),
+            Event::LeaveFailed => network.notify(ConnectNotice::JamLeaveFailed),
             _ => {}
         }
     }
@@ -1042,6 +1231,8 @@ impl State {
             self.last_published = None;
             self.remote_track = None;
             self.remote_fetching = None;
+            self.jam = None;
+            self.invite = None;
         }
     }
 
@@ -1081,6 +1272,8 @@ impl State {
             active_device,
             remote_playing: active.is_some_and(|e| e.state.playing),
             remote_track: self.remote_track_of(active),
+            jam: self.jam.clone(),
+            invite: self.invite.clone(),
         }
     }
 
@@ -1797,6 +1990,54 @@ impl Sonora {
         let _inside = self.runtime.enter();
         if let Some(network) = self.accounts.network(SPOTIFY) {
             network.takes(&Command::Previous);
+        }
+    }
+
+    /// Starts a Jam of the Spotify account, or resumes the one it hosts.
+    pub fn start_jam(&self) {
+        let _inside = self.runtime.enter();
+        if let Some(network) = self.accounts.network(SPOTIFY) {
+            network.start_jam();
+        }
+    }
+
+    /// Reads the Jam `link` names, without joining it.
+    pub fn peek_jam(&self, link: String) {
+        let _inside = self.runtime.enter();
+        if let Some(network) = self.accounts.network(SPOTIFY) {
+            network.peek_jam(link);
+        }
+    }
+
+    /// Joins the Jam `link` names.
+    pub fn join_jam(&self, link: String) {
+        let _inside = self.runtime.enter();
+        if let Some(network) = self.accounts.network(SPOTIFY) {
+            network.join_jam(link);
+        }
+    }
+
+    /// Ends a Jam this account hosts, or leaves a Jam it was invited to.
+    pub fn leave_jam(&self) {
+        let _inside = self.runtime.enter();
+        if let Some(network) = self.accounts.network(SPOTIFY) {
+            network.leave_jam();
+        }
+    }
+
+    /// Removes `member_id` from the Jam this account hosts.
+    pub fn kick_jam_member(&self, member_id: String) {
+        let _inside = self.runtime.enter();
+        if let Some(network) = self.accounts.network(SPOTIFY) {
+            network.kick_jam_member(member_id);
+        }
+    }
+
+    /// Puts away the Jam a link named, which this account does not join.
+    pub fn dismiss_jam_invite(&self) {
+        let _inside = self.runtime.enter();
+        if let Some(network) = self.accounts.network(SPOTIFY) {
+            network.dismiss_jam_invite();
         }
     }
 }

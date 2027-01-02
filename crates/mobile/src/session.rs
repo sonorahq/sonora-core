@@ -701,6 +701,11 @@ impl Accounts {
             .cloned()
     }
 
+    /// The name the Jam member `user` of the account `slug` goes by, when they have one.
+    pub fn jam_member_name(&self, slug: &str, user: &str) -> Option<String> {
+        held(&self.networks).get(slug)?.jam_member_name(user)
+    }
+
     /// What starts the engine the queue plays the account `slug` with, which is the chosen device's
     /// where there is one. It has to be called inside the runtime.
     pub fn sounding(&self, slug: &str) -> Result<Arc<dyn PlaybackFactory>> {
