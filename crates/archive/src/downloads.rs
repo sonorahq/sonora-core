@@ -1,24 +1,25 @@
-//! What is downloaded, listed in `state.sqlite`: every track by its id, and every album and
-//! playlist with its rows so its page opens with no network. The audio itself lives in the vault.
+//! What is downloaded, listed in `state.sqlite`: every track by its id, and every album,
+//! every playlist and the favorites with their rows, so their pages open with no network. The audio
+//! itself lives in the vault.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
-use logic::downloads::downloadable;
-use logic::pages::Collection;
+use logic::downloads::{Whole, downloadable};
 use music::{Album, AlbumDetail, ItemId, Playlist, PlaylistDetail, Track};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use storage::Database;
 
-/// An album or playlist that was downloaded whole, kept with its tracks so its page opens with
-/// no network.
+/// What is known of a set besides its tracks.
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Head {
     Album(Album),
     Playlist(Playlist),
+    Favorites,
 }
 
+/// What was downloaded as a whole, kept with its tracks so its page opens with no network.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Set {
     pub head: Head,
@@ -47,7 +48,7 @@ pub struct Entry {
 /// What was downloaded from one provider, as read back from disk.
 pub struct Restored {
     pub tracks: Vec<(String, bool, bool)>,
-    pub sets: Vec<(Collection, ItemId, Set)>,
+    pub sets: Vec<(Whole, Set)>,
 }
 
 /// The list of downloads in `state.sqlite`. Every call blocks on it.
@@ -96,11 +97,7 @@ impl Store {
             })?
             .filter_map(|row| {
                 let (kind, id, value) = row.ok()?;
-                let kind = match kind.as_str() {
-                    "album" => Collection::Album,
-                    "playlist" => Collection::Playlist,
-                    _ => return None,
-                };
+                let whole = whole(&kind, &id)?;
                 let set = serde_json::from_str::<Set>(&value)
                     .inspect_err(|error| {
                         log::warn!(
@@ -108,7 +105,7 @@ impl Store {
                         );
                     })
                     .ok()?;
-                Some((kind, ItemId::provider(id), set))
+                Some((whole, set))
             })
             .collect();
         Ok(Restored { tracks, sets })
@@ -161,31 +158,45 @@ impl Store {
         Ok(())
     }
 
-    /// Keeps an album or a playlist with its rows, in place of an earlier copy.
-    pub fn keep_set(&self, provider: &str, kind: Collection, id: &str, set: &Set) -> Result<()> {
+    /// Keeps a set with its rows, in place of an earlier copy.
+    pub fn keep_set(&self, provider: &str, whole: &Whole, set: &Set) -> Result<()> {
+        let (kind, id) = filed(whole);
         let value = serde_json::to_string(set)?;
         self.open()?.execute(
             "INSERT OR REPLACE INTO downloaded_sets (provider, kind, set_id, value, added_at)
              VALUES (?, ?, ?, ?, ?)",
-            params![provider, kind_name(kind), id, value, now()],
+            params![provider, kind, id, value, now()],
         )?;
         Ok(())
     }
 
-    /// Forgets an album or a playlist. Its tracks stay listed until [`Store::forget`] drops them.
-    pub fn forget_set(&self, provider: &str, kind: Collection, id: &str) -> Result<()> {
+    /// Forgets a set. Its tracks stay listed until [`Store::forget`] drops them.
+    pub fn forget_set(&self, provider: &str, whole: &Whole) -> Result<()> {
+        let (kind, id) = filed(whole);
         self.open()?.execute(
             "DELETE FROM downloaded_sets WHERE provider = ? AND kind = ? AND set_id = ?",
-            params![provider, kind_name(kind), id],
+            params![provider, kind, id],
         )?;
         Ok(())
     }
 }
 
-fn kind_name(kind: Collection) -> &'static str {
+/// The kind and the id a set is stored under.
+fn filed(whole: &Whole) -> (&'static str, &str) {
+    match whole {
+        Whole::Album(id) => ("album", id.as_str()),
+        Whole::Playlist(id) => ("playlist", id.as_str()),
+        Whole::Favorites => ("favorites", ""),
+    }
+}
+
+/// Reads back what [`filed`] gave, or `None` for a kind this version does not know.
+fn whole(kind: &str, id: &str) -> Option<Whole> {
     match kind {
-        Collection::Album => "album",
-        Collection::Playlist => "playlist",
+        "album" => Some(Whole::Album(ItemId::provider(id))),
+        "playlist" => Some(Whole::Playlist(ItemId::provider(id))),
+        "favorites" => Some(Whole::Favorites),
+        _ => None,
     }
 }
 
@@ -207,25 +218,58 @@ pub fn same(kept: &Set, fresh: &Set) -> bool {
             };
             kept == *fresh
         }
+        (Head::Favorites, Head::Favorites) => true,
         _ => false,
     };
     head && kept.tracks == fresh.tracks
 }
 
-pub fn album_set(detail: AlbumDetail) -> (ItemId, Set) {
-    let id = detail.album.id.clone();
+pub fn album_set(detail: AlbumDetail) -> (Whole, Set) {
+    let whole = Whole::Album(detail.album.id.clone());
     let set = Set {
         head: Head::Album(detail.album),
         tracks: detail.tracks,
     };
-    (id, set)
+    (whole, set)
 }
 
-pub fn playlist_set(detail: PlaylistDetail) -> (ItemId, Set) {
-    let id = detail.playlist.id.clone();
+pub fn playlist_set(detail: PlaylistDetail) -> (Whole, Set) {
+    let whole = Whole::Playlist(detail.playlist.id.clone());
     let set = Set {
         head: Head::Playlist(detail.playlist),
         tracks: detail.tracks,
     };
-    (id, set)
+    (whole, set)
+}
+
+pub fn favorites_set(tracks: Vec<Track>) -> (Whole, Set) {
+    let set = Set {
+        head: Head::Favorites,
+        tracks,
+    };
+    (Whole::Favorites, set)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_favorites_come_back_beside_a_playlist() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::new(Database::at(folder.path().join("state.sqlite")));
+        let (favorites, set) = favorites_set(vec![Track::default()]);
+        let playlist = Whole::Playlist(ItemId::provider("one"));
+        store.keep_set("tidal", &favorites, &set).unwrap();
+        store.keep_set("tidal", &playlist, &set).unwrap();
+
+        let kept = || -> Vec<Whole> {
+            let sets = store.restore("tidal").unwrap().sets;
+            sets.into_iter().map(|(whole, _)| whole).collect()
+        };
+        assert!(kept().contains(&favorites) && kept().contains(&playlist));
+
+        store.forget_set("tidal", &favorites).unwrap();
+        assert_eq!(kept(), [playlist]);
+    }
 }
