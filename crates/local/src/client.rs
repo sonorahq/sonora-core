@@ -452,6 +452,39 @@ impl LocalClient {
         tracks
     }
 
+    /// The artists the library lists: those its albums are credited to. A guest on somebody else's
+    /// album stays out, as on a music server, and still has a page. The artists of a song count
+    /// when it has no album, or when its tags name no album artist and the album's songs share none.
+    fn album_artists(&self) -> Vec<SavedArtist> {
+        let scanned = &self.scanned;
+        let mut listed: HashSet<&ItemId> = scanned
+            .albums
+            .iter()
+            .flat_map(|album| &album.artist_refs)
+            .filter_map(|artist| artist.id.as_ref())
+            .collect();
+        for track in &scanned.tracks {
+            let artists = || track.artist_refs.iter().filter_map(|it| it.id.as_ref());
+            let album = track
+                .album_id
+                .as_ref()
+                .and_then(|id| self.album_by_id(id.as_str()));
+            let owned = album.is_some_and(|album| {
+                !track.album_artist.is_empty()
+                    || artists().any(|id| credits(&album.artist_refs, id.as_str()))
+            });
+            if !owned {
+                listed.extend(artists());
+            }
+        }
+        scanned
+            .artists
+            .iter()
+            .filter(|artist| listed.contains(&artist.id))
+            .cloned()
+            .collect()
+    }
+
     /// Every song on the artist's own albums, whoever the song itself credits, then their songs on
     /// other albums. Both parts go from the newest album to the undated ones, each in playing
     /// order. A song kept in several files is listed once for each.
@@ -790,7 +823,7 @@ impl MusicApi for LocalClient {
     }
 
     async fn all_artists(&self) -> Result<Vec<SavedArtist>> {
-        Ok(self.scanned.artists.clone())
+        Ok(self.album_artists())
     }
 
     async fn set_artist_saved(&self, artist_id: &str, saved: bool) -> Result<()> {
@@ -1142,7 +1175,7 @@ impl MusicApi for LocalClient {
             });
         }
 
-        let mut artists = self.scanned.artists.clone();
+        let mut artists = self.album_artists();
         if !artists.is_empty() {
             fastrand::shuffle(&mut artists);
             sections.push(GenreSection {
@@ -1817,6 +1850,66 @@ mod tests {
             names(&more_by.also_like),
             ["Epsilon", "Beta", "Zeta", "Alpha", "Gamma"]
         );
+    }
+
+    /// A guest on a song is no artist of the library, but keeps a page and can be a favorite. An
+    /// album artist no song credits is one, and so are the artists of songs without an album or of
+    /// a mix whose tags name no album artist.
+    #[tokio::test]
+    async fn the_library_lists_the_artists_of_its_albums() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("music");
+        let file = |name: &str, comments: &[&str]| {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            tags::tests::flac(&path, comments);
+        };
+        file(
+            "tagged/1.flac",
+            &[
+                "ARTIST=Lead",
+                "ARTIST=Guest",
+                "ALBUMARTIST=Lead",
+                "ALBUM=One",
+            ],
+        );
+        file(
+            "sampler/1.flac",
+            &["ARTIST=Sampled", "ALBUMARTIST=Various Artists", "ALBUM=Two"],
+        );
+        file("bare/1.flac", &["ARTIST=Solo", "ALBUM=Three"]);
+        file(
+            "bare/2.flac",
+            &["ARTIST=Solo", "ARTIST=Friend", "ALBUM=Three"],
+        );
+        file("mix/1.flac", &["ARTIST=Mixed", "ALBUM=Four"]);
+        file("mix/2.flac", &["ARTIST=Blended", "ALBUM=Four"]);
+
+        let database = Database::at(root.path().join("state.sqlite"));
+        let index = Index::new(storage::Cache::at(root.path().join("cache.sqlite")));
+        let scanned = {
+            let _scanning = scan::tests::alone();
+            scan::scan(&[dir], root.path(), &index)
+        };
+        let client = LocalClient::new(scanned, database, index, root.path().to_path_buf());
+
+        let mut names: Vec<String> = client
+            .all_artists()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|artist| artist.name)
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["Blended", "Lead", "Mixed", "Solo", "Various Artists"]
+        );
+
+        let guest = wire::artist_id("Guest");
+        assert_eq!(client.artist(&guest).await.unwrap().top_tracks.len(), 1);
+        client.set_artist_saved(&guest, true).await.unwrap();
+        assert_eq!(client.saved_artists().await.unwrap()[0].name, "Guest");
     }
 
     /// Editions the names tell apart and one only its MusicBrainz tags tie to the album all show as
