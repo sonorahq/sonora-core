@@ -335,6 +335,11 @@ pub(crate) enum Command {
     Dressed(String, HashMap<String, music::Track>),
     /// What another device of the listener asks of the player here.
     Asked(account::Order),
+    /// Replaces upcoming tracks from a Spotify Connect queue update without restarting playback.
+    SetConnectQueue {
+        upcoming: Vec<music::connect::QueuedTrack>,
+        fetched: bool,
+    },
     /// Fetches a song another device plays, so it starts at once when the listener goes on with it.
     Warm {
         slug: String,
@@ -540,7 +545,7 @@ impl Handle {
 
     /// Has another device carry `command` out, when one is on the stage and it is about the player there.
     fn passes_on(&self, command: &Command) -> bool {
-        let passed = self.stage.takes(command);
+        let passed = self.stage.takes(command) || self.accounts.connect_takes(command);
         if passed && command.overtakes() {
             self.claim();
         }
@@ -553,6 +558,18 @@ impl Handle {
             self.claim();
         }
         self.commands.send(command).ok();
+    }
+
+    pub(crate) fn accounts_signed(&self, slug: &str) -> anyhow::Result<Arc<crate::session::Signed>> {
+        self.accounts.signed(slug)
+    }
+
+    pub(crate) fn pooled_track(&self, slug: &str, id: &str) -> Option<music::Track> {
+        self.accounts.pooled(slug, &[id.to_owned()]).into_iter().next()
+    }
+
+    pub(crate) fn copy_track(&self, slug: &str, track: &music::Track) -> crate::models::Track {
+        self.accounts.copier(slug).track(track)
     }
 
     /// Takes in what one of the phone's own players reports about itself, such as Apple's. It is never about
@@ -1084,6 +1101,7 @@ impl Deck {
         let (now, listened) = (self.now(), self.streams.listened());
         self.reports.follow(playing, jumped, now, listened);
         self.tell_account();
+        self.tell_connect();
         self.count_play();
         self.pass_sections();
         self.wind_down();
@@ -1110,6 +1128,9 @@ impl Deck {
             Command::Dressed(slug, songs) => self.dress(&slug, &songs),
             // it was put in the player's own terms already
             Command::Asked(_) => {}
+            Command::SetConnectQueue { upcoming, fetched } => {
+                self.set_connect_queue(upcoming, fetched)
+            }
             Command::Warm { slug, id } => self.warm(&slug, &id),
             Command::PlayAny {
                 slug,

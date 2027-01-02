@@ -304,6 +304,12 @@ pub(crate) struct Accounts {
     offline: Mutex<HashMap<String, Arc<dyn PlaybackFactory>>>,
     /// The devices of the accounts that may have to play on one.
     networks: Mutex<HashMap<String, Arc<Network>>>,
+    /// Stored Spotify Connect watcher so registration works before Spotify finishes restoring.
+    connect_watcher: Mutex<Option<Arc<dyn crate::connect::ConnectWatcher>>>,
+    /// Phone display name reported to Spotify Connect when no custom name is configured.
+    device_name: Mutex<String>,
+    /// Player handle handed to Spotify Connect workers so remote commands can drive playback.
+    player: OnceLock<crate::player::Handle>,
     /// Counts every time an account came, went or got a new session.
     changes: watch::Sender<u64>,
     /// Looks lyrics up with the session the Spotify account is signed in with.
@@ -377,6 +383,9 @@ impl Accounts {
             keys: Mutex::default(),
             offline: Mutex::default(),
             networks: Mutex::default(),
+            connect_watcher: Mutex::default(),
+            device_name: Mutex::default(),
+            player: OnceLock::new(),
             changes: watch::Sender::new(0),
             spotify_lyrics,
             attempts: Mutex::default(),
@@ -585,14 +594,94 @@ impl Accounts {
         let session = connect::rehearsal::slug()
             .map(|_| connect::rehearsal::link())
             .or(session);
+        let enabled = self.settings.spotify_connect();
+        let name = self.connect_name();
+        let player = self.player.get().cloned();
+        let watcher = held(&self.connect_watcher).clone();
         let mut networks = held(&self.networks);
         if let Some(session) = session {
-            networks
-                .entry(slug.to_owned())
-                .or_insert_with(Network::new)
-                .attach(session);
+            let network = networks.entry(slug.to_owned()).or_insert_with(Network::new);
+            if let Some(player) = player {
+                network.set_player(player);
+            }
+            if let Some(watcher) = watcher {
+                network.set_connect_watcher_quiet(watcher);
+            }
+            network.configure(enabled, name);
+            network.attach(session);
         }
         networks.get(slug).cloned()
+    }
+
+    pub fn set_connect_watcher(&self, watcher: Arc<dyn crate::connect::ConnectWatcher>) {
+        *held(&self.connect_watcher) = Some(watcher.clone());
+        let network = held(&self.networks).get("spotify").cloned();
+        match network {
+            Some(network) => network.set_connect_watcher(watcher),
+            None => watcher.state_changed(crate::connect::ConnectState::default()),
+        }
+    }
+
+    pub fn clear_connect_account(&self, slug: &str) {
+        if slug != "spotify" {
+            return;
+        }
+        let watcher = held(&self.connect_watcher).clone();
+        if let Some(network) = held(&self.networks).remove(slug) {
+            network.retire();
+        }
+        if let Some(watcher) = watcher {
+            watcher.state_changed(crate::connect::ConnectState::default());
+        }
+    }
+
+    pub fn tell_connect_volume(&self, percent: u8) {
+        if let Some(network) = held(&self.networks).get("spotify").cloned() {
+            network.tell_local_volume(percent);
+        }
+    }
+
+    pub fn set_player(&self, player: crate::player::Handle) {
+        self.player.set(player).ok();
+    }
+
+    pub fn set_device_name(&self, name: String) {
+        *held(&self.device_name) = name.trim().to_owned();
+        self.configure_connect();
+    }
+
+    pub fn configure_connect(&self) {
+        let enabled = self.settings.spotify_connect();
+        let name = self.connect_name();
+        let network = held(&self.networks).get("spotify").cloned();
+        if let Some(network) = network {
+            network.configure(enabled, name);
+        }
+    }
+
+    fn connect_name(&self) -> String {
+        let custom = self.settings.spotify_connect_name();
+        if !custom.is_empty() {
+            return custom;
+        }
+        let phone = held(&self.device_name).clone();
+        if !phone.is_empty() {
+            format!("Sonora ({phone})")
+        } else {
+            "Sonora".to_owned()
+        }
+    }
+
+    pub fn publish_connect(&self, state: Option<Arc<music::connect::Snapshot>>) {
+        let network = held(&self.networks).get("spotify").cloned();
+        if let Some(network) = network {
+            network.publish(state);
+        }
+    }
+
+    pub fn connect_takes(&self, command: &Command) -> bool {
+        let network = held(&self.networks).get("spotify").cloned();
+        network.is_some_and(|network| network.takes(command))
     }
 
     /// Gives the account `slug` the devices behind `link`, whatever its session says.

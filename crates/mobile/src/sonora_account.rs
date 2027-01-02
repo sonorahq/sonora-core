@@ -913,7 +913,10 @@ impl Sonora {
 
     /// Says how loud the phone plays, in percent, whenever that changed.
     pub fn tell_volume(&self, percent: u8) {
-        self.player.sounds_at(percent.min(100));
+        let clamped = percent.min(100);
+        self.player.sounds_at(clamped);
+        let _inside = self.runtime.enter();
+        self.accounts.tell_connect_volume(clamped);
     }
 
     /// Says which source the lyrics on show for a song are from, as [`Lyrics::source`](crate::Lyrics::source) names it, or that
