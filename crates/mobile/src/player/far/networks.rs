@@ -238,6 +238,11 @@ impl Joined {
         self.network.send(Request::Publish(now));
     }
 
+    /// Lets the network hear of a paused song here even while another device has playback.
+    pub(super) fn allow_claim(&mut self) {
+        self.fresh = false;
+    }
+
     /// Starts over, as after a connection that was closed or is a new one.
     fn reset(&mut self) {
         (self.fresh, self.told) = (true, None);

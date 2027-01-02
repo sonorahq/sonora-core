@@ -1225,6 +1225,10 @@ impl Stage {
             slug,
         };
         self.expect(&mut state);
+        // the listener wants it here, so even a paused song may take playback from the network now
+        if let Some(joined) = state.networks.get_mut(&handed.slug) {
+            joined.allow_claim();
+        }
         Some(handed)
     }
 
