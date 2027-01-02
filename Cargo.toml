@@ -172,7 +172,7 @@ symphonia = { version = "0.6.1", default-features = false, features = [
 symphonia-adapter-libopus = "0.3"
 tempfile = "3.27"
 unicode-normalization = "0.1"
-spotiffi = { git = "https://github.com/sonorahq/spotiffi", rev = "67e71daa6eb039152e768b9268c1ee4ca89a47c2" }
+spotiffi = { git = "https://github.com/sonorahq/spotiffi", rev = "7f74ad03eef8b739ce2a02d06a1a3b5abf180167" }
 ytmusic = { git = "https://github.com/sonorahq/ytmusic-rs", rev = "8f7571d9fc0430ef8ebd8e30cb0429ea6a0146ee" }
 uniffi = "0.33"
 
