@@ -63,6 +63,12 @@ impl Player {
         self.0.waiting.fetch_add(1, Ordering::Release);
     }
 
+    /// Whether chunks are still waiting in the queue to be played. A capture uses this to tell
+    /// the silence of an empty queue from the silence before a queued chunk starts.
+    pub(crate) fn waiting(&self) -> usize {
+        self.0.waiting.load(Ordering::Acquire)
+    }
+
     pub fn play(&self) {
         self.0.paused.store(false, Ordering::Relaxed);
     }
