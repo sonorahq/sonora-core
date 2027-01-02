@@ -140,6 +140,7 @@ pub(super) fn album_from(uri: &str, album: &AlbumMessage) -> Album {
             })
             .collect(),
         added_at: None,
+        rating: None,
     }
 }
 

@@ -19,8 +19,9 @@ use jiff::civil::Date;
 use crate::{
     Arrival, ArtistCatalogue, Circle, Comment, Contributor, Filed, Follower, GenreDetail,
     ImportedPlaylist, Isrc, ItemId, MediaKind, MusicApi, Offer, OutlineEntry, Pages, PinOutcome,
-    PinTarget, PinTargetKind, RadioSeed, RadioStation, RuleVocabulary, SkipSegment, SmartPlaylist,
-    SmartPlaylistUpdate, SmartRules, Station, StationDraft, Track, TrackId, TrackTags, UserDetail,
+    PinTarget, PinTargetKind, RadioSeed, RadioStation, Rating, RuleVocabulary, SkipSegment,
+    SmartPlaylist, SmartPlaylistUpdate, SmartRules, Station, StationDraft, Track, TrackId,
+    TrackTags, UserDetail,
 };
 
 /// A type that can sit in [`Features`]. Only the feature traits and facts of this module
@@ -353,6 +354,18 @@ pub trait PlaylistFiles: Send + Sync {
     async fn export_playlist(&self, playlist_id: &str, path: &Path) -> Result<()>;
 }
 
+/// The listener can rate tracks, albums and artists with one to five stars, and the service
+/// keeps the rating on their account, as Subsonic, Navidrome and the other Subsonic servers do.
+/// A service without ratings of its own leaves this out, so no star control is put in front of
+/// the listener. A rated track carries its stars in [`crate::TrackMeta::rating`], where the
+/// provider's listings fill it in.
+#[async_trait]
+pub trait Ratings: Send + Sync {
+    /// Gives the track, album or artist with the provider's `id` `rating` stars, or takes the
+    /// rating back when it is `None`. A kind the provider cannot rate answers an error.
+    async fn set_rating(&self, kind: MediaKind, id: &str, rating: Option<Rating>) -> Result<()>;
+}
+
 /// The provider knows sections of a track that are not music, such as a sponsor read in a
 /// video, so playback can skip them.
 #[async_trait]
@@ -591,6 +604,7 @@ impl Feature for dyn EditableLibrary {}
 impl Feature for dyn TagEditing {}
 impl Feature for dyn FileDeletion {}
 impl Feature for dyn PlaylistFiles {}
+impl Feature for dyn Ratings {}
 impl Feature for dyn SkipSegments {}
 impl Feature for dyn AiMarks {}
 impl Feature for dyn IsrcLookup {}

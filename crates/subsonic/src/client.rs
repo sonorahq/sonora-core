@@ -15,7 +15,7 @@ use music::editions;
 use music::escape;
 use music::features::{
     CollectionRadio, PlaylistCovers, PlaylistOrder, PlaylistVisibility, Radio, RadioStations,
-    ServerShares, SmartPlaylists,
+    Ratings, ServerShares, SmartPlaylists,
 };
 use music::fitted;
 use music::order;
@@ -23,7 +23,7 @@ use music::smart::SmartPlaylistUpdate;
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistProfile, ArtistRef, Codec, CoverSize, Genre,
     GenreDetail, GenreItem, GenreSection, HomeFeed, ItemId, MediaKind, MusicApi, Playlist,
-    PlaylistDetail, Plays, RadioSeed, RadioStation, Report, SUGGESTIONS, SavedArtist,
+    PlaylistDetail, Plays, RadioSeed, RadioStation, Rating, Report, SUGGESTIONS, SavedArtist,
     SmartPlaylist, SmartRules, StationDraft, Track, Transcode, UserProfile, distinct_covers,
     iso_8601_to_epoch,
 };
@@ -1090,6 +1090,7 @@ impl SubsonicClient {
             label: wire::labels(detail.record_labels.as_deref()),
             copyrights: Vec::new(),
             added_at: iso_8601_to_epoch(detail.created.as_deref()),
+            rating: wire::rating(detail.user_rating),
         }
     }
 
@@ -2451,6 +2452,23 @@ impl RadioStations for SubsonicClient {
     }
 }
 
+#[async_trait]
+impl Ratings for SubsonicClient {
+    /// Subsonic rates songs, albums and artists by their id alone, in whole stars, and a rating
+    /// of 0 takes the stars back. Playlists take no rating.
+    async fn set_rating(&self, kind: MediaKind, id: &str, rating: Option<Rating>) -> Result<()> {
+        if kind == MediaKind::Playlist {
+            bail!("subsonic rates only tracks, albums and artists");
+        }
+        let stars = rating.map_or(0, |rating| i32::from(rating.stars()));
+        self.client
+            .set_rating(id, stars)
+            .await
+            .map_err(bare)
+            .with_context(|| format!("cannot rate {id}"))
+    }
+}
+
 impl SubsonicClient {
     async fn change_saved(
         &self,
@@ -3301,6 +3319,41 @@ mod tests {
         assert!(logo.contains("/rest/getCoverArt") && logo.contains("id=ra-ra-1_6740a1f0"));
         assert_eq!(stations[0].cover, None);
         assert_eq!(stations[1].server_cover, None);
+    }
+
+    /// A rating goes out as whole stars on the endpoint Subsonic rates every kind with, and a
+    /// cleared rating goes out as 0. A playlist is refused before anything is sent.
+    #[tokio::test]
+    async fn rating_a_song_sends_the_stars_to_set_rating() {
+        let stub = Stub::start().await;
+        let client = stub.client(None);
+
+        client
+            .set_rating(MediaKind::Track, "s-1", Rating::new(4))
+            .await
+            .unwrap();
+        client
+            .set_rating(MediaKind::Album, "al-1", None)
+            .await
+            .unwrap();
+        assert!(
+            client
+                .set_rating(MediaKind::Playlist, "pl-1", None)
+                .await
+                .is_err()
+        );
+
+        let asked = stub.asked();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        for request in &asked {
+            assert!(request.contains("/rest/setRating?"), "{request}");
+            assert!(
+                request.contains("id=s-1") || request.contains("id=al-1"),
+                "{request}"
+            );
+        }
+        assert!(asked[0].contains("rating=4"), "{}", asked[0]);
+        assert!(asked[1].contains("rating=0"), "{}", asked[1]);
     }
 
     #[tokio::test]

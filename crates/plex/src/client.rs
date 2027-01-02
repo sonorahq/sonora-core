@@ -472,6 +472,7 @@ impl PlexClient {
             track_count: item.leaf_count.unwrap_or(0),
             copyrights: Vec::new(),
             added_at: item.added_at,
+            rating: None,
         }
         .fitted()
     }

@@ -858,6 +858,7 @@ pub fn album_from_tracks(
         label,
         copyrights: Vec::new(),
         added_at: tracks.iter().filter_map(|track| track.added_at).max(),
+        rating: None,
     }
     .fitted()
 }

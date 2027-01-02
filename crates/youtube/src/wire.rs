@@ -98,6 +98,7 @@ pub fn album(source: ytmusic::Album) -> Album {
         label: String::new(),
         copyrights: Vec::new(),
         added_at: None,
+        rating: None,
     }
 }
 

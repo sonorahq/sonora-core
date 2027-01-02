@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Isrc, ItemId, ReleaseDate, TrackId};
+use crate::{Isrc, ItemId, Rating, ReleaseDate, TrackId};
 
 /// A size of the same cover that a provider can name without fetching anything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -328,6 +328,10 @@ pub struct TrackMeta {
     /// and the other services answer through [`crate::features::AiMarks`].
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ai: bool,
+    /// How many stars the listener gave the track on the provider. Only a provider that keeps
+    /// ratings, such as a Subsonic server, fills it in. Left out of a stored row when unrated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rating: Option<crate::Rating>,
     /// The MusicBrainz release the file's tags name. Left out of a stored row when unknown.
     #[serde(skip_serializing_if = "MusicBrainzRelease::is_empty")]
     pub musicbrainz: MusicBrainzRelease,
@@ -362,6 +366,7 @@ static NO_META: TrackMeta = TrackMeta {
     languages: Vec::new(),
     work: None,
     ai: false,
+    rating: None,
     musicbrainz: MusicBrainzRelease {
         release: String::new(),
         group: String::new(),
@@ -779,6 +784,10 @@ pub struct Album {
     pub label: String,
     pub copyrights: Vec<String>,
     pub added_at: Option<i64>,
+    /// The stars the listener gave the album, where the provider keeps ratings, such as a
+    /// Subsonic server. Left out of a stored row when unrated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rating: Option<Rating>,
 }
 
 impl Album {
@@ -1690,6 +1699,7 @@ mod tests {
                 languages: vec!["en".to_owned()],
                 work: None,
                 ai: false,
+                rating: None,
                 musicbrainz: MusicBrainzRelease::default(),
                 aliases: Vec::new(),
             }

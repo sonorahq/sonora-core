@@ -1073,6 +1073,7 @@ pub fn album(value: &Resource) -> Option<Album> {
         label: text(&attributes.record_label).unwrap_or_default(),
         copyrights: text(&attributes.copyright).into_iter().collect(),
         added_at: moment(attributes.date_added.as_str()),
+        rating: None,
     })
 }
 

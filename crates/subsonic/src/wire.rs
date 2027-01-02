@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use music::{
-    Album, ArtistRef, Credit, ItemId, Playlist, ReleaseType, SavedArtist, Track, TrackId,
+    Album, ArtistRef, Credit, ItemId, Playlist, Rating, ReleaseType, SavedArtist, Track, TrackId,
     TrackMeta, UserProfile, iso_8601_to_epoch,
 };
 use opensubsonic::data::{
@@ -64,6 +64,7 @@ pub fn track(song: Child, cover: Option<String>) -> Track {
                 .into_iter()
                 .map(|work| work.name.trim().to_owned())
                 .find(|name| !name.is_empty()),
+            rating: rating(song.user_rating),
             ..TrackMeta::default()
         }
         .into(),
@@ -153,6 +154,7 @@ pub fn album(source: AlbumId3, cover: Option<String>, cover_large: Option<String
         label,
         copyrights: Vec::new(),
         added_at: iso_8601_to_epoch(source.created.as_deref()),
+        rating: rating(source.user_rating),
     }
     .fitted()
 }
@@ -320,6 +322,14 @@ pub(crate) fn artists_of(
     (name, refs)
 }
 
+/// The listener's stars as a server reports them. A server without ratings leaves the field out,
+/// and some send 0 for "not rated", so only one to five stars count as a rating.
+pub(super) fn rating(stars: Option<i32>) -> Option<Rating> {
+    stars
+        .and_then(|stars| u8::try_from(stars).ok())
+        .and_then(Rating::new)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,6 +357,39 @@ mod tests {
         );
         let bare = song(serde_json::json!({"isrc": []}));
         assert_eq!(track(bare, None).meta.isrc, None);
+    }
+
+    #[test]
+    fn a_song_carries_the_stars_the_listener_gave_it() {
+        let rated = |extra: serde_json::Value| track(song(extra), None).meta.rating;
+        assert_eq!(rated(serde_json::json!({"userRating": 4})), Rating::new(4));
+        // unrated, and the out-of-scale values a server should never send
+        assert_eq!(rated(serde_json::json!({"userRating": 0})), None);
+        assert_eq!(rated(serde_json::json!({"userRating": 6})), None);
+        assert_eq!(rated(serde_json::json!({"userRating": -1})), None);
+        assert_eq!(rated(serde_json::json!({})), None);
+    }
+
+    fn listed_album(extra: serde_json::Value) -> AlbumId3 {
+        let mut value = serde_json::json!({
+            "id": "a1",
+            "name": "Power, Corruption & Lies",
+        });
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn an_album_carries_the_stars_the_listener_gave_it() {
+        let rated = |extra: serde_json::Value| album(listed_album(extra), None, None).rating;
+        assert_eq!(rated(serde_json::json!({"userRating": 5})), Rating::new(5));
+        // unrated, and an out-of-scale value a server should never send
+        assert_eq!(rated(serde_json::json!({"userRating": 0})), None);
+        assert_eq!(rated(serde_json::json!({"userRating": 6})), None);
+        assert_eq!(rated(serde_json::json!({})), None);
     }
 
     #[test]

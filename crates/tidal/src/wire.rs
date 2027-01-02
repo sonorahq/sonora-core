@@ -316,6 +316,7 @@ pub fn album(wrapper: &Value) -> Option<Album> {
             .map(|copyright| vec![copyright.to_owned()])
             .unwrap_or_default(),
         added_at: added(wrapper),
+        rating: None,
     })
 }
 

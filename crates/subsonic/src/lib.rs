@@ -14,7 +14,7 @@ use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use music::features::{
     ArtistBios, CollectionRadio, Downloads, Keeps, PlainDownloads, Playcounts, PlaylistArrival,
-    PlaylistCovers, PlaylistOrder, PlaylistVisibility, Profiles, Radio, RadioStations,
+    PlaylistCovers, PlaylistOrder, PlaylistVisibility, Profiles, Radio, RadioStations, Ratings,
     ServerShares, SmartPlaylists, Transcodes,
 };
 use music::{
@@ -183,6 +183,7 @@ fn features(client: &Arc<SubsonicClient>, covers: bool, smart: bool, shares: boo
         .with::<dyn Profiles>(client.clone())
         .fact(PlaylistArrival(Arrival::OldestFirst))
         .with::<dyn RadioStations>(client.clone())
+        .with::<dyn Ratings>(client.clone())
         .with_if::<dyn PlaylistCovers>(covers, || client.clone())
         .with_if::<dyn SmartPlaylists>(smart, || client.clone())
         .with_if::<dyn ServerShares>(shares, || client.clone())

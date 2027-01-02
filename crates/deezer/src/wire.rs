@@ -537,6 +537,7 @@ pub fn album(value: &Value) -> Option<Album> {
         label: plain(value, &["label", "LABEL"]).unwrap_or_default(),
         copyrights: Vec::new(),
         added_at: when(value, &["ADDED_AT", "time_add", "DATE_ADD"]),
+        rating: None,
     })
 }
 

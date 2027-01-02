@@ -26,6 +26,8 @@ pub mod picture;
 pub mod potoken;
 mod profile;
 pub mod progress;
+mod rating;
+pub use rating::Rating;
 mod redact;
 pub mod smart;
 mod song_ref;
@@ -129,7 +131,7 @@ pub struct PlaylistMembership {
     pub revision: Option<Vec<u8>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MediaKind {
     Track,
     Album,

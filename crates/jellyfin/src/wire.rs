@@ -401,6 +401,7 @@ impl Covers {
                 .unwrap_or_default(),
             copyrights: Vec::new(),
             added_at: iso_8601_to_epoch(item.date_created.as_deref()),
+            rating: None,
         }
         .fitted()
     }
