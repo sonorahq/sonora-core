@@ -271,6 +271,23 @@ fn detect<'a>(texts: impl Iterator<Item = &'a str>) -> Option<WritingSystem> {
         .map(|(index, _)| WritingSystem::ALL[index])
 }
 
+/// How a title or a name in Japanese or Chinese reads in Latin letters. Text with kana has its
+/// romaji, and text with Han characters alone has both its romaji and its pinyin, since either
+/// language may have written it. Empty for any other text.
+pub fn readings(text: &str) -> Vec<String> {
+    let systems: &[WritingSystem] = match detect(std::iter::once(text)) {
+        Some(WritingSystem::Japanese) => &[WritingSystem::Japanese],
+        Some(WritingSystem::Chinese) => &[WritingSystem::Japanese, WritingSystem::Chinese],
+        _ => &[],
+    };
+    let mut kept = Readings::default();
+    systems
+        .iter()
+        .filter_map(|system| convert(text, *system, &mut kept))
+        .map(|romanized| romanized.text)
+        .collect()
+}
+
 /// Leaves lines without non-Latin letters untouched, regardless of the song's writing system.
 fn convert(text: &str, system: WritingSystem, readings: &mut Readings) -> Option<RomanizedText> {
     if !text.chars().any(non_latin_letter) {
