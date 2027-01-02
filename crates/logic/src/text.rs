@@ -3,6 +3,8 @@
 use std::cmp::Ordering;
 use std::time::Duration;
 
+use crate::readings;
+
 /// Below this a lapse is worth a decimal, above it the fraction says nothing.
 const FINE: u64 = 10;
 
@@ -38,7 +40,8 @@ pub fn fuzzy(haystack: &str, needle: &str) -> Option<u32> {
         .sum()
 }
 
-/// Whether `haystack` holds `needle`, which the caller has lowercased, whatever the case.
+/// Whether `haystack` holds `needle`, which the caller has lowercased, whatever the case. Japanese
+/// and Chinese text holds its romaji and pinyin too, from the start of any word.
 pub fn holds(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
@@ -47,6 +50,7 @@ pub fn holds(haystack: &str, needle: &str) -> bool {
     haystack
         .char_indices()
         .any(|(at, _)| starts(&haystack[at..], needle))
+        || readings::holds(haystack, needle)
 }
 
 /// The text lowercased the way `folded` compares it, so two folds order as `folded` orders

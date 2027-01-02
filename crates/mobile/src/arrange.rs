@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use logic::tables::{by_arrival, contributor, initial, ranked};
-use logic::text::fold;
+use logic::text::{fold, holds};
 use music::{Album, Arrival, ItemId, Playlist, SavedArtist, Track, TrackId};
 
 use crate::folders::PlaylistRow;
@@ -136,10 +136,6 @@ pub(crate) struct SongContext<'a> {
     pub arrival: Option<Arrival>,
     /// The favorites, for a list that holds more than those.
     pub likes: Option<&'a Likes<TrackId>>,
-}
-
-fn holds(haystack: &str, needle: &str) -> bool {
-    fold(haystack).contains(needle)
 }
 
 fn dealt(seed: u64, id: impl Hash) -> u64 {

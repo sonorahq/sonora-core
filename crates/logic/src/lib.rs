@@ -26,6 +26,7 @@ pub mod playback;
 pub mod potoken;
 pub mod profile;
 pub mod queue;
+mod readings;
 pub mod releases;
 pub mod search;
 pub mod sections;

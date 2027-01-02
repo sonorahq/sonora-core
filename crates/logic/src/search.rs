@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::links;
 use crate::pages::Peek;
+use crate::readings::{self, Typed};
 
 /// How many hits of each kind a search shows.
 pub const LIMIT: usize = 20;
@@ -212,16 +213,45 @@ impl Catalog {
 
 /// A typed query lowercased and split into the terms that each have to fit.
 struct Query {
-    terms: Vec<String>,
-    whole: String,
+    terms: Vec<Term>,
+    whole: Term,
+}
+
+/// Lowercased text to look for, and how it is spelled as a reading when it is Latin.
+struct Term {
+    text: String,
+    typed: Option<Typed>,
+}
+
+impl Term {
+    fn new(text: String) -> Self {
+        Self {
+            typed: Typed::new(&text),
+            text,
+        }
+    }
+
+    /// How well a Japanese or Chinese `value` fits by the way it is read.
+    fn read(&self, value: &str) -> u32 {
+        let fit = self
+            .typed
+            .as_ref()
+            .and_then(|typed| readings::fit(value, typed));
+        match fit {
+            Some(readings::Fit::Whole) => EXACT,
+            Some(readings::Fit::Start) => PREFIX,
+            Some(readings::Fit::Word) => WORD,
+            None => 0,
+        }
+    }
 }
 
 impl Query {
     fn new(query: &str) -> Self {
         let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
         Self {
-            whole: terms.join(" "),
-            terms,
+            whole: Term::new(terms.join(" ")),
+            terms: terms.into_iter().map(Term::new).collect(),
         }
     }
 }
@@ -1079,19 +1109,22 @@ fn score(value: &str, term: &str) -> u32 {
 
 fn fit(fields: &[(u32, &str)], query: &Query, folded: &mut Folded) -> Option<u32> {
     let ceiling = fields.iter().map(|(weight, _)| *weight).max()? * EXACT;
+    let first = &query.terms[0];
     // every term has to fit, so a row the first one cannot is turned away before lowercasing
     if !fields
         .iter()
-        .any(|(_, value)| may_hold(value, &query.terms[0]))
+        .any(|(_, value)| may_hold(value, &first.text) || first.read(value) > 0)
     {
         return None;
     }
     let values = folded.fold(fields.iter().map(|(_, value)| *value));
-    let best = |term: &str| {
+    let best = |term: &Term| {
         fields
             .iter()
             .zip(values)
-            .map(|((weight, _), value)| weight * score(value, term))
+            .map(|((weight, written), value)| {
+                weight * score(value, &term.text).max(term.read(written))
+            })
             .max()
             .unwrap_or(0)
     };
@@ -1099,15 +1132,16 @@ fn fit(fields: &[(u32, &str)], query: &Query, folded: &mut Folded) -> Option<u32
     let spread = query.terms.iter().try_fold(0, |total, term| {
         let hit = best(term);
         (hit > 0).then_some(total + hit)
-    })?;
-    let mean = spread * 100 / (ceiling * query.terms.len() as u32);
+    });
+    let mean = spread.map(|spread| spread * 100 / (ceiling * query.terms.len() as u32));
 
-    // a single term is the whole query, so it would score the same again
+    // A single term is the whole query, so it would score the same again. The whole can fit where
+    // a term does not, since a reading may run together words that are typed apart.
     let whole = match query.terms.len() {
-        1 => 0,
-        _ => best(&query.whole) * 100 / ceiling,
+        1 => None,
+        _ => Some(best(&query.whole) * 100 / ceiling).filter(|fit| *fit > 0),
     };
-    Some(mean.max(whole).min(100))
+    mean.max(whole).map(|fit| fit.min(100))
 }
 
 /// Whether `value` lowercased could contain the lowercased `term`, told without lowercasing it.
@@ -1247,7 +1281,7 @@ mod tests {
             track("夜に駆ける", "YOASOBI", "THE BOOK"),
             track("夜に駆ける", "Lisa Halim", "Covers"),
         ];
-        let hits = rank(&catalog[..1], &[], &catalog, "yoru ni kakeru");
+        let hits = rank(&catalog[..1], &[], &catalog, "into the night");
         let artists: Vec<&str> = hits
             .iter()
             .filter_map(|hit| match hit {
@@ -1256,6 +1290,23 @@ mod tests {
             })
             .collect();
         assert_eq!(artists, ["YOASOBI", "Lisa Halim"]);
+    }
+
+    #[test]
+    fn a_saved_song_is_found_by_its_romaji_beside_its_artist() {
+        let library = [
+            track("群青", "YOASOBI", "THE BOOK"),
+            track("群青", "スピッツ", "さざなみCD"),
+        ];
+        let hits = rank(&library, &[], &[], "gunjou yoasobi");
+        assert_eq!(titles(&hits), ["群青"]);
+        assert_eq!(titles(&rank(&library, &[], &[], "gunjou")).len(), 2);
+    }
+
+    #[test]
+    fn a_name_read_as_one_word_is_found_when_it_is_typed_as_two() {
+        let library = [track("帰ろう", "藤井風", "HELP EVER HURT NEVER")];
+        assert_eq!(titles(&rank(&library, &[], &[], "fujii kaze")), ["帰ろう"]);
     }
 
     #[test]
