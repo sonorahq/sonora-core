@@ -230,6 +230,17 @@ async fn a_paused_song_here_takes_nothing_from_a_device_that_plays() {
 }
 
 #[tokio::test]
+async fn a_paused_song_brought_here_takes_playback_from_the_network() {
+    let mut phone = Networked::new().await;
+    phone.reports(Some(queue(&["a", "b"], 0, true)));
+    phone.reports(Some(queue(&["a", "b"], 0, false)));
+    phone.phone.handle.choose(None);
+    phone.phone.settle().await;
+    assert_eq!(phone.asked(), ["a waits"]);
+    assert!(phone.phone.row(None).current);
+}
+
+#[tokio::test]
 async fn a_queue_edit_made_elsewhere_keeps_the_songs_the_network_was_not_told_of() {
     let mut phone = Networked::new().await;
     phone.reports(None);
