@@ -28,13 +28,17 @@ case $platform in
 android)
 	: "${ANDROID_NDK_HOME:?set ANDROID_NDK_HOME to the NDK folder}"
 	triple=aarch64-linux-android
+	triples="$triple armv7-linux-androideabi x86_64-linux-android i686-linux-android"
 	language=kotlin
+	# Some phones with a 64-bit chip, such as the Galaxy A13, run a 32-bit Android. Chromebooks, Waydroid and
+	# emulators are x86.
 	# shellcheck disable=SC2086
-	cargo ndk --platform 26 -t arm64-v8a -o "$out/jniLibs" build --locked $flags -p mobile
+	cargo ndk --platform 26 -t arm64-v8a -t armeabi-v7a -t x86_64 -t x86 -o "$out/jniLibs" build --locked $flags -p mobile
 	library=$target/$triple/$profile/libsonora_core.so
 	;;
 ios | ios-sim)
 	triple=aarch64-apple-$platform
+	triples=$triple
 	language=swift
 	# shellcheck disable=SC2086
 	cargo rustc --locked $flags -p mobile --target "$triple" --crate-type staticlib
@@ -45,4 +49,5 @@ ios | ios-sim)
 esac
 
 cargo run --locked -q -p uniffi-bindgen -- generate --library "$library" --language "$language" --no-format --out-dir "$out/bindings"
-scripts/notices "$triple" "$out/crates.json"
+# shellcheck disable=SC2086
+scripts/notices $triples "$out/crates.json"

@@ -399,7 +399,7 @@ impl Store {
             .context("cannot start restoring plays")?;
         let insert = format!(
             "INSERT OR IGNORE INTO plays ({COLUMNS}) VALUES ({})",
-            vec!["?"; COLUMN_COUNT].join(", ")
+            ["?"; COLUMN_COUNT].join(", ")
         );
         for row in rows {
             transaction
