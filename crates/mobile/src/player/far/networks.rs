@@ -27,6 +27,8 @@ pub(super) struct Joined {
     login: Login,
     /// Whether the phone is one of its devices right now.
     member: bool,
+    /// Which of the network's connections heard of the player here.
+    line: u64,
     roster: Roster,
     /// What the network was told of the player here last.
     told: Option<Arc<Snapshot>>,
@@ -190,6 +192,7 @@ impl Joined {
             kind: credentials::kind(slug).to_owned(),
             login,
             member: false,
+            line: 0,
             roster: Roster::default(),
             told: None,
             fresh: true,
@@ -325,8 +328,9 @@ impl Stage {
             let used = front || !plays || line.as_ref() == Some(slug);
             let wanted = awake && used && settings.joins(&joined.kind);
             let member = joined.network.join(wanted, settings.naming(&joined.kind));
-            if member != joined.member {
-                joined.member = member;
+            let line = joined.network.line();
+            if (member, line) != (joined.member, joined.line) {
+                (joined.member, joined.line) = (member, line);
                 joined.reset();
                 changed.push(slug.clone());
             }
@@ -402,13 +406,17 @@ impl Stage {
     /// Takes in which devices the network of the account `slug` has and what one of them plays.
     pub(super) fn reported(&self, slug: &str, roster: Roster) {
         let mut state = self.state();
-        let Some(joined) = state.networks.get_mut(slug) else {
+        let Some(joined) = state.networks.get(slug) else {
             return;
         };
-        if !joined.network.is_member() {
-            drop(state);
-            return self.listing_changed();
+        if !joined.network.is_member() || joined.network.line() != joined.line {
+            self.look_after_networks(&mut state);
         }
+        let joined = state.networks.get_mut(slug);
+        let Some(joined) = joined.filter(|joined| joined.member) else {
+            drop(state);
+            return self.show();
+        };
         joined.fresh &= roster.elsewhere.is_some();
         joined.roster = roster;
         self.read_there(&mut state, slug);
@@ -600,7 +608,7 @@ impl Handle {
             Ordered::SetQueue { upcoming } => Command::Rearrange {
                 slug: slug.to_owned(),
                 upcoming,
-                read: false,
+                read: None,
             },
             Ordered::Start(_) | Ordered::Released | Ordered::Volume(_) => return,
         });
@@ -710,6 +718,10 @@ impl Handle {
                     return log::warn!("connect: cannot read a song that was queued: {error:#}");
                 }
             };
+            // the listener may have gone on to something else while the song was read
+            if !handle.stage.is_about(&slug) {
+                return;
+            }
             if let Some(person) = added_by {
                 let person = Arc::new(Contributor::unnamed(person));
                 track.meta.edit(|meta| meta.added_by = Some(person));

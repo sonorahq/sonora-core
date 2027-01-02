@@ -222,6 +222,8 @@ struct State {
     slug: String,
     outlet: UnboundedSender<Heard>,
     link: Option<Arc<Connect>>,
+    /// Counts the sessions of the account, since each one starts out knowing nothing of the phone.
+    line: u64,
     runtime: Option<tokio::runtime::Handle>,
     roster: Roster,
     watcher: Option<Arc<dyn DeviceWatcher>>,
@@ -277,6 +279,7 @@ impl Network {
                 slug: slug.to_owned(),
                 outlet,
                 link: None,
+                line: 0,
                 runtime: None,
                 roster: Roster::default(),
                 watcher: None,
@@ -327,6 +330,7 @@ impl Network {
             runtime.spawn(listen(Arc::downgrade(self), Arc::downgrade(&link), events));
         }
         state.link = Some(link);
+        state.line += 1;
         state.follow();
     }
 
@@ -343,6 +347,11 @@ impl Network {
         }
         state.follow();
         state.mode == Mode::Publish
+    }
+
+    /// The number of the connection in use. Another one has yet to hear what the phone plays.
+    pub fn line(&self) -> u64 {
+        self.held().line
     }
 
     /// Whether the phone is one of the devices right now.
