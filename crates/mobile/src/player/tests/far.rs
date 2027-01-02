@@ -30,7 +30,7 @@ pub(super) fn login() -> Login {
     Login::new("one", "one", None, None)
 }
 
-fn row(id: &str) -> QueuedTrack {
+pub(super) fn row(id: &str) -> QueuedTrack {
     QueuedTrack {
         uid: format!("there-{id}"),
         ..QueuedTrack::new(id.into(), false)
@@ -53,12 +53,12 @@ pub(super) fn device(id: i64, name: &str, logins: Vec<Login>, idle: bool) -> Dev
     }
 }
 
-fn desk() -> Device {
+pub(super) fn desk() -> Device {
     device(DESK, "desk", vec![login()], false)
 }
 
 /// The player of another app with the queue `ids`, on the one at `index`.
-fn queue(ids: &[&str], index: usize, playing: bool) -> Snapshot {
+pub(super) fn queue(ids: &[&str], index: usize, playing: bool) -> Snapshot {
     Snapshot {
         track: Some(row(ids[index])),
         previous: ids[..index].iter().map(|id| row(id)).collect(),
@@ -204,17 +204,17 @@ impl Phone {
         })))
     }
 
-    fn idle(&self) -> bool {
+    pub fn idle(&self) -> bool {
         self.outbox.about.borrow().idle
     }
 
-    fn name(&self) -> String {
+    pub fn name(&self) -> String {
         let track = self.handle.playback().track;
         track.map(|track| track.name).unwrap_or_default()
     }
 
     /// What the app shows: the songs played, the current one and the coming ones.
-    fn shown(&self) -> (String, String, String) {
+    pub fn shown(&self) -> (String, String, String) {
         let queue = self.handle.queue();
         let names = |songs: &[Queued]| -> String {
             let names: Vec<_> = songs.iter().map(|song| song.track.name.clone()).collect();
@@ -227,12 +227,12 @@ impl Phone {
         )
     }
 
-    fn row(&self, id: Option<i64>) -> DeviceRow {
+    pub fn row(&self, id: Option<i64>) -> DeviceRow {
         let mut rows = self.stage.devices().into_iter();
         rows.find(|row| row.id == id).unwrap()
     }
 
-    fn problems(&self) -> Vec<Problem> {
+    pub fn problems(&self) -> Vec<Problem> {
         std::mem::take(&mut self.rig.told.problems.lock().unwrap())
     }
 
@@ -252,7 +252,7 @@ impl Phone {
     }
 }
 
-fn ids(rows: &[QueuedTrack]) -> String {
+pub(super) fn ids(rows: &[QueuedTrack]) -> String {
     let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
     ids.join(" ")
 }

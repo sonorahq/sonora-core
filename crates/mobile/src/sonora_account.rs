@@ -597,9 +597,44 @@ impl Following {
 
     async fn tell_rows(&self) {
         let mut rows = self.outbox.rows.subscribe();
-        while rows.changed().await.is_ok() {
-            rows.borrow_and_update();
-            self.tell_app(|watcher| watcher.elsewhere());
+        let mut loudness = self.outbox.loudness.subscribe();
+        loop {
+            tokio::select! {
+                told = rows.changed() => {
+                    if told.is_err() {
+                        return;
+                    }
+                    self.tell_app(|watcher| watcher.elsewhere());
+                }
+                told = loudness.changed() => {
+                    if told.is_err() {
+                        return;
+                    }
+                    let percent = *loudness.borrow_and_update();
+                    self.tell_app(|watcher| watcher.volume(percent));
+                }
+            }
+        }
+    }
+
+    /// Has the phone be there for the devices of the services' own networks as long as it is for the other
+    /// Sonora apps.
+    pub async fn attend(&self) {
+        let mut now = self.outbox.now.subscribe();
+        let mut front = self.front.subscribe();
+        loop {
+            let (awake, looked_at) = (self.wants_word(), *front.borrow_and_update());
+            if let Some(stage) = self.stage() {
+                stage.wake(awake, looked_at);
+            }
+            let told = tokio::select! {
+                told = front.changed() => told,
+                told = now.changed() => told,
+                () = sleep(LOOK), if awake => Ok(()),
+            };
+            if told.is_err() {
+                return;
+            }
         }
     }
 

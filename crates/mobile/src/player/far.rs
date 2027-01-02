@@ -5,8 +5,11 @@
 //! is here or nowhere, and tells what the other device plays or paused otherwise. What the listener taps goes
 //! to whichever of them is on it. A tap shows at once what it will lead to, and the word of the other device
 //! follows.
+//!
+//! The devices of a service's own network, such as Spotify Connect, stand on the same stage. What is theirs
+//! alone is in [`networks`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -35,6 +38,10 @@ use super::{
 use crate::connect::{PlaybackDevice, PlaybackDeviceKind};
 use crate::session::Accounts;
 use crate::settings::source_title;
+
+mod networks;
+
+use networks::Joined;
 
 /// How long playback may take to arrive at another device, and how long an errand is worth carrying out.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(20);
@@ -93,6 +100,9 @@ pub struct AwayDevice {
     /// Whether it lets others switch the similar tracks behind its queue. An older app does not, and then
     /// [`Playback::autoplay`] is the setting of this phone.
     pub switches_autoplay: bool,
+    /// Whether the songs of its queue can be moved and removed. A device of a service's own network only takes
+    /// songs at the end.
+    pub edits_queue: bool,
 }
 
 /// Something the account is to do for the player, and when it was asked for.
@@ -113,6 +123,8 @@ pub(crate) struct Outbox {
     pub about: watch::Sender<About>,
     /// The device list, which the app reads again once it changed.
     pub rows: watch::Sender<Vec<DeviceRow>>,
+    /// How loud a device of a service's own network wants the phone, in percent.
+    pub loudness: watch::Sender<u8>,
     errands: UnboundedSender<Sent>,
 }
 
@@ -126,6 +138,7 @@ impl Outbox {
                 ..About::default()
             }),
             rows: watch::Sender::default(),
+            loudness: watch::Sender::default(),
             errands,
         };
         (Arc::new(outbox), sent)
@@ -138,6 +151,8 @@ impl Outbox {
 
 /// What was asked of the player of another device, shown until that device tells of it.
 struct Foreseen {
+    /// The device that was asked.
+    device: i64,
     shift: Shift,
     at: Instant,
     /// The account and its service when other music was started than what played there.
@@ -183,14 +198,25 @@ struct Away {
     slug: String,
 }
 
+/// Who tells of a device: the Sonora account, or the network of the account with this slug.
+type Source = Option<String>;
+
+/// What a device plays or paused, with its volume in percent.
+type Word = (There, Option<u8>);
+
 #[derive(Default)]
 struct State {
-    /// The other apps that are connected.
+    /// The other apps that are connected, and behind them the devices of the services' own networks.
     companions: Vec<Companion>,
+    /// Those networks, by the slug of their account.
+    networks: BTreeMap<String, Joined>,
+    /// Whether the phone is to be there for other devices, and whether the app is in front.
+    awake: bool,
+    front: bool,
     /// Whether the account told of them since the connection was opened.
     knows_devices: bool,
-    /// What the last of them to play told last, with its volume in percent.
-    told: Option<(There, Option<u8>)>,
+    /// What the last of them to play told last, by who told it.
+    words: BTreeMap<Source, Word>,
     foreseen: Option<Foreseen>,
     /// Whether it plays as the listener asked, and where in the song that was.
     playing: Option<Held<(bool, Duration)>>,
@@ -216,8 +242,8 @@ struct State {
     /// Whether the next word of the others is the first one of a connection.
     fresh: bool,
     returning: Option<Returning>,
-    /// The device that was last heard playing and its song.
-    playing_there: Option<(i64, String)>,
+    /// The devices that were last heard playing and their songs, by who told of them.
+    playing_there: BTreeMap<Source, (i64, String)>,
     /// What the player here told last.
     own: Option<Told>,
     /// The number of the last tap that another device took.
@@ -246,11 +272,34 @@ struct State {
 }
 
 impl State {
+    /// What the device to show told last. One of a service's own network goes before a Sonora app when both
+    /// play.
+    fn told(&self) -> Option<&Word> {
+        self.words.values().reduce(
+            |best, word| match sonora::leads(&word.0.state, &best.0.state) {
+                true => word,
+                false => best,
+            },
+        )
+    }
+
+    /// Replaces what `source` told.
+    fn hear(&mut self, source: Source, word: Option<Word>) {
+        match word {
+            Some(word) => self.words.insert(source, word),
+            None => self.words.remove(&source),
+        };
+    }
+
     /// What the last of the other devices plays or paused, with what was asked of it drawn over its word.
     fn there(&self) -> Option<There> {
-        let mut there = self.told.as_ref()?.0.clone();
+        let mut there = self.told()?.0.clone();
         let device = there.device.id.clone();
-        if let Some(foreseen) = self.foreseen.as_ref().filter(|asked| asked.holds()) {
+        if let Some(foreseen) = self
+            .foreseen
+            .as_ref()
+            .filter(|asked| asked.holds() && asked.device == there.id)
+        {
             there.state = foreseen.shift.over(&there.state);
             if let Some((login, provider)) = &foreseen.from {
                 there.login = Some(login.clone());
@@ -296,13 +345,14 @@ impl State {
 
     /// Drops what was foreseen of the device once its last word shows it.
     fn settle(&mut self) {
-        let Some((there, volume)) = &self.told else {
+        let Some((there, volume)) = self.told().cloned() else {
             return;
         };
         let state = &there.state;
-        self.foreseen.take_if(|asked| asked.shift.landed(state));
+        self.foreseen
+            .take_if(|asked| asked.device == there.id && asked.shift.landed(state));
         self.playing.take_if(|held| held.value.0 == state.playing);
-        self.volume.take_if(|held| Some(held.value) == *volume);
+        self.volume.take_if(|held| Some(held.value) == volume);
         let shuffles = state.shuffle.map(Shuffle::shuffles);
         self.shuffle
             .take_if(|held| Some(held.value.shuffles()) == shuffles);
@@ -416,8 +466,9 @@ impl Stage {
     /// Follows the accounts of the phone, which decide what the other devices may play here.
     pub(super) async fn follow_accounts(&self) {
         let mut changes = self.accounts.changes();
+        self.join_networks();
         while changes.changed().await.is_ok() {
-            self.introduce(&self.state());
+            self.join_networks();
             self.show();
         }
     }
@@ -427,8 +478,8 @@ impl Stage {
         let logins = self.accounts.logins().into_iter();
         let about = About {
             logins: logins.map(|(_, login)| login).collect(),
-            listed: Vec::new(),
-            idle: !state.held,
+            listed: state.listed_as(),
+            idle: !state.held || state.apart,
             seat: state.seat.clone().map(Seat::told),
             refused: state.refused.clone(),
             sessions: true,
@@ -446,6 +497,9 @@ impl Stage {
         let mut state = self.state();
         state.own = Some((now, Instant::now()));
         self.pass_on(&state);
+        self.look_after_networks(&mut state);
+        drop(state);
+        self.accounts.jams.announce();
     }
 
     fn pass_on(&self, state: &State) {
@@ -462,11 +516,12 @@ impl Stage {
 
     /// Takes playback from every other device.
     fn claim(&self, state: &mut State) {
+        self.silence(state);
         state.held = true;
         (state.took, state.contested) = (None, false);
         (state.leaving, state.moving) = (false, None);
         state.forget_foreseen();
-        let there = state.told.as_ref().map(|(there, _)| there);
+        let there = state.words.get(&None).map(|(there, _)| there);
         let song = there.and_then(|there| current_id(&there.state));
         let arrival = Arrival {
             song: song.map(|id| TrackId::Provider(id.to_owned())),
@@ -474,7 +529,9 @@ impl Stage {
         };
         self.take_place(state, arrival);
         self.introduce(state);
-        self.outbox.send(Errand::Take);
+        if !state.apart {
+            self.outbox.send(Errand::Take);
+        }
         self.list(state);
     }
 
@@ -496,7 +553,7 @@ impl Stage {
     /// Brings the session on show in line with what the other devices tell of theirs. Answers what the
     /// listener is to hear of a request that failed.
     fn mind_place(&self, state: &mut State) -> Option<SessionNotice> {
-        let leader = state.playing_elsewhere().map(|(leader, _)| leader.id);
+        let leader = state.leading_app();
         let answer = state.place.follow(&state.companions, leader);
         let overtaken = state.seat.as_ref().is_some_and(|seat| {
             Place::is_overtaken(&seat.ticket, &state.companions, leader, state.held)
@@ -609,7 +666,7 @@ impl Stage {
             return true;
         }
         let hosting = state.place.seat().map(|seat| seat.room.hosting());
-        let leader = state.playing_elsewhere().map(|(leader, _)| leader.id);
+        let leader = state.leading_app();
         match state.place.target(&state.companions, leader) {
             Some(id) => {
                 let order = state.place.ask(ask);
@@ -639,6 +696,7 @@ impl Stage {
             (*now, *since) = (Now::Over, Instant::now());
             told
         });
+        self.publish(state);
     }
 
     /// Lets another device have playback, which silences the player here.
@@ -666,7 +724,8 @@ impl Stage {
 
     /// Whether playback is here, so the others are still to be told of it.
     pub fn holds(&self) -> bool {
-        self.state().held
+        let state = self.state();
+        state.held && !state.apart
     }
 
     /// Whether the device `id` is among the connected ones as far as this phone knows.
@@ -678,7 +737,7 @@ impl Stage {
     /// still plays.
     pub fn unheard(&self) {
         let state = self.state();
-        let there = state.told.as_ref().map(|(there, _)| there);
+        let there = state.words.get(&None).map(|(there, _)| there);
         let there = there.filter(|there| state.held && there.state.playing);
         let Some(device) = there.map(|there| there.device.name.clone()) else {
             return;
@@ -691,7 +750,7 @@ impl Stage {
     /// did as well, so that is settled by which of them plays on.
     pub fn taken(&self) {
         let mut state = self.state();
-        if !state.held {
+        if !state.held || state.apart {
             if state.seat.is_some() {
                 self.commands.send(Command::Aside).ok();
             }
@@ -710,15 +769,14 @@ impl Stage {
     pub fn opened(&self) {
         let mut state = self.state();
         (state.fresh, state.knows_devices) = (true, false);
-        let shown = state.playing_elsewhere().map(|(shown, _)| shown.id);
-        state.returning = shown.map(|id| Returning {
+        state.returning = state.leading_app().map(|id| Returning {
             id,
             until: Instant::now() + RETURN,
             missing: false,
             word: None,
         });
         state.looked_up.clear();
-        if state.held && state.took.is_none() {
+        if state.held && !state.apart && state.took.is_none() {
             // nobody heard of it over the last one
             self.outbox.send(Errand::Take);
         }
@@ -739,11 +797,13 @@ impl Stage {
         let fresh = std::mem::take(&mut state.fresh);
         let there = found.as_ref().map(There::new);
         if let (Some(found), Some(there)) = (&found, &there) {
-            self.arrived(&mut state, found);
-            self.make_way(&mut state, found, fresh);
+            self.arrived(&mut state, found.id, found.playing);
+            let play = found.playing.then(|| (found.id, found.song.track.clone()));
+            self.make_way(&mut state, None, play, fresh);
             self.meet(there);
         }
-        state.told = there.zip(Some(found.and_then(|found| found.volume)));
+        let word = there.zip(Some(found.and_then(|found| found.volume)));
+        state.hear(None, word);
         state.settle();
         self.adopt(&mut state);
         self.look_up(&mut state);
@@ -753,13 +813,13 @@ impl Stage {
 
     /// Takes in that music that was sent to a device plays there, which pauses the one it came from. An older
     /// app does not have the others pause by itself.
-    fn arrived(&self, state: &mut State, found: &Elsewhere) {
+    fn arrived(&self, state: &mut State, id: i64, playing: bool) {
         let came = state
             .moving
-            .take_if(|moving| moving.to == found.id && (found.playing || !moving.playing));
+            .take_if(|moving| moving.to == id && (playing || !moving.playing));
         let Some(came) = came else { return };
         let mut companions = state.companions.iter_mut();
-        let companion = companions.find(|companion| companion.id == found.id);
+        let companion = companions.find(|companion| companion.id == id);
         let about = companion.map(|companion| companion.about.as_mut());
         let old = matches!(about, Some(None));
         if let Some(Some(about)) = about {
@@ -768,17 +828,26 @@ impl Stage {
         }
         match came.from {
             None if state.held => self.let_go(state),
-            Some(from) if old => self.outbox.send(Errand::Order(from, Order::Pause)),
+            // the network of a service only has its own devices pause
+            Some(from) if old || state.are_apart(from, id) => {
+                self.order(state.way(from).as_ref(), from, None, Order::Pause);
+            }
             _ => {}
         }
     }
 
-    /// Lets go of playback for a device that set out to play while this phone was silent. While it plays, only
+    /// Lets go of playback for a device that set out to `play` a song, as `source` tells, while this phone was silent. While it plays, only
     /// one that did so later without a word does that, as when neither had a connection.
-    fn make_way(&self, state: &mut State, found: &Elsewhere, fresh: bool) {
-        let play = found.playing.then(|| (found.id, found.song.track.clone()));
-        let set_out = play.is_some() && play != state.playing_there;
-        state.playing_there = play;
+    fn make_way(
+        &self,
+        state: &mut State,
+        source: Source,
+        play: Option<(i64, String)>,
+        fresh: bool,
+    ) {
+        let before = state.playing_there.remove(&source);
+        let set_out = play.is_some() && play != before;
+        state.playing_there.extend(play.map(|play| (source, play)));
         if !state.held || !set_out {
             return;
         }
@@ -811,7 +880,9 @@ impl Stage {
     /// Takes in which other devices are connected.
     pub fn connected(&self, devices: Vec<Device>) {
         let mut state = self.state();
-        let gone = |moving: &mut Moving| devices.iter().all(|device| device.id != moving.to);
+        let gone = |moving: &mut Moving| {
+            !networks::is_native(moving.to) && devices.iter().all(|device| device.id != moving.to)
+        };
         let lost = state.moving.take_if(gone);
         let lost = lost.and_then(|moving| state.companion(moving.to));
         let lost = lost.map(|companion| companion.device.name.clone());
@@ -827,6 +898,7 @@ impl Stage {
             state.returning = Some(returning);
         }
         state.companions = companions;
+        self.gather(&mut state);
         state.knows_devices = true;
         self.adopt(&mut state);
         self.look_up(&mut state);
@@ -853,11 +925,12 @@ impl Stage {
             state.held = self.own_wants_play();
             self.introduce(&state);
             self.pass_on(&state);
+            self.publish(&mut state);
             return;
         }
-        if state.held {
-            self.release(&mut state);
-        }
+        (state.took, state.contested) = (None, false);
+        self.introduce(&state);
+        self.outbox.now.send_replace((Now::Over, Instant::now()));
         self.pass_on(&state);
         drop(state);
         self.forget();
@@ -867,9 +940,14 @@ impl Stage {
     pub fn forget(&self) {
         let mut state = self.state();
         state.companions.clear();
+        self.gather(&mut state);
         state.place = Place::default();
-        (state.told, state.moving, state.returning) = (None, None, None);
-        state.forget_foreseen();
+        state.hear(None, None);
+        state.playing_there.remove(&None);
+        state.returning = None;
+        let moving = |id: i64| !networks::is_native(id);
+        state.moving.take_if(|own| moving(own.to));
+        state.foreseen.take_if(|asked| moving(asked.device));
         drop(state);
         self.show();
     }
@@ -877,7 +955,7 @@ impl Stage {
     /// Keeps what a device that is gone or was opened anew left paused, so the listener goes on with it here.
     /// Every connected app does so, and the one where play is pressed takes it.
     fn adopt(&self, state: &mut State) {
-        let Some((there, _)) = &state.told else {
+        let Some((there, _)) = state.words.get(&None) else {
             return;
         };
         let left = state.knows_devices && state.is_left(there);
@@ -1002,13 +1080,22 @@ impl Stage {
     /// The device list: this phone and the listener's other apps. Empty while there is nothing besides this
     /// phone to choose.
     fn rows(&self, state: &State) -> Vec<DeviceRow> {
-        if state.companions.is_empty() {
-            return Vec::new();
-        }
         let away = self.away(state).map(|away| away.there);
         let current = away.or_else(|| self.outside(state));
         let music = self.music(state);
         let login = music.as_ref().and_then(|music| music.login.as_ref());
+        // a device of a service's own network plays nothing of another one
+        let fits = |companion: &&Companion| {
+            !networks::is_native(companion.id)
+                || match login {
+                    Some(login) => companion.access(login) == Access::Granted,
+                    None => music.is_none(),
+                }
+        };
+        let listed: Vec<_> = state.companions.iter().filter(fits).collect();
+        if listed.is_empty() {
+            return Vec::new();
+        }
         let access_here = match (&current, &music) {
             (None, _) => Access::Granted,
             (Some(_), Some(music)) => self.access(login, &music.provider),
@@ -1029,7 +1116,7 @@ impl Stage {
         let own = self.own();
         let fixed = current.is_none() && own.playback.track.is_some() && own.line.is_none();
         drop(own);
-        let row = |companion: &Companion| {
+        let row = |companion: &&Companion| {
             let there = current.as_ref().filter(|there| there.id == companion.id);
             let access = match (there, login) {
                 // it is there already, and showing it here takes the same account here
@@ -1053,7 +1140,7 @@ impl Stage {
             }
         };
         std::iter::once(here)
-            .chain(state.companions.iter().map(row))
+            .chain(listed.iter().map(row))
             .collect()
     }
 
@@ -1091,15 +1178,20 @@ impl Stage {
             preserve_queue: true,
             restart: true,
         };
-        let there = state.told.as_ref().map(|(there, _)| &there.tracks);
-        let there = there.filter(|_| music.source.is_some());
-        let song = |id: &str| {
-            let track = self.track(&music.provider, id);
-            let track = track.or_else(|| there?.get(id).cloned())?;
-            Some(account::song(&music.provider, &track))
-        };
-        let order = sonora::hand_over(&start, login, music.began, song);
-        self.outbox.send(Errand::Order(id, order));
+        if let Some(way) = state.way(id) {
+            let has = state.has_music(&way, music.source, &music.provider);
+            way.take_over(start, has);
+        } else {
+            let there = state.told().map(|(there, _)| &there.tracks);
+            let there = there.filter(|_| music.source.is_some());
+            let song = |id: &str| {
+                let track = self.track(&music.provider, id);
+                let track = track.or_else(|| there?.get(id).cloned())?;
+                Some(account::song(&music.provider, &track))
+            };
+            let order = sonora::hand_over(&start, login, music.began, song);
+            self.outbox.send(Errand::Order(id, order));
+        }
         state.moving = Some(Moving {
             to: id,
             playing: music.state.playing,
@@ -1116,6 +1208,9 @@ impl Stage {
         let mut state = self.state();
         let music = self.music(&state)?;
         music.source?;
+        if self.passes_jam(&state, music.source) {
+            return None;
+        }
         let slug = self
             .accounts
             .slot_for(music.login.as_ref(), &music.provider)?;
@@ -1130,6 +1225,10 @@ impl Stage {
             slug,
         };
         self.expect(&mut state);
+        // the listener wants it here, so even a paused song may take playback from the network now
+        if let Some(joined) = state.networks.get_mut(&handed.slug) {
+            joined.allow_claim();
+        }
         Some(handed)
     }
 
@@ -1151,8 +1250,8 @@ impl Stage {
             return;
         };
         state.volume = Some(Held::new(&away.there.device.id, percent));
-        self.outbox
-            .send(Errand::Order(away.there.id, Order::Volume { percent }));
+        let way = state.way(away.there.id);
+        self.order(way.as_ref(), away.there.id, None, Order::Volume { percent });
         drop(state);
         self.show();
     }
@@ -1169,7 +1268,7 @@ impl Stage {
         state.returning.take_if(|returning| returning.id == id);
         if shown {
             state.forget_foreseen();
-            if let Some((there, _)) = &mut state.told {
+            if let Some((there, _)) = state.words.get_mut(&None) {
                 logic::connect::hold_playing(&mut there.state, false);
             }
         }
@@ -1236,7 +1335,7 @@ impl Stage {
         // both set out to play at once, and the other one was the later
         let quiet_by = state.took.is_some_and(|took| took.elapsed() >= QUIET_BY);
         let settled = quiet_by && std::mem::take(&mut state.contested);
-        let gives_way = settled && state.playing_there.is_some();
+        let gives_way = settled && !state.playing_there.is_empty();
         if gives_way {
             self.let_go(&mut state);
         }
@@ -1330,11 +1429,11 @@ impl Stage {
         // an older app does not say what it played before
         playback.has_previous = !now.previous.is_empty() || old;
         playback.track = track.clone();
-        let volume = state.told.as_ref().and_then(|(_, volume)| *volume);
+        let volume = state.told().and_then(|(_, volume)| *volume);
         let held = state.volume.as_ref();
         let held = held.filter(|held| held.holds(&there.device.id));
         // what it told is of the song it told of, which may not be the one a tap already shows
-        let told = state.told.as_ref().map(|(there, _)| there);
+        let told = state.told().map(|(there, _)| there);
         let told = told.filter(|told| told.state.track.as_ref().is_some_and(|of| of.id == row.id));
         let lyrics = told.and_then(|told| told.lyrics.as_deref());
         playback.away = Some(AwayDevice {
@@ -1344,6 +1443,7 @@ impl Stage {
             volume: held.map(|held| held.value).or(volume),
             lyrics: lyrics.map(|source| source_title(source).to_owned()),
             switches_autoplay: now.autoplay.is_some(),
+            edits_queue: !networks::is_native(companion.id),
         });
         let listed = |rows: &[QueuedTrack]| -> Vec<Queued> {
             let songs = rows.iter().enumerate();
@@ -1358,6 +1458,8 @@ impl Stage {
                             QueueKind::Suggested => QueuedAs::Similar,
                             _ => QueuedAs::Context,
                         },
+                        added_by: (row.added_by.as_ref())
+                            .and_then(|person| self.accounts.jams.name_of(person)),
                     })
                 })
                 .collect()
@@ -1484,13 +1586,15 @@ impl Stage {
         };
         if let Some(moving) = state.moving.as_mut().filter(|_| pauses) {
             moving.playing = false;
-            self.outbox.send(Errand::Order(moving.to, Order::Pause));
+            let to = moving.to;
+            self.order(state.way(to).as_ref(), to, None, Order::Pause);
         }
     }
 
     fn pass(&self, state: &mut State, away: &Away, command: &Command) -> bool {
         let now = &away.there.state;
-        let send = |order| self.outbox.send(Errand::Order(away.there.id, order));
+        let way = state.way(away.there.id);
+        let send = |order| self.order(way.as_ref(), away.there.id, Some(now), order);
         let at = |uid: &str, rows: &[QueuedTrack]| {
             let mut rows = rows.iter().enumerate();
             rows.position(|(place, row)| occurrence(place, row) == uid)
@@ -1598,12 +1702,12 @@ impl Stage {
                     return true;
                 };
                 let row = upcoming.remove(place);
-                send(Order::Remove {
+                let order = Order::Remove {
                     place,
                     track: row.id.clone(),
                     uid: named(&row),
-                });
-                state.edit(now, upcoming);
+                };
+                self.edit_there(state, away, order, upcoming);
             }
             Command::Move(from, gap) => {
                 // songs that are not known yet are not in the list the app counts in
@@ -1616,20 +1720,19 @@ impl Stage {
                 let gap = gap.unwrap_or(now.upcoming.len());
                 let mut upcoming = now.upcoming.clone();
                 let row = upcoming.remove(from);
-                send(Order::Move {
+                let order = Order::Move {
                     from,
                     gap,
                     track: row.id.clone(),
                     uid: named(&row),
-                });
+                };
                 upcoming.insert(gap_target(from, gap, now.upcoming.len()), row);
-                state.edit(now, upcoming);
+                self.edit_there(state, away, order, upcoming);
             }
             Command::ClearUpcoming => {
-                send(Order::Clear);
                 // similar songs stay, as they do in the queue there
                 let rows = now.upcoming.iter().filter(|row| row.suggested);
-                state.edit(now, rows.cloned().collect());
+                self.edit_there(state, away, Order::Clear, rows.cloned().collect());
             }
             Command::Place {
                 slug,
@@ -1735,9 +1838,14 @@ impl Stage {
             preserve_queue: true,
             restart: true,
         };
-        let song = |id: &str| Some(account::song(slug, known.get(id)?));
-        let order = sonora::hand_over(&start, Some(login.clone()), None, song);
-        self.outbox.send(Errand::Order(away.there.id, order));
+        match state.way(away.there.id) {
+            Some(way) => way.start(start),
+            None => {
+                let song = |id: &str| Some(account::song(slug, known.get(id)?));
+                let order = sonora::hand_over(&start, Some(login.clone()), None, song);
+                self.outbox.send(Errand::Order(away.there.id, order));
+            }
+        }
         state.foresee(Shifting::Play, started(now, &asked));
         if let Some(foreseen) = &mut state.foreseen {
             foreseen.from = Some((login, slug.to_owned()));
@@ -1775,14 +1883,26 @@ impl Stage {
             QueuePlacement::Last => (Spot::Last, None, whole),
             QueuePlacement::Gap(gap) => (Spot::End, Some(gap), gap.min(upcoming.len())),
         };
-        self.outbox.send(Errand::Order(
-            away.there.id,
-            Order::Queue { songs, spot, gap },
-        ));
+        let way = state.way(away.there.id);
+        // the network of a service takes songs at the end alone
+        let place = match &way {
+            Some(way) if way.network.jumps() => by_hand,
+            Some(_) => upcoming.len(),
+            None => place,
+        };
         let rows = tracks.iter().filter_map(music::Track::provider_id);
-        let rows = rows.map(|id| QueuedTrack::new(id.to_owned(), spot != Spot::Last));
-        upcoming.splice(place..place, rows);
+        let rows: Vec<_> = rows
+            .map(|id| QueuedTrack::new(id.to_owned(), spot != Spot::Last))
+            .collect();
         self.accounts.remember(slug, tracks);
+        match way {
+            Some(way) => way.enqueue(&rows),
+            None => self.outbox.send(Errand::Order(
+                away.there.id,
+                Order::Queue { songs, spot, gap },
+            )),
+        }
+        upcoming.splice(place..place, rows);
         state.edit(&away.there.state, upcoming);
     }
 
@@ -1816,10 +1936,10 @@ impl State {
     /// Shows `asked` in place of what the device on the stage tells, until it tells of that. An edit leaves a
     /// song that was asked for before it on its way.
     fn foresee(&mut self, kind: Shifting, asked: Option<Snapshot>) {
-        let (Some((told, _)), Some(state)) = (&self.told, asked) else {
+        let (Some((told, _)), Some(state)) = (self.told(), asked) else {
             return;
         };
-        let reported = told.state.clone();
+        let (device, reported) = (told.id, told.state.clone());
         let before = self.foreseen.take().filter(Foreseen::holds);
         let pending = before.as_ref().filter(|asked| asked.shift.travels());
         let kind = match (kind, pending) {
@@ -1832,6 +1952,7 @@ impl State {
             _ => {}
         }
         self.foreseen = Some(Foreseen {
+            device,
             shift: Shift::new(
                 kind,
                 Arc::new(state),
@@ -1897,12 +2018,13 @@ impl Listener for Stage {
         if playback.track.is_some() {
             state.starting = None;
         }
-        let claims = plays && !state.held && !state.leaving && !state.apart;
+        let claims = plays && !state.held && !state.leaving;
         let over = playback.track.is_none() && playback.status == Status::Idle;
         let over = over && state.held && state.starting.is_none();
         if claims {
             self.claim(&mut state);
             self.pass_on(&state);
+            self.publish(&mut state);
         } else if over {
             // with nothing left to play here the app shows what was paused before it
             self.release(&mut state);

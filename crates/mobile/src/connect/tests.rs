@@ -50,7 +50,7 @@ fn config() -> PlaybackConfig {
 impl Rig {
     async fn new() -> Self {
         let (link, requests, reports) = Connect::new("sonora".into());
-        let network = Network::new();
+        let network = Network::new("spotify", unbounded_channel().0);
         network.attach(Arc::new(link));
         network.choose((&rehearsal::speaker()).into());
         let (player, events) = network.factory().unwrap().start(config());

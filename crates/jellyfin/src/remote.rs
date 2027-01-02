@@ -17,8 +17,10 @@ use music::connect::{
 };
 use reqwest::Method;
 use serde::Deserialize;
+use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
+use tokio_tungstenite::Connector;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
@@ -27,6 +29,8 @@ use crate::wire;
 
 /// How often the other sessions are read.
 const ROSTER_EVERY: Duration = Duration::from_secs(10);
+/// How long a session gets to do what it was asked before the sessions are read again.
+const ANSWERED: Duration = Duration::from_millis(1200);
 /// Sessions that have not been heard from for this long are left off the device list.
 const ACTIVE_WITHIN: u64 = 960;
 /// How long to wait before opening the WebSocket again after it closed.
@@ -77,6 +81,34 @@ struct Shared {
     sessions: Mutex<Vec<Session>>,
     /// The volume a remote mute took away, which an unmute gives back.
     muted_from: Mutex<Option<f32>>,
+    /// Has the sessions read again soon, since one of them was just asked for something.
+    asked: Notify,
+}
+
+impl Shared {
+    /// Notes that playback went from the session `from` to the one `to`, so a transfer that follows before the
+    /// sessions are read again stops the right one.
+    fn moved(&self, from: &str, to: &str) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let source = sessions.iter_mut().find(|session| session.id == from);
+        let Some((item, queue, state)) = source.map(|source| {
+            (
+                source.now_playing_item.take(),
+                std::mem::take(&mut source.now_playing_queue),
+                std::mem::take(&mut source.play_state),
+            )
+        }) else {
+            return;
+        };
+        if let Some(target) = sessions.iter_mut().find(|session| session.id == to) {
+            target.now_playing_item = item;
+            target.now_playing_queue = queue;
+            target.play_state = PlayState {
+                volume_level: target.play_state.volume_level,
+                ..state
+            };
+        }
+    }
 }
 
 struct Worker {
@@ -109,8 +141,14 @@ impl Worker {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = now;
             }
-            Request::Transfer(device) => self.transfer(&device).await?,
-            Request::Control(device, command) => control(&self.client, &device, command).await?,
+            Request::Transfer(device) => {
+                self.transfer(&device).await?;
+                self.shared.asked.notify_one();
+            }
+            Request::Control(device, command) => {
+                control(&self.client, &device, command).await?;
+                self.shared.asked.notify_one();
+            }
             Request::Jump { .. } => {}
             Request::Peek(_) => {
                 self.out.send(Event::Invite(None::<Invite>)).ok();
@@ -171,17 +209,17 @@ impl Worker {
 
     /// Moves playback to `device`. To this device it takes over what the other app plays and
     /// stops it there. To another app it hands over the queue and the place in the track, and
-    /// lets go of it here.
+    /// lets go of it here, or stops it in the app that had it.
     async fn transfer(&self, device: &str) -> Result<()> {
+        let playing = playing(
+            &self
+                .shared
+                .sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+        .map(|(session, state)| (session.id.clone(), state));
         if device == self.client.device_id() {
-            let playing = playing(
-                &self
-                    .shared
-                    .sessions
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner),
-            )
-            .map(|(session, state)| (session.id.clone(), state));
             let Some((session, state)) = playing else {
                 return Ok(());
             };
@@ -202,9 +240,15 @@ impl Worker {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let Some(now) = now else {
-            return Ok(());
+            let Some((session, state)) = playing.filter(|(session, _)| session != device) else {
+                return Ok(());
+            };
+            hand_to(&self.client, device, &state).await?;
+            self.shared.moved(&session, device);
+            let path = format!("/Sessions/{session}/Playing/Stop");
+            return self.client.request(Method::POST, &path, None).await;
         };
-        play_on(&self.client, device, &now, now.live_position()).await?;
+        hand_to(&self.client, device, &now).await?;
         self.out.send(Event::Command(Command::Released)).ok();
         Ok(())
     }
@@ -338,13 +382,15 @@ async fn socket(
     request.headers_mut().insert(
         reqwest::header::AUTHORIZATION,
         client
-            .header
+            .header()
             .parse()
             .context("cannot put the token in the socket request")?,
     );
-    let (mut socket, _) = tokio_tungstenite::connect_async(request)
-        .await
-        .context("cannot open the jellyfin socket")?;
+    let connector = tls::websocket().map(Connector::Rustls);
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
+            .await
+            .context("cannot open the jellyfin socket")?;
     log::info!("jellyfin: listening for remote control");
     let mut beat = tokio::time::interval(KEEP_ALIVE);
     beat.tick().await;
@@ -601,7 +647,10 @@ async fn poll(client: JellyfinClient, out: UnboundedSender<Event>, shared: Arc<S
             }
             Err(error) => log::info!("jellyfin: cannot read the other sessions: {error:#}"),
         }
-        tokio::time::sleep(ROSTER_EVERY).await;
+        tokio::select! {
+            () = tokio::time::sleep(ROSTER_EVERY) => {}
+            () = shared.asked.notified() => tokio::time::sleep(ANSWERED).await,
+        }
     }
 }
 
@@ -741,6 +790,18 @@ async fn play_on(
         .request(Method::POST, &path, None)
         .await
         .with_context(|| format!("cannot hand playback to the jellyfin session {session}"))
+}
+
+/// Moves playback to another session, where it stays paused when it was. A session takes songs only to play
+/// them, so it is paused right after.
+async fn hand_to(client: &JellyfinClient, session: &str, state: &Snapshot) -> Result<()> {
+    play_on(client, session, state, state.live_position()).await?;
+    if !state.playing
+        && let Err(error) = control(client, session, Command::Pause).await
+    {
+        log::warn!("jellyfin: a session that took over plays on: {error:#}");
+    }
+    Ok(())
 }
 
 /// What kind of device a Jellyfin app most likely runs on, from the app's name.

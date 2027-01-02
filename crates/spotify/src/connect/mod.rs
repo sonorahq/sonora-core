@@ -1488,7 +1488,11 @@ fn device_info(session: &Session, name: &str, observer: bool) -> DeviceInfo {
     if !observer {
         info.can_play = true;
         info.volume = u16::MAX as u32 / 2;
-        info.device_type = DeviceType::Computer as i32;
+        info.device_type = if cfg!(any(target_os = "android", target_os = "ios")) {
+            DeviceType::Smartphone as i32
+        } else {
+            DeviceType::Computer as i32
+        };
         info.device_software_version = agent::version().to_owned();
         info.spirc_version = SPIRC_VERSION.to_owned();
         capabilities = Capabilities {
@@ -2318,5 +2322,25 @@ mod tests {
             assert_eq!(rows.complete, !loading);
             assert_eq!(sequence_position(&rows, track(b), None), expected);
         }
+    }
+
+    #[test]
+    fn device_info_advertises_platform_device_type_for_publisher_and_observer() {
+        let worker = worker();
+        let observer = device_info(&worker.session, "Sonora", true);
+        assert_eq!(observer.device_type, DeviceType::Observer as i32);
+        assert!(!observer.can_play);
+        assert!(observer.capabilities.as_ref().unwrap().hidden);
+
+        let publisher = device_info(&worker.session, "Sonora (Phone)", false);
+        let expected_type = if cfg!(any(target_os = "android", target_os = "ios")) {
+            DeviceType::Smartphone as i32
+        } else {
+            DeviceType::Computer as i32
+        };
+        assert_eq!(publisher.device_type, expected_type);
+        assert_eq!(publisher.name, "Sonora (Phone)");
+        assert!(publisher.can_play);
+        assert!(!publisher.capabilities.as_ref().unwrap().hidden);
     }
 }

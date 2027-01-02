@@ -103,6 +103,15 @@ jobs:
           - target: aarch64-linux-android
             os: ubuntu-24.04
             clippy: cargo ndk --platform 26 -t arm64-v8a clippy
+          - target: armv7-linux-androideabi
+            os: ubuntu-24.04
+            clippy: cargo ndk --platform 26 -t armeabi-v7a clippy
+          - target: x86_64-linux-android
+            os: ubuntu-24.04
+            clippy: cargo ndk --platform 26 -t x86_64 clippy
+          - target: i686-linux-android
+            os: ubuntu-24.04
+            clippy: cargo ndk --platform 26 -t x86 clippy
           - target: aarch64-apple-ios
             os: macos-15-intel
             clippy: cargo clippy --target aarch64-apple-ios
@@ -119,7 +128,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: android ndk
-        if: matrix.target == 'aarch64-linux-android'
+        if: contains(matrix.target, 'android')
         uses: ./.github/actions/ndk
 
       - name: clippy

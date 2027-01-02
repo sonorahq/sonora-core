@@ -305,7 +305,7 @@ fn log_out(credentials: auth::Credentials) {
             client
                 .http
                 .post(format!("{}/Sessions/Logout", credentials.server))
-                .header(AUTHORIZATION, &client.header)
+                .header(AUTHORIZATION, client.header())
                 .send()
                 .await
         })

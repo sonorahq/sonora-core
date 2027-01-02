@@ -20,7 +20,7 @@ use music::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::connect::{self, Lineup, PlaybackDevice};
+use crate::connect::{self, Lineup, PlaybackDevice, SPOTIFY};
 use crate::guard::{attempt, caught};
 use crate::history::History;
 use crate::keeper::{Keeper, Kept, Left};
@@ -207,6 +207,8 @@ pub struct Queued {
     pub uid: String,
     pub track: Track,
     pub reason: QueuedAs,
+    /// Who queued it in a Jam, by name.
+    pub added_by: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, uniffi::Record)]
@@ -335,6 +337,15 @@ pub(crate) enum Command {
     Dressed(String, HashMap<String, music::Track>),
     /// What another device of the listener asks of the player here.
     Asked(account::Order),
+    /// Takes in that the people of the Jam changed, whose names the queue carries.
+    Credited,
+    /// Has the songs of the account `slug` that come next be `upcoming`, as another of its devices arranged them.
+    /// `read` is the number of the reading once the songs the phone does not know were asked for.
+    Rearrange {
+        slug: String,
+        upcoming: Vec<music::connect::QueuedTrack>,
+        read: Option<u64>,
+    },
     /// Fetches a song another device plays, so it starts at once when the listener goes on with it.
     Warm {
         slug: String,
@@ -653,7 +664,8 @@ pub(crate) fn start(
     runtime.spawn(deck.run(incoming));
     let follower = stage.clone();
     runtime.spawn(async move { follower.follow_accounts().await });
-    Handle {
+    let heard = accounts.heard();
+    let handle = Handle {
         commands,
         shown,
         starts: Arc::default(),
@@ -661,7 +673,16 @@ pub(crate) fn start(
         accounts,
         stock,
         stage,
+    };
+    if let Some(mut heard) = heard {
+        let hearer = handle.clone();
+        runtime.spawn(async move {
+            while let Some((slug, event)) = heard.recv().await {
+                hearer.hear(&slug, event);
+            }
+        });
     }
+    handle
 }
 
 /// A play as the history knows it.
@@ -1110,6 +1131,12 @@ impl Deck {
             Command::Dressed(slug, songs) => self.dress(&slug, &songs),
             // it was put in the player's own terms already
             Command::Asked(_) => {}
+            Command::Credited => self.told_revision = u64::MAX,
+            Command::Rearrange {
+                slug,
+                upcoming,
+                read,
+            } => self.rearrange(&slug, upcoming, read),
             Command::Warm { slug, id } => self.warm(&slug, &id),
             Command::PlayAny {
                 slug,
@@ -2049,6 +2076,13 @@ impl Deck {
         Some((self.owner(uid), next.id.clone()?))
     }
 
+    /// Who queued the song `uid` in the Jam that goes on, by name.
+    fn added_by(&self, uid: &str, track: &music::Track) -> Option<String> {
+        let person = track.meta.added_by.as_ref()?;
+        let jams = &self.accounts.jams;
+        (self.owner(uid) == SPOTIFY).then(|| jams.name_of(&person.id))?
+    }
+
     /// Takes in that the listener changed the queue. What is still being read for it would undo that.
     fn edited(&mut self) {
         self.reading += 1;
@@ -2856,6 +2890,7 @@ impl Deck {
                     uid: uid.to_owned(),
                     track: copiers.of(self.owner(uid)).track(track),
                     reason: reason(QueuePosition::Past(index)),
+                    added_by: self.added_by(uid, track),
                 })
                 .collect(),
             current: playback.track.clone(),
@@ -2868,6 +2903,7 @@ impl Deck {
                     uid: uid.to_owned(),
                     track: copiers.of(self.owner(uid)).track(track),
                     reason: reason(QueuePosition::Upcoming(index)),
+                    added_by: self.added_by(uid, track),
                 })
                 .collect(),
             source: self.order.context_origin().cloned(),

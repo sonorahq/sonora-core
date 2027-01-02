@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Writes the licences of every crate inside a phone app as JSON, for its Notices page.
 
-usage: scripts/notices TARGET OUTPUT
+usage: scripts/notices TARGET... OUTPUT
 
-It asks cargo which crates `mobile` links on the target and reads the licence files that
+It asks cargo which crates `mobile` links on any of the targets and reads the licence files that
 came with their sources. Crates under the very same text share one entry. A crate that offers a
 choice of licences is listed under one of them, and a crate that ships no text gets the common text
 of its licence with its authors.
@@ -86,9 +86,9 @@ def matches(licence, text):
     return mark is not None and mark in text.lower()
 
 
-def main(target, output):
+def main(targets, output):
     metadata = json.loads(subprocess.check_output(
-        ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target]))
+        ["cargo", "metadata", "--format-version", "1", "--locked", *(f"--filter-platform={target}" for target in targets)]))
     packages = linked(metadata)
     read = [(package, chosen(package["license"]), *files(package)) for package in packages]
     common, entries, bare = {}, {}, 0
@@ -128,6 +128,6 @@ def main(target, output):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        sys.exit("usage: scripts/notices TARGET OUTPUT")
-    main(*sys.argv[1:])
+    if len(sys.argv) < 3:
+        sys.exit("usage: scripts/notices TARGET... OUTPUT")
+    main(sys.argv[1:-1], sys.argv[-1])

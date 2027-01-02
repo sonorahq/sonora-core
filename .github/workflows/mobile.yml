@@ -23,7 +23,7 @@ jobs:
       matrix:
         include:
           - platform: android
-            target: aarch64-linux-android
+            target: aarch64-linux-android armv7-linux-androideabi x86_64-linux-android i686-linux-android
             os: ubuntu-24.04
           # Both only cross-compile, and Intel runners are free when the arm ones have a queue.
           - platform: ios
