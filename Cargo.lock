@@ -3989,7 +3989,7 @@ dependencies = [
 [[package]]
 name = "spotiffi"
 version = "0.1.0"
-source = "git+https://github.com/sonorahq/spotiffi?rev=67e71daa6eb039152e768b9268c1ee4ca89a47c2#67e71daa6eb039152e768b9268c1ee4ca89a47c2"
+source = "git+https://github.com/sonorahq/spotiffi?rev=7f74ad03eef8b739ce2a02d06a1a3b5abf180167#7f74ad03eef8b739ce2a02d06a1a3b5abf180167"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4006,6 +4006,7 @@ dependencies = [
  "ring",
  "roxmltree",
  "rustls",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "shannon",
