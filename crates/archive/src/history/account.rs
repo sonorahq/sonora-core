@@ -369,17 +369,13 @@ pub(super) fn note(
     Ok(())
 }
 
-/// Keeps a play from the account for good, also from one signed in to later. Does nothing while nobody
-/// is signed in.
+/// Keeps a play from the account for good, also from one signed in to later.
 pub(super) fn withhold(
     connection: &Connection,
     provider: &str,
     track_id: &str,
     played_at: i64,
 ) -> Result<()> {
-    if since(connection)?.is_none() {
-        return Ok(());
-    }
     connection
         .prepare_cached(
             "INSERT OR IGNORE INTO unshared_plays (provider, track_id, played_at) VALUES (?, ?, ?)",

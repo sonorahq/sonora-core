@@ -1337,8 +1337,11 @@ mod tests {
             let (sent, _) = exchange(&store, History::default());
             assert_eq!(told(&sent), ["waiting", "going on", "on"]);
 
-            // another sign-in hands over the log without them
+            // another sign-in hands over the log without them, nor what was played signed out
             store.leave().unwrap();
+            store.share(false);
+            play("signed out", 7 * HOUR);
+            store.share(true);
             store.join().unwrap();
             let (sent, _) = exchange(&store, History::default());
             assert_eq!(told(&sent), ["waiting", "going on", "on"]);
