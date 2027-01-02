@@ -75,6 +75,9 @@ enum Report {
     Ready {
         authorized: bool,
         version: String,
+        /// Whether the web view can open protected songs. MusicKit plays previews where it cannot.
+        #[serde(default)]
+        drm: bool,
     },
     Broken {
         message: String,
@@ -387,9 +390,10 @@ impl Bridge {
             Report::Ready {
                 authorized,
                 version,
+                drm,
             } => {
                 log::info!(
-                    "apple: the web player is ready, musickit {version}, signed in: {authorized}"
+                    "apple: the web player is ready, musickit {version}, signed in: {authorized}, drm: {drm}"
                 );
                 if !authorized {
                     state.page = Page::Refused;

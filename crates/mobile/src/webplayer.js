@@ -208,9 +208,17 @@
     );
   };
 
+  // Apple's page switches MusicKit to previews when the storefront of its address is not the account's.
+  // Every song here comes from the account's own storefront, so the page must not do that.
+  const playWhole = () => {
+    music.previewOnly = false;
+    Object.defineProperty(music, 'previewOnly', { configurable: true, get: () => false, set: () => {} });
+  };
+
   const settle = async () => {
     const started = Date.now();
     while (!(music = window.MusicKit?.getInstance?.())) await sleep(100);
+    playWhole();
     while (!music.isAuthorized && Date.now() - started < ACCOUNT) await sleep(100);
     // What follows what is the core's to say.
     music.autoplayEnabled = false;
@@ -224,7 +232,13 @@
     }
     listen();
     window.sonoraPlayer = player;
-    tell({ what: 'ready', authorized: music.isAuthorized, version: String(window.MusicKit.version ?? '') });
+    tell({
+      what: 'ready',
+      authorized: music.isAuthorized,
+      version: String(window.MusicKit.version ?? ''),
+      // Without it MusicKit plays previews.
+      drm: music.browserSupportsVideoDrm === true,
+    });
   };
 
   settle().catch(error => tell({ what: 'broken', message: String(error?.message ?? error) }));
