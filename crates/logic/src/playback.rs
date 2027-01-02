@@ -1,6 +1,10 @@
 //! The rules of playback that hold whatever engine plays: the clock between two reports, the
 //! volume's taper and mute, how far a key seeks and how long to wait out a throttled provider.
 
+mod fade;
+
+pub use fade::{Fade, FadeRamp};
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
