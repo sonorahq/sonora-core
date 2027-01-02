@@ -335,6 +335,13 @@ pub(crate) enum Command {
     Dressed(String, HashMap<String, music::Track>),
     /// What another device of the listener asks of the player here.
     Asked(account::Order),
+    /// Has the songs of the account `slug` that come next be `upcoming`, as another of its devices arranged them.
+    /// `read` is the number of the reading once the songs the phone does not know were asked for.
+    Rearrange {
+        slug: String,
+        upcoming: Vec<music::connect::QueuedTrack>,
+        read: Option<u64>,
+    },
     /// Fetches a song another device plays, so it starts at once when the listener goes on with it.
     Warm {
         slug: String,
@@ -653,7 +660,8 @@ pub(crate) fn start(
     runtime.spawn(deck.run(incoming));
     let follower = stage.clone();
     runtime.spawn(async move { follower.follow_accounts().await });
-    Handle {
+    let heard = accounts.heard();
+    let handle = Handle {
         commands,
         shown,
         starts: Arc::default(),
@@ -661,7 +669,16 @@ pub(crate) fn start(
         accounts,
         stock,
         stage,
+    };
+    if let Some(mut heard) = heard {
+        let hearer = handle.clone();
+        runtime.spawn(async move {
+            while let Some((slug, event)) = heard.recv().await {
+                hearer.hear(&slug, event);
+            }
+        });
     }
+    handle
 }
 
 /// A play as the history knows it.
@@ -1110,6 +1127,11 @@ impl Deck {
             Command::Dressed(slug, songs) => self.dress(&slug, &songs),
             // it was put in the player's own terms already
             Command::Asked(_) => {}
+            Command::Rearrange {
+                slug,
+                upcoming,
+                read,
+            } => self.rearrange(&slug, upcoming, read),
             Command::Warm { slug, id } => self.warm(&slug, &id),
             Command::PlayAny {
                 slug,

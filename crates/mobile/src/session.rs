@@ -14,10 +14,10 @@ use music::{
     SignIn, SignInFailure, SignInProblem, TrackId,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, watch};
 
-use crate::connect::{self, Network};
+use crate::connect::{self, Heard, Network};
 use crate::history::{self, History};
 use crate::models::{AccountCard, Copier, Kept};
 use crate::player::Command;
@@ -304,6 +304,9 @@ pub(crate) struct Accounts {
     offline: Mutex<HashMap<String, Arc<dyn PlaybackFactory>>>,
     /// The devices of the accounts that may have to play on one.
     networks: Mutex<HashMap<String, Arc<Network>>>,
+    /// Where those networks tell what happens on them, and what the player reads that from once it runs.
+    outlet: UnboundedSender<Heard>,
+    heard: Mutex<Option<UnboundedReceiver<Heard>>>,
     /// Counts every time an account came, went or got a new session.
     changes: watch::Sender<u64>,
     /// Looks lyrics up with the session the Spotify account is signed in with.
@@ -365,6 +368,7 @@ impl Accounts {
         spotify_lyrics: Arc<dyn LyricsProvider>,
         folder: Option<fn(&str) -> PathBuf>,
     ) -> Self {
+        let (outlet, heard) = unbounded_channel();
         Self {
             providers: Mutex::new(providers),
             settings: Arc::new(settings),
@@ -377,6 +381,8 @@ impl Accounts {
             keys: Mutex::default(),
             offline: Mutex::default(),
             networks: Mutex::default(),
+            outlet,
+            heard: Mutex::new(Some(heard)),
             changes: watch::Sender::new(0),
             spotify_lyrics,
             attempts: Mutex::default(),
@@ -580,19 +586,35 @@ impl Accounts {
         if !connect::turns_to_devices(slug) {
             return None;
         }
-        let session = self.signed(slug).ok()?.api.connect();
+        self.devices(slug)
+    }
+
+    /// The other devices of the account `slug`, for a service that has any. It has to be called inside the
+    /// runtime.
+    pub fn devices(&self, slug: &str) -> Option<Arc<Network>> {
+        let signed = self.signed(slug).ok()?;
+        let session = match connect::has_devices(music::credentials::kind(slug)) {
+            true => signed.api.connect(),
+            false => None,
+        };
         #[cfg(debug_assertions)]
         let session = connect::rehearsal::slug()
+            .filter(|rehearsed| *rehearsed == slug)
             .map(|_| connect::rehearsal::link())
             .or(session);
         let mut networks = held(&self.networks);
         if let Some(session) = session {
             networks
                 .entry(slug.to_owned())
-                .or_insert_with(Network::new)
+                .or_insert_with(|| Network::new(slug, self.outlet.clone()))
                 .attach(session);
         }
         networks.get(slug).cloned()
+    }
+
+    /// What the networks of the accounts tell while the phone is one of their devices. Taken once by the player.
+    pub fn heard(&self) -> Option<UnboundedReceiver<Heard>> {
+        held(&self.heard).take()
     }
 
     /// Gives the account `slug` the devices behind `link`, whatever its session says.
@@ -600,7 +622,7 @@ impl Accounts {
     pub fn connect(&self, slug: &str, link: Arc<music::connect::Connect>) {
         held(&self.networks)
             .entry(slug.to_owned())
-            .or_insert_with(Network::new)
+            .or_insert_with(|| Network::new(slug, self.outlet.clone()))
             .attach(link);
     }
 

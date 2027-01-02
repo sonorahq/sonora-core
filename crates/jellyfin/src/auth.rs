@@ -36,7 +36,8 @@ pub fn device_id() -> String {
 
 /// The name this machine goes by on the server's devices page.
 pub fn device_name() -> String {
-    let name = gethostname::gethostname().to_string_lossy().into_owned();
+    let host = || gethostname::gethostname().to_string_lossy().into_owned();
+    let name = agent::machine().unwrap_or_else(host);
     match name.trim().is_empty() {
         true => CLIENT.to_owned(),
         false => name,

@@ -103,8 +103,9 @@ pub use session::{
     SignInRequest, WebSignIn,
 };
 pub use settings::{
-    EqualizerPreset, EqualizerSound, LyricsSource, Preferences, SessionServer, StreamAsk,
-    StreamChoice, StreamFormat, StreamLevel, StreamNetwork, StreamOffer,
+    EqualizerPreset, EqualizerSound, LyricsSource, Preferences, SessionServer,
+    SpotifyConnectPreferences, StreamAsk, StreamChoice, StreamFormat, StreamLevel, StreamNetwork,
+    StreamOffer,
 };
 pub use song::{
     CreditGroup, CreditedPerson, DescriptionPart, KeptSong, Person, SongArtist, SongAudience,
@@ -407,6 +408,10 @@ impl Sonora {
         following.take_hands(sonora_account::Hands {
             metered: Box::new(move || link.link().metered),
             player: player.clone(),
+        });
+        let attending = following.clone();
+        runtime.spawn(async move {
+            guard::lasting("the device networks", || attending.attend()).await;
         });
         log::info!(
             "core: started with {} providers",

@@ -181,6 +181,68 @@ impl Deck {
         (self.teller)(now);
     }
 
+    /// Has the songs of the account `slug` that come next be `upcoming`, while the current one plays on. Songs
+    /// the phone does not know are read first, and whatever changes the queue meanwhile overrides it.
+    pub(super) fn rearrange(&mut self, slug: &str, upcoming: Vec<QueuedTrack>, read: Option<u64>) {
+        let late = read.is_some_and(|number| number != self.reading);
+        if late || self.playing_slug().as_deref() != Some(slug) {
+            return;
+        }
+        let ids: Vec<_> = upcoming.iter().map(|row| row.id.clone()).collect();
+        let known = self.accounts.pooled(slug, &ids).into_iter();
+        let known: HashMap<_, _> = known
+            .filter_map(|track| Some((track.provider_id()?.to_owned(), track)))
+            .collect();
+        if read.is_none() && ids.iter().any(|id| !known.contains_key(id)) {
+            let (accounts, commands) = (self.accounts.clone(), self.commands.clone());
+            self.reading += 1;
+            let (slug, number) = (slug.to_owned(), self.reading);
+            tokio::spawn(async move {
+                let missing: Vec<_> = (ids.into_iter())
+                    .filter(|id| !known.contains_key(id))
+                    .collect();
+                let songs = caught(async {
+                    let signed = timeout(OPEN_PATIENCE, accounts.arrived(&slug)).await??;
+                    signed.api.tracks_by_id(&missing).await
+                });
+                match songs.await {
+                    Ok(songs) => accounts.remember(&slug, songs.into_values().collect()),
+                    Err(error) => log::warn!("connect: cannot read a queue: {error:#}"),
+                }
+                let command = Command::Rearrange {
+                    slug,
+                    upcoming,
+                    read: Some(number),
+                };
+                commands.send(command).ok();
+            });
+            return;
+        }
+        let next = (upcoming.into_iter())
+            .filter_map(|row| Some((known.get(&row.id)?.clone(), row)))
+            .collect();
+        let owners = self.order.past_uids().chain(self.order.upcoming_uids());
+        let owned: HashSet<_> = owners
+            .filter(|uid| self.owner(uid) == slug)
+            .map(str::to_owned)
+            .collect();
+        let past = self.order.past().cloned();
+        let past = past.filter(|track| track.provider_id().is_some());
+        let past = past.zip(self.order.connect_previous());
+        let past: Vec<_> = past.filter(|(_, row)| owned.contains(&row.uid)).collect();
+        let shown = past.len().saturating_sub(RECENT_QUEUE_LIMIT);
+        let past = past.into_iter().skip(shown).collect();
+        let current = self.order.connect_current();
+        // what the network was not told of stays behind the songs it knows
+        let reach = Window::Reported {
+            past: RECENT_QUEUE_LIMIT,
+            upcoming: UPCOMING_QUEUE_LIMIT,
+        };
+        let told = |uid: &str| owned.contains(uid);
+        self.order.replace_told(past, current, next, reach, told);
+        self.edited();
+    }
+
     fn note_line(&self, line: Option<Line>) {
         let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
         shown.line = line;

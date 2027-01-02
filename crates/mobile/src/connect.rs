@@ -15,8 +15,8 @@ use std::time::{Duration, SystemTime};
 use anyhow::Result;
 use async_trait::async_trait;
 use music::connect::{
-    Command as Order, Connect, Device, DeviceKind, Event, Mode, QueuedTrack, Repeat, Request,
-    Roster, Shuffle, Snapshot, Start, UPCOMING_QUEUE_LIMIT,
+    Command as Order, Connect, Device, DeviceKind, Event, Mode, Naming, QueuedTrack, Repeat,
+    Request, Roster, Shuffle, Snapshot, Start, UPCOMING_QUEUE_LIMIT,
 };
 use music::{
     PlaybackConfig, PlaybackEvent, PlaybackEvents, PlaybackFactory, Player, TrackId, Tuning,
@@ -34,6 +34,8 @@ pub(crate) mod rehearsal;
 
 /// The service that denies some accounts every key to its songs, on a paid plan or not.
 const SPOTIFY: &str = "spotify";
+/// The services whose own device network the phone joins.
+const NETWORKED: [&str; 2] = [SPOTIFY, "jellyfin"];
 /// How long a device may take to play what it was asked before it counts as gone.
 const PATIENCE: Duration = Duration::from_secs(12);
 /// How long a device may go on reporting what it did before it was told otherwise.
@@ -98,6 +100,14 @@ impl From<&Device> for PlaybackDevice {
 pub trait DeviceWatcher: Send + Sync {
     fn devices(&self, devices: Vec<PlaybackDevice>);
 }
+
+/// Whether the accounts of the service of this `kind` have other devices to share playback with.
+pub(crate) fn has_devices(kind: &str) -> bool {
+    NETWORKED.contains(&kind)
+}
+
+/// What the network of an account told, with the slug of that account.
+pub(crate) type Heard = (String, Event);
 
 /// Whether `slug` is an account that may be denied its keys and has devices to turn to.
 pub(crate) fn turns_to_devices(slug: &str) -> bool {
@@ -208,13 +218,21 @@ struct Now {
 }
 
 struct State {
+    /// The account whose devices these are, and where the phone's player hears of them.
+    slug: String,
+    outlet: UnboundedSender<Heard>,
     link: Option<Arc<Connect>>,
+    /// Counts the sessions of the account, since each one starts out knowing nothing of the phone.
+    line: u64,
     runtime: Option<tokio::runtime::Handle>,
     roster: Roster,
     watcher: Option<Arc<dyn DeviceWatcher>>,
     /// How many wait for the Spotify app to turn up.
     waiting: u32,
-    following: bool,
+    /// Whether the phone is one of the devices itself, unless the account plays on another one in its place.
+    joined: bool,
+    naming: Naming,
+    mode: Mode,
     /// The device that plays the account, and what makes the engine for it.
     chosen: Option<(PlaybackDevice, Arc<dyn PlaybackFactory>)>,
     /// Counts engines, so one that was replaced cannot reach the device any more.
@@ -254,15 +272,21 @@ pub(crate) struct Network {
 }
 
 impl Network {
-    pub fn new() -> Arc<Self> {
+    /// The network of the account `slug`. While the phone is one of its devices it tells `outlet` everything.
+    pub fn new(slug: &str, outlet: UnboundedSender<Heard>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State {
+                slug: slug.to_owned(),
+                outlet,
                 link: None,
+                line: 0,
                 runtime: None,
                 roster: Roster::default(),
                 watcher: None,
                 waiting: 0,
-                following: false,
+                joined: false,
+                naming: Naming::default(),
+                mode: Mode::Off,
                 chosen: None,
                 engines: 0,
                 events: None,
@@ -301,12 +325,59 @@ impl Network {
             return;
         }
         state.runtime = tokio::runtime::Handle::try_current().ok();
-        state.following = false;
+        state.mode = Mode::Off;
         if let (Some(events), Some(runtime)) = (link.events(), &state.runtime) {
             runtime.spawn(listen(Arc::downgrade(self), Arc::downgrade(&link), events));
         }
         state.link = Some(link);
+        state.line += 1;
         state.follow();
+    }
+
+    /// Has the phone join the devices of the account under the name `naming`, or leave them. Answers whether
+    /// it is one of them now.
+    pub fn join(&self, joined: bool, naming: Naming) -> bool {
+        let mut state = self.held();
+        state.joined = joined;
+        if state.naming != naming {
+            state.naming = naming;
+            if state.mode == Mode::Publish {
+                state.rename();
+            }
+        }
+        state.follow();
+        state.mode == Mode::Publish
+    }
+
+    /// The number of the connection in use. Another one has yet to hear what the phone plays.
+    pub fn line(&self) -> u64 {
+        self.held().line
+    }
+
+    /// Whether the phone is one of the devices right now.
+    pub fn is_member(&self) -> bool {
+        self.held().mode == Mode::Publish
+    }
+
+    /// Asks something of the network while the phone is one of its devices.
+    pub fn send(&self, request: Request) {
+        let state = self.held();
+        if let Some(link) = state.link.as_ref().filter(|_| state.mode == Mode::Publish) {
+            link.send(request);
+        }
+    }
+
+    /// What the network calls this phone.
+    pub fn device(&self) -> Option<String> {
+        Some(self.held().link.as_ref()?.device().to_owned())
+    }
+
+    /// Whether a song further on in the queue of a device can be played there by its place.
+    pub fn jumps(&self) -> bool {
+        self.held()
+            .link
+            .as_ref()
+            .is_some_and(|link| link.queue_jump())
     }
 
     /// What starts the engine of the chosen device, or nothing while Sonora plays by itself.
@@ -336,7 +407,8 @@ impl Network {
     /// Forgets the device, for an account that signs out. An engine that still runs stops by itself.
     pub fn retire(&self) {
         let mut state = self.held();
-        (state.chosen, state.watcher) = (None, None);
+        (state.chosen, state.watcher, state.joined) = (None, None, false);
+        state.follow();
     }
 
     /// The device that stopped answering, once after it did.
@@ -422,6 +494,9 @@ impl Network {
         };
         let news = devices(&roster);
         let changed = news != devices(&state.roster);
+        if state.mode == Mode::Publish {
+            state.pass(Event::Roster(roster.clone()));
+        }
         state.roster = roster;
         if state.observe() == Seen::Ended {
             self.trail(&state);
@@ -480,8 +555,14 @@ async fn listen(network: Weak<Network>, link: Weak<Connect>, mut events: Unbound
         if !own {
             return;
         }
-        if let Event::Roster(roster) = event {
-            network.take(roster);
+        match event {
+            Event::Roster(roster) => network.take(roster),
+            event => {
+                let state = network.held();
+                if state.mode == Mode::Publish {
+                    state.pass(event);
+                }
+            }
         }
     }
 }
@@ -514,20 +595,38 @@ impl State {
             .filter(|device| device.kind == DeviceKind::Phone)
     }
 
-    /// Follows the account's devices for as long as somebody needs them, without being one.
-    fn follow(&mut self) {
-        let wanted = self.watcher.is_some() || self.waiting > 0 || self.chosen.is_some();
-        if wanted == self.following {
-            return;
+    /// Hands `event` to the phone's player.
+    fn pass(&self, event: Event) {
+        self.outlet.send((self.slug.clone(), event)).ok();
+    }
+
+    fn rename(&self) {
+        if let Some(link) = &self.link {
+            link.send(Request::Rename(self.naming.clone()));
         }
-        let Some(link) = &self.link else { return };
-        self.following = wanted;
-        link.send(Request::Mode(if wanted {
-            Mode::Observe
-        } else {
-            Mode::Off
-        }));
-        if !wanted {
+    }
+
+    /// Follows the account's devices for as long as somebody needs them. The phone is not one of them while
+    /// the account plays on another one in its place.
+    fn follow(&mut self) {
+        let mode = match () {
+            () if self.chosen.is_some() => Mode::Observe,
+            () if self.joined => Mode::Publish,
+            () if self.watcher.is_some() || self.waiting > 0 => Mode::Observe,
+            () => Mode::Off,
+        };
+        let Some(link) = self.link.as_ref().filter(|_| mode != self.mode) else {
+            return;
+        };
+        if mode == Mode::Publish {
+            self.rename();
+        }
+        link.send(Request::Mode(mode));
+        let left = std::mem::replace(&mut self.mode, mode) == Mode::Publish;
+        if left && self.joined {
+            self.pass(Event::Roster(Roster::default()));
+        }
+        if mode == Mode::Off {
             self.roster = Roster::default();
         }
     }
