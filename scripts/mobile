@@ -29,8 +29,10 @@ android)
 	: "${ANDROID_NDK_HOME:?set ANDROID_NDK_HOME to the NDK folder}"
 	triple=aarch64-linux-android
 	language=kotlin
+	# Some phones with a 64-bit chip, such as the Galaxy A13, run a 32-bit Android. Chromebooks, Waydroid and
+	# emulators are x86.
 	# shellcheck disable=SC2086
-	cargo ndk --platform 26 -t arm64-v8a -o "$out/jniLibs" build --locked $flags -p mobile
+	cargo ndk --platform 26 -t arm64-v8a -t armeabi-v7a -t x86_64 -t x86 -o "$out/jniLibs" build --locked $flags -p mobile
 	library=$target/$triple/$profile/libsonora_core.so
 	;;
 ios | ios-sim)
