@@ -470,7 +470,12 @@ impl Stage {
             self.arrived(state, *id, there.state.playing);
         }
         self.make_way(state, source.clone(), play, false);
-        let word = there.map(|(id, there)| {
+        let word = there.map(|(id, mut there)| {
+            // some speakers keep telling the length of the song they played before
+            let song = current_id(&there.state).and_then(|song| self.track(slug, song));
+            if let Some(song) = song.filter(|song| !song.duration.is_zero()) {
+                Arc::make_mut(&mut there.state).duration = song.duration;
+            }
             let volume = sonora::percent(there.device.volume);
             let there = There {
                 id,

@@ -20,6 +20,7 @@ use serde::Deserialize;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
+use tokio_tungstenite::Connector;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
@@ -358,9 +359,11 @@ async fn socket(
             .parse()
             .context("cannot put the token in the socket request")?,
     );
-    let (mut socket, _) = tokio_tungstenite::connect_async(request)
-        .await
-        .context("cannot open the jellyfin socket")?;
+    let connector = tls::websocket().map(Connector::Rustls);
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
+            .await
+            .context("cannot open the jellyfin socket")?;
     log::info!("jellyfin: listening for remote control");
     let mut beat = tokio::time::interval(KEEP_ALIVE);
     beat.tick().await;
