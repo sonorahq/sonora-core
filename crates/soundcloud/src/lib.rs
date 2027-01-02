@@ -206,7 +206,7 @@ impl MusicProvider for SoundCloudProvider {
             proof: auth::PROOF,
             // DataDome scores the window against its engine and the api calls against the window,
             // so all three have to name one browser.
-            agent: Some(auth::window()),
+            agent: Some(auth::agent()),
             style: Some(SIGN_IN_STYLE),
         })
     }

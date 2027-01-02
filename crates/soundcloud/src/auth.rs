@@ -45,29 +45,22 @@ pub(crate) const DATADOME_RENEWED: HeaderName = HeaderName::from_static("x-set-c
 /// changes its bundle and the scrape below stops finding it.
 pub const CLIENT_ID_ENV: &str = "SONORA_SOUNDCLOUD_CLIENT_ID";
 
-/// What Safari 17.5 says about itself on this system. A Mac names its own platform, since the page
-/// reads it back off the engine, and an iPhone names a Mac as well.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+/// What Safari says about itself on this system. A Mac names its own platform, since the page reads
+/// it back off the engine. An iPhone says what its WebKit says for a desktop site, since SoundCloud's
+/// mobile site signs in under a `client_id` of its own, not the one the api calls and renewals here
+/// belong to.
+#[cfg(target_os = "macos")]
 const SAFARI: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15";
+#[cfg(target_os = "ios")]
+const SAFARI: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 const SAFARI: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15";
 
-/// The browser the api calls and the check window present, so DataDome sees one behind both. It is
-/// the engine the app named, or Safari where the windows run on WebKit and the app names none.
+/// The browser the sign-in window, the check window and the api calls all present, since DataDome
+/// blocked likes on an iPhone while its calls named another Safari than its sign-in. It is the
+/// engine the app named, or Safari where the windows run on WebKit and the app names none.
 pub(crate) fn agent() -> &'static str {
     agent::browser().unwrap_or(SAFARI)
-}
-
-/// What the sign-in window presents. An iPhone says what its WebKit says for a desktop site.
-/// SoundCloud's mobile site signs in under a `client_id` of its own, not the one the api calls and
-/// renewals here belong to.
-#[cfg(target_os = "ios")]
-pub(crate) fn window() -> &'static str {
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
-}
-#[cfg(not(target_os = "ios"))]
-pub(crate) fn window() -> &'static str {
-    agent()
 }
 
 /// The `Accept-Language` a browser on this system sends: its locale, then English.
