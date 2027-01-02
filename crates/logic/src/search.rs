@@ -559,9 +559,17 @@ fn songs(
     query: &Query,
     folded: &mut Folded,
 ) -> Vec<Scored> {
+    // The library's copy of a song the provider found stands in for it, at the place it was given.
+    let found: HashMap<&TrackId, u32> = sources(&[], catalog)
+        .filter_map(|(track, rank)| track.id.as_ref().zip(rank))
+        .filter(|(id, _)| kept(id))
+        .collect();
+
     let mut scored = Vec::new();
     for (track, rank) in sources(library, catalog) {
-        if rank.is_some() && track.id.as_ref().is_some_and(kept) {
+        let id = track.id.as_ref();
+        let answered = rank.or_else(|| found.get(id?).copied());
+        if rank.is_some() && id.is_some_and(|id| found.contains_key(id)) {
             continue;
         }
 
@@ -570,7 +578,7 @@ fn songs(
             (ARTIST, &*track.artists),
             (ALBUM, &*track.album),
         ];
-        let Some(score) = favored(fit(&fields, query, folded), rank).max(rank) else {
+        let Some(score) = favored(fit(&fields, query, folded), rank).max(answered) else {
             continue;
         };
 
@@ -1231,6 +1239,23 @@ mod tests {
         let library = [saved.clone()];
         let hits = rank(&library, &[], &[saved], "queen");
         assert_eq!(titles(&hits), ["Bohemian Rhapsody"]);
+    }
+
+    #[test]
+    fn a_saved_song_only_the_catalog_matches_keeps_its_place() {
+        let catalog = [
+            track("夜に駆ける", "YOASOBI", "THE BOOK"),
+            track("夜に駆ける", "Lisa Halim", "Covers"),
+        ];
+        let hits = rank(&catalog[..1], &[], &catalog, "yoru ni kakeru");
+        let artists: Vec<&str> = hits
+            .iter()
+            .filter_map(|hit| match hit {
+                Hit::Song(track) => Some(&*track.artists),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(artists, ["YOASOBI", "Lisa Halim"]);
     }
 
     #[test]
