@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
-use music::features::{PlaylistFolders, SongArrival};
+use music::features::{Dislikes, PlaylistFolders, SongArrival};
 use music::{Album, Arrival, ItemId, Page, Pages, Playlist, SavedArtist, Shape, Track, TrackId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -1736,6 +1736,44 @@ impl Sonora {
             }
             if let Some(track) = unliked {
                 following.unloved(&track, &library);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Rates a track down, or takes the dislike back, on a provider with `Dislikes`. A dislike
+    /// takes the track out of the favorites when it was one.
+    pub async fn set_track_disliked(
+        &self,
+        provider: String,
+        id: String,
+        disliked: bool,
+    ) -> Result<(), CoreError> {
+        let (accounts, library, signed) = self.reader(&provider).await?;
+        let (downloads, following) = (self.downloads.clone(), self.following.clone());
+        let dislikes = signed.features.get::<dyn Dislikes>();
+        self.run(async move {
+            let Some(dislikes) = dislikes else {
+                anyhow::bail!("the service takes no dislikes");
+            };
+            dislikes.set_track_disliked(&id, disliked).await?;
+            if disliked {
+                downloads.touched(&provider);
+                let track_id = TrackId::from(id.as_str());
+                let unliked = library.favorite_song(&provider, &track_id).or_else(|| {
+                    accounts
+                        .pooled(&provider, std::slice::from_ref(&id))
+                        .pop()
+                        .map(|track| Track {
+                            added_at: Some(now()),
+                            ..track
+                        })
+                });
+                library.like(&provider, &signed, &track_id, None);
+                if let Some(track) = unliked {
+                    following.unloved(&track, &library);
+                }
             }
             Ok(())
         })

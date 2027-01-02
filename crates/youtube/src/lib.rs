@@ -32,9 +32,9 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use music::features::{
-    AccountFollows, AiMarks, ArtistBios, CollectionRadio, Comments, Downloads, Keeps, NewReleases,
-    PlaylistCovers, PlaylistOrder, PlaylistVisibility, Profiles, PublicService, Qualities, Radio,
-    ServiceIds, SkipSegments, SongPages,
+    AccountFollows, AiMarks, ArtistBios, CollectionRadio, Comments, Dislikes, Downloads, Keeps,
+    NewReleases, PlaylistCovers, PlaylistOrder, PlaylistVisibility, Profiles, PublicService,
+    Qualities, Radio, ServiceIds, SkipSegments, SongPages,
 };
 use music::{
     AccountChoices, AccountKind, Features, Identity, InputSource, MusicProvider, PlaybackFactory,
@@ -209,7 +209,8 @@ impl YouTubeProvider {
                 .with::<dyn PlaylistCovers>(client.clone())
                 .with::<dyn PlaylistOrder>(client.clone())
                 .with::<dyn NewReleases>(client.clone())
-                .with::<dyn AccountFollows>(client.clone()),
+                .with::<dyn AccountFollows>(client.clone())
+                .with::<dyn Dislikes>(client.clone()),
             api: client,
         }
     }
