@@ -8,7 +8,8 @@ use anyhow::{Context as _, Result};
 use logic::queue::QueuePlacement;
 use logic::station::Station;
 use music::features::{
-    AccountFollows, EditableLibrary, PlaylistCovers, PlaylistOrder, PlaylistVisibility, Radio,
+    AccountFollows, Dislikes, EditableLibrary, PlaylistCovers, PlaylistOrder, PlaylistVisibility,
+    Radio,
 };
 use music::{Features, ItemId, MediaKind, MusicApi, RadioSeed, TrackId};
 
@@ -32,6 +33,8 @@ pub struct Abilities {
     pub playlist_visibility: bool,
     /// Whether other accounts can be followed.
     pub follows: bool,
+    /// Whether tracks can be disliked, which teaches the provider's recommendations what not to play.
+    pub dislikes: bool,
 }
 
 /// Where songs go in the queue.
@@ -88,6 +91,7 @@ fn abilities(signed: &Signed) -> Abilities {
         playlist_order: member && has.has::<dyn PlaylistOrder>(),
         playlist_visibility: member && has.has::<dyn PlaylistVisibility>(),
         follows: member && has.has::<dyn AccountFollows>(),
+        dislikes: member && has.has::<dyn Dislikes>(),
     }
 }
 
