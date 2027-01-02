@@ -295,6 +295,13 @@ impl Curve {
         Ok(Self { preamp, filters })
     }
 
+    /// The graphic equalizer's ten bands with a manual preamp clamped into range.
+    pub fn bands_with_preamp(gains: &[f64], preamp_db: f64) -> Self {
+        let mut curve = Self::bands(gains);
+        curve.preamp = Preamp::Manual(preamp_db.clamp(*PREAMP_RANGE.start(), *PREAMP_RANGE.end()));
+        curve
+    }
+
     /// The graphic equalizer's curve: one octave wide peak per band at `gains` decibels, lowest
     /// band first, with the preamp automatic. Gains beyond the ten bands are dropped, missing
     /// ones are flat, and each is clamped into range.

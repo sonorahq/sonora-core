@@ -36,6 +36,8 @@ use sound::spectrum::Spectrum;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
+pub use sound::capture::{CaptureHandle, CaptureRead};
+
 /// How often a download reports how far it has got.
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 /// How many frames the decoder hands over at a time. Small enough that a skip is heard at once,
@@ -240,7 +242,16 @@ pub fn start<F: Fetch>(
     let offline = fetch.plays_offline();
     let spawned = std::thread::Builder::new()
         .name(format!("{name}-playback"))
-        .spawn(move || run(Arc::new(fetch), config, command_rx, events, engine_spectrum));
+        .spawn(move || {
+            run(
+                Arc::new(fetch),
+                config,
+                command_rx,
+                events,
+                engine_spectrum,
+                None,
+            )
+        });
     if let Err(error) = spawned {
         log::error!("playback: cannot spawn the {name} engine thread: {error}");
     }
@@ -255,6 +266,60 @@ pub fn start<F: Fetch>(
     )
 }
 
+/// Starts a device-free capture engine for `fetch`: the whole playback engine — fetch, decoder,
+/// resampling, loudness normalisation, equalizer, gapless joins, seeking and `PlaybackEvent`
+/// positions — but with a pull-driven capture output instead of cpal, so no audio device is
+/// opened or acquired. The pair plus [`CaptureHandle`] is what a headless server uses.
+///
+/// The third value yields interleaved `f32` samples at the fixed 48 kHz stereo format through
+/// [`CaptureHandle::read`] (blocking pull) or [`CaptureHandle::read_async`] (async pull for a
+/// tokio handler). Pressing `pause` or `stop` on the player (or pausing the track) stops the
+/// sample flow: [`CaptureHandle::read`] returns [`CaptureRead::Paused`] without yielding any
+/// queued audio, [`CaptureHandle::read_async`] waits for the next resume, and positions stop
+/// moving until `play`. `PlaybackEvent` values still report `Paused`, `Playing`, `Seeked`, `Ended`
+/// and `Unavailable`; `CaptureRead::Ended` only means the capture itself is over (the engine was
+/// dropped or never started). Dropping the handle is safe and leaves the engine's thread able to
+/// process commands and exit normally.
+pub fn start_capture<F: Fetch>(
+    fetch: F,
+    config: PlaybackConfig,
+) -> (Box<dyn Player>, Box<dyn PlaybackEvents>, CaptureHandle) {
+    let (commands, command_rx) = unbounded_channel();
+    let (events, event_rx) = unbounded_channel();
+    let spectrum = Spectrum::new();
+    let engine_spectrum = spectrum.clone();
+    let name = fetch.name();
+    let shelf = fetch.shelf().cloned();
+    let offline = fetch.plays_offline();
+    let (setup, ready) = channel();
+    let spawned = std::thread::Builder::new()
+        .name(format!("{name}-playback"))
+        .spawn(move || {
+            run(
+                Arc::new(fetch),
+                config,
+                command_rx,
+                events,
+                engine_spectrum,
+                Some(setup),
+            )
+        });
+    if let Err(error) = spawned {
+        log::error!("playback: cannot spawn the {name} engine thread: {error}");
+    }
+    let capture = ready.recv().unwrap_or_else(|_| CaptureHandle::closed());
+    (
+        Box::new(Handle {
+            commands,
+            spectrum,
+            shelf,
+            offline,
+        }),
+        Box::new(Events(event_rx)),
+        capture,
+    )
+}
+
 /// The factory [`factory`] returns. The marker names the fetch type the builder makes.
 struct Built<B, F>(B, PhantomData<fn() -> F>);
 
@@ -265,6 +330,29 @@ where
 {
     fn start(&self, config: PlaybackConfig) -> (Box<dyn Player>, Box<dyn PlaybackEvents>) {
         start((self.0)(&config), config)
+    }
+
+    fn start_capture(&self, config: PlaybackConfig) -> Option<music::CaptureStart> {
+        let (player, events, capture) = start_capture((self.0)(&config), config);
+        Some(music::CaptureStart {
+            player,
+            events,
+            samples: Box::new(Captured(capture)),
+        })
+    }
+}
+
+/// Adapts the sound crate's capture handle to the provider-agnostic sample source.
+struct Captured(CaptureHandle);
+
+#[async_trait]
+impl music::SampleSource for Captured {
+    async fn read(&mut self, max_frames: usize) -> music::CaptureRead {
+        match self.0.read_async(max_frames).await {
+            CaptureRead::Samples(samples) => music::CaptureRead::Samples(samples),
+            CaptureRead::Paused => music::CaptureRead::Paused,
+            CaptureRead::Ended => music::CaptureRead::Ended,
+        }
     }
 }
 
@@ -332,6 +420,9 @@ enum Job<F: Fetch> {
     Gain(f32),
     /// Turn normalisation on or off, for the track decoding now and every one after it.
     Normalise(bool),
+    /// A capture consumer pulled samples and freed a place in the full queue. There is no work
+    /// to do; it only wakes the audio thread from its wait on a full queue.
+    Wake,
 }
 
 struct Handle {
@@ -563,6 +654,7 @@ fn run<F: Fetch>(
     commands: UnboundedReceiver<Command>,
     events: UnboundedSender<PlaybackEvent>,
     spectrum: Spectrum,
+    capture: Option<std::sync::mpsc::Sender<CaptureHandle>>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -574,7 +666,9 @@ fn run<F: Fetch>(
             return;
         }
     };
-    runtime.block_on(engine_loop(fetch, config, commands, events, spectrum));
+    runtime.block_on(engine_loop(
+        fetch, config, commands, events, spectrum, capture,
+    ));
 }
 
 async fn engine_loop<F: Fetch>(
@@ -583,6 +677,7 @@ async fn engine_loop<F: Fetch>(
     mut commands: UnboundedReceiver<Command>,
     events: UnboundedSender<PlaybackEvent>,
     spectrum: Spectrum,
+    capture: Option<std::sync::mpsc::Sender<CaptureHandle>>,
 ) {
     let (cue, mut written) = Cue::new();
     let (changed, mut gone) = unbounded_channel();
@@ -598,6 +693,31 @@ async fn engine_loop<F: Fetch>(
     let (jobs, job_rx) = channel::<Job<F>>();
     let (joins, mut joined) = unbounded_channel::<Joined>();
 
+    // A capture engine opens its pull-driven output before the audio thread starts, so the
+    // caller can be handed its handle as soon as the engine is running. The holder of the job
+    // sender lives only as long as this loop: the wake closure keeps a weak reference, so a
+    // capture consumer can wake the audio thread without keeping it alive after the engine stops.
+    let (_jobs_wake, output) = match capture {
+        Some(setup) => {
+            let holder = Arc::new(Mutex::new(Some(jobs.clone())));
+            let weak = Arc::downgrade(&holder);
+            let wake = move || {
+                if let Some(holder) = weak.upgrade()
+                    && let Some(jobs) = holder
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .as_ref()
+                {
+                    jobs.send(Job::Wake).ok();
+                }
+            };
+            let (paced, handle) = Paced::open_capture(cue.clone(), chain, changed.clone(), wake);
+            setup.send(handle).ok();
+            (Some(holder), Output::Capture(Box::new(paced)))
+        }
+        None => (None, Output::Device(chain)),
+    };
+
     let audio_cue = cue.clone();
     let audio_events = events.clone();
     let audio_fetch = fetch.clone();
@@ -611,7 +731,7 @@ async fn engine_loop<F: Fetch>(
                 audio_fetch,
                 job_rx,
                 audio_cue,
-                chain,
+                output,
                 changed,
                 joins,
                 audio_events,
@@ -1360,6 +1480,13 @@ impl Following {
     }
 }
 
+/// The output an audio thread plays through: the shared desktop device it opens itself, or a
+/// capture output already opened by the engine loop so its handle could be handed back.
+enum Output {
+    Device(Chain),
+    Capture(Box<Paced>),
+}
+
 /// Decodes and writes until told otherwise. Every wait here is on the queue draining or on a
 /// command, never on the network: the bytes are already arriving in the background.
 #[allow(clippy::too_many_arguments)]
@@ -1367,7 +1494,7 @@ fn audio_loop<F: Fetch>(
     fetch: Arc<F>,
     jobs: Receiver<Job<F>>,
     cue: Cue,
-    chain: Chain,
+    output: Output,
     changed: UnboundedSender<()>,
     joins: UnboundedSender<Joined>,
     events: UnboundedSender<PlaybackEvent>,
@@ -1375,18 +1502,22 @@ fn audio_loop<F: Fetch>(
     mut normalise: bool,
     heard: Heard,
 ) {
-    let mut paced = match Paced::open(cue.clone(), chain, changed.clone()) {
-        Ok(paced) => paced,
-        Err(error) => {
-            // Nothing can be decoded without an output, so the thread only holds its channels
-            // until the engine is dropped. Returning would close `joins` and end the engine, and
-            // the watch below ends with the engine before its first try, so playback would stay
-            // silent. A device that would not open once usually opens on the watch's next try.
-            log::error!("playback: cannot open audio output: {error:#}");
-            watch_for_output(changed);
-            while jobs.recv().is_ok() {}
-            return;
-        }
+    let mut paced = match output {
+        Output::Capture(paced) => *paced,
+        Output::Device(chain) => match Paced::open(cue.clone(), chain, changed.clone()) {
+            Ok(paced) => paced,
+            Err(error) => {
+                // Nothing can be decoded without an output, so the thread only holds its channels
+                // until the engine is dropped. Returning would close `joins` and end the engine,
+                // and the watch below ends with the engine before its first try, so playback
+                // would stay silent. A device that would not open once usually opens on the
+                // watch's next try.
+                log::error!("playback: cannot open audio output: {error:#}");
+                watch_for_output(changed);
+                while jobs.recv().is_ok() {}
+                return;
+            }
+        },
     };
 
     let mut current: Option<Playing<F>> = None;
@@ -1692,6 +1823,7 @@ fn audio_loop<F: Fetch>(
                     cue.arm();
                 }
                 Job::Gain(level) => paced.set_volume(level),
+                Job::Wake => {}
                 Job::Normalise(on) => {
                     normalise = on;
                     if let Some(held) = &mut current {
@@ -1836,6 +1968,7 @@ fn latest_seek<F: Fetch>(
     let mut merged = 0usize;
     while let Ok(job) = jobs.try_recv() {
         match job {
+            Job::Wake => {}
             Job::Seek(later) => {
                 position = later;
                 merged += 1;

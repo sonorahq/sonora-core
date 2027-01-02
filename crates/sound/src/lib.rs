@@ -10,6 +10,7 @@
 pub mod aac;
 mod ape;
 pub mod audio;
+pub mod capture;
 pub mod decode;
 pub mod equalizer;
 mod feed;

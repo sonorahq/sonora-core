@@ -14,15 +14,15 @@ use music::cover::{self, CoverLimits};
 use music::editions;
 use music::escape;
 use music::features::{
-    CollectionRadio, PlaylistCovers, PlaylistOrder, PlaylistVisibility, Radio, RadioStations,
-    ServerShares, SmartPlaylists,
+    ByteRange, CollectionRadio, PlaylistCovers, PlaylistOrder, PlaylistVisibility, Radio,
+    RadioStations, ServerShares, SmartPlaylists, StreamResponse, Streams,
 };
 use music::fitted;
 use music::order;
 use music::smart::SmartPlaylistUpdate;
 use music::{
-    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistProfile, ArtistRef, Codec, CoverSize, Genre,
-    GenreDetail, GenreItem, GenreSection, HomeFeed, ItemId, MediaKind, MusicApi, Playlist,
+    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistProfile, ArtistRef, Ask, Codec, CoverSize,
+    Genre, GenreDetail, GenreItem, GenreSection, HomeFeed, ItemId, MediaKind, MusicApi, Playlist,
     PlaylistDetail, Plays, RadioSeed, RadioStation, Report, SUGGESTIONS, SavedArtist,
     SmartPlaylist, SmartRules, StationDraft, Track, Transcode, UserProfile, distinct_covers,
     iso_8601_to_epoch,
@@ -180,6 +180,9 @@ pub struct SubsonicClient {
     /// The server address with no trailing slash.
     pub(crate) server: String,
     pub(super) http: reqwest::Client,
+    /// The client audio and seeks are fetched with, which gives up on a stalled request sooner
+    /// than the api client does. It answers [`Streams`] for the browser server.
+    pub(super) media: reqwest::Client,
     /// The client Navidrome's own API is asked through, with the password and the token it gave.
     /// It never follows a redirect off the server.
     native: reqwest::Client,
@@ -308,13 +311,16 @@ impl SubsonicClient {
             escape::component(&signature.salt),
         );
         let covers = format!("{server}/rest/getCoverArt?{signed}");
+        let http = unreferred();
+        let media = sound::ranged::media("subsonic", || http.clone());
         Ok(Self {
             client,
             username,
             password,
             signed,
             server,
-            http: unreferred(),
+            http,
+            media,
             native: at_home(),
             covers,
             extensions: Arc::default(),
@@ -2391,6 +2397,28 @@ impl ServerShares for SubsonicClient {
 }
 
 #[async_trait]
+impl Streams for SubsonicClient {
+    /// Opens the track through the media client, which gives up on a stalled server sooner than
+    /// the api client. Range requests reach the server as they come, so the server's `206` or
+    /// `416` answer is passed through for the caller to forward.
+    async fn open_stream(
+        &self,
+        track_id: &str,
+        ask: Ask,
+        range: Option<ByteRange>,
+    ) -> Result<StreamResponse> {
+        let response = self
+            .open_stream_range(&self.media, track_id, ask.transcode, range)
+            .await?;
+        Ok(StreamResponse::from_response(response))
+    }
+
+    fn supports_ranges(&self) -> bool {
+        true
+    }
+}
+
+#[async_trait]
 impl RadioStations for SubsonicClient {
     /// The server's stations. Navidrome names the image uploaded for one by `coverArt`, and an
     /// empty one when there is none.
@@ -2643,14 +2671,14 @@ impl SubsonicClient {
         format!("{}@{}", self.username, self.server)
     }
 
-    /// Opens the audio of a track through `http`, converted as `transcode` asks, and answers
-    /// once the response headers are in. The body is still on its way.
-    pub async fn open_stream(
+    /// The request that opens the audio of `track_id` through `http`, converted as `transcode`
+    /// asks, with the stream url already set.
+    fn stream_request(
         &self,
         http: &reqwest::Client,
         track_id: &str,
         transcode: Transcode,
-    ) -> Result<reqwest::Response> {
+    ) -> Result<reqwest::RequestBuilder> {
         let bitrate = transcode.bitrate.and_then(|kbps| i32::try_from(kbps).ok());
         let format = transcode.codec.map(Codec::id);
         let mut options = StreamOptions::new();
@@ -2664,11 +2692,51 @@ impl SubsonicClient {
             .client
             .stream_url(track_id, &options)
             .context("cannot build the stream url")?;
-        http.get(url)
+        Ok(http.get(url))
+    }
+
+    /// Opens the audio of a track through `http`, converted as `transcode` asks, and answers
+    /// once the response headers are in. The body is still on its way.
+    pub async fn open_stream(
+        &self,
+        http: &reqwest::Client,
+        track_id: &str,
+        transcode: Transcode,
+    ) -> Result<reqwest::Response> {
+        self.stream_request(http, track_id, transcode)?
             .send()
             .await
             .map_err(reqwest::Error::without_url)
             .context("cannot stream the track")?
+            .error_for_status()
+            .map_err(reqwest::Error::without_url)
+            .context("the server refused the stream")
+    }
+
+    /// Opens the audio of a track through `http`, converted as `transcode` asks, sending
+    /// `range` as a `Range` header when given and answering once the headers are in. A `200`,
+    /// `206`, or `416` answer is returned for the caller to map; any other refused status is an
+    /// error.
+    pub async fn open_stream_range(
+        &self,
+        http: &reqwest::Client,
+        track_id: &str,
+        transcode: Transcode,
+        range: Option<ByteRange>,
+    ) -> Result<reqwest::Response> {
+        let mut request = self.stream_request(http, track_id, transcode)?;
+        if let Some(range) = range {
+            request = request.header(reqwest::header::RANGE, range.header_value());
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("cannot stream the track")?;
+        if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            return Ok(response);
+        }
+        response
             .error_for_status()
             .map_err(reqwest::Error::without_url)
             .context("the server refused the stream")

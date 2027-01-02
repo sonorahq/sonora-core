@@ -1600,6 +1600,22 @@ impl<O: Provenance> Order<O> {
             .map_or(0, |at| at + 1)
     }
 
+    /// Moves the upcoming occurrence at `from` to final index `to`, keeping the rest in order.
+    /// Answers whether the queue moved.
+    pub fn move_upcoming(&mut self, from: usize, to: usize) -> bool {
+        let len = self.upcoming.len();
+        if from >= len || to >= len || from == to {
+            return false;
+        }
+        let gap = match to > from {
+            true => to + 1,
+            false => to,
+        };
+        let before = self.revision();
+        self.move_upcoming_to_gap(from, gap);
+        self.revision() != before
+    }
+
     /// Moves a song to `gap`. Landing inside or right after the hand-queued run joins it and
     /// leaving that run leaves it, and a suggestion dragged ahead of the queue's end becomes part
     /// of the queue, so the next radio refill keeps it.

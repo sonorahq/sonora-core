@@ -14,10 +14,11 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use bytes::Bytes;
 use jiff::civil::Date;
 
 use crate::{
-    Arrival, ArtistCatalogue, Circle, Comment, Contributor, Filed, Follower, GenreDetail,
+    Arrival, ArtistCatalogue, Ask, Circle, Comment, Contributor, Filed, Follower, GenreDetail,
     ImportedPlaylist, Isrc, ItemId, MediaKind, MusicApi, Offer, OutlineEntry, Pages, PinOutcome,
     PinTarget, PinTargetKind, RadioSeed, RadioStation, RuleVocabulary, SkipSegment, SmartPlaylist,
     SmartPlaylistUpdate, SmartRules, Station, StationDraft, Track, TrackId, TrackTags, UserDetail,
@@ -487,6 +488,108 @@ pub trait SongPages: Send + Sync {
     async fn song_track(&self, track_id: &str) -> Result<Track>;
 }
 
+/// A byte range of a track's audio, counted from zero, with `end` inclusive as HTTP's `Range`
+/// header counts bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ByteRange {
+    /// The first byte to send.
+    pub start: u64,
+    /// The last byte to send, inclusive; `None` sends through the end of the track.
+    pub end: Option<u64>,
+}
+
+impl ByteRange {
+    /// The value an HTTP `Range` header carries for this range: `bytes=start-end`, or
+    /// `bytes=start-` through the end.
+    pub fn header_value(self) -> String {
+        match self.end {
+            Some(end) => format!("bytes={}-{end}", self.start),
+            None => format!("bytes={}-", self.start),
+        }
+    }
+}
+
+/// The answer to opening a track's audio through [`Streams`], with the response body still
+/// streaming.
+#[derive(Debug)]
+pub struct StreamResponse {
+    response: reqwest::Response,
+}
+
+impl StreamResponse {
+    /// Wraps the HTTP answer a provider received for a track.
+    pub fn from_response(response: reqwest::Response) -> Self {
+        Self { response }
+    }
+
+    /// The HTTP status the provider's server answered: usually `200 OK`, `206 Partial Content`,
+    /// or `416 Range Not Satisfiable`.
+    pub fn status(&self) -> reqwest::StatusCode {
+        self.response.status()
+    }
+
+    /// The media type the provider's server gave the audio, such as `audio/flac`.
+    pub fn content_type(&self) -> Option<&str> {
+        self.response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)?
+            .to_str()
+            .ok()
+    }
+
+    /// The server's `Content-Range` header, naming the byte range and, often, the whole length
+    /// of a `206` or `416` answer.
+    pub fn content_range(&self) -> Option<&str> {
+        self.response
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)?
+            .to_str()
+            .ok()
+    }
+
+    /// How many bytes the body holds, when the server gave a `Content-Length`.
+    pub fn content_length(&self) -> Option<u64> {
+        self.response.content_length()
+    }
+
+    /// Reads the next chunk of the body, or `None` once it has all arrived. The caller forwards
+    /// the bytes as it reads them; dropping this handle closes the provider's connection.
+    pub async fn chunk(&mut self) -> reqwest::Result<Option<Bytes>> {
+        self.response.chunk().await
+    }
+
+    /// Takes the underlying HTTP response, for a caller that needs a header or method this
+    /// handle does not name.
+    pub fn into_response(self) -> reqwest::Response {
+        self.response
+    }
+}
+
+/// The provider can open a track's audio bytes for an external HTTP player, such as a browser
+/// that decodes on the client side.
+///
+/// The provider signs in and converts the track as it does for its own player, so the caller
+/// never sees the provider's url or credentials. The method answers once the response headers
+/// arrive; the body streams as the caller reads it, and reading, forwarding, or dropping it is
+/// the caller's work.
+#[async_trait]
+pub trait Streams: Send + Sync {
+    /// Opens the bytes of `track_id`, a provider id of this provider. `ask` names the quality
+    /// and conversion the provider should send, and [`Ask::default()`] asks for the original
+    /// bytes; the provider uses what it has and ignores the rest. `range` asks for that slice
+    /// when `Some` and the whole track when `None`.
+    async fn open_stream(
+        &self,
+        track_id: &str,
+        ask: Ask,
+        range: Option<ByteRange>,
+    ) -> Result<StreamResponse>;
+
+    /// Whether a [`ByteRange`] reaches the provider's server and may be answered with `206` or
+    /// `416`; `false` means the provider always asks for the whole track and answers `200`.
+    fn supports_ranges(&self) -> bool;
+}
+
 /// Tracks carry a play count worth a column of its own.
 pub struct Playcounts;
 
@@ -603,6 +706,7 @@ impl Feature for dyn Profiles {}
 impl Feature for dyn Circles {}
 impl Feature for dyn AccountFollows {}
 impl Feature for dyn SongPages {}
+impl Feature for dyn Streams {}
 impl Feature for Playcounts {}
 impl Feature for Transcodes {}
 impl Feature for Keeps {}
