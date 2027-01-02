@@ -25,7 +25,8 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 /// The headers that say who is asking. Plex lists a client on the account by what they say, and
 /// a media server wants them on every request.
 pub fn identity(client_id: &str) -> HeaderMap {
-    let device = gethostname::gethostname().to_string_lossy().into_owned();
+    let host = || gethostname::gethostname().to_string_lossy().into_owned();
+    let device = agent::machine().unwrap_or_else(host);
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
     for (name, value) in [

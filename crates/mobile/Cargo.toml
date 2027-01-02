@@ -12,6 +12,7 @@ crate-type = ["staticlib", "cdylib"]
 
 [dependencies]
 account.workspace = true
+agent.workspace = true
 anyhow.workspace = true
 apple.workspace = true
 archive.workspace = true
