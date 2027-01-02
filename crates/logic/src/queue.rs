@@ -1273,6 +1273,20 @@ impl<O: Provenance> Order<O> {
         upcoming: Vec<(Track, QueuedTrack)>,
         reach: Reach,
     ) {
+        self.replace_told(past, current, upcoming, reach, |_| true);
+    }
+
+    /// Does what [`Self::replace_remote`] does for an app that reported only the songs whose uid `told` names,
+    /// such as those of one account. Every other song stays where it was.
+    pub fn replace_told(
+        &mut self,
+        past: Vec<(Track, QueuedTrack)>,
+        current: Option<QueuedTrack>,
+        upcoming: Vec<(Track, QueuedTrack)>,
+        reach: Reach,
+        told: impl Fn(&str) -> bool,
+    ) {
+        let told = |entry: &Entry<O>| reported(entry) && told(&entry.uid);
         let origin = self.origin().or_else(|| self.context_origin()).cloned();
         let old_past = std::mem::take(&mut self.past);
         let old_upcoming: Vec<_> = self.upcoming.drain(..).collect();
@@ -1283,16 +1297,16 @@ impl<O: Provenance> Order<O> {
             } => {
                 let mut seen_past = old_past;
                 let earlier = seen_past
-                    .drain(..seen_start(&seen_past, shown_past))
+                    .drain(..seen_start(&seen_past, shown_past, told))
                     .collect();
                 let mut seen_upcoming = old_upcoming;
-                let beyond = seen_upcoming.split_off(seen_end(&seen_upcoming, shown_upcoming));
+                let beyond =
+                    seen_upcoming.split_off(seen_end(&seen_upcoming, shown_upcoming, told));
                 // what the report left out, such as a local file, stays where it was
                 let (left_past, seen_past): (Vec<_>, Vec<_>) =
-                    seen_past.into_iter().partition(|entry| !reported(entry));
-                let (left_upcoming, seen_upcoming): (Vec<_>, Vec<_>) = seen_upcoming
-                    .into_iter()
-                    .partition(|entry| !reported(entry));
+                    seen_past.into_iter().partition(|entry| !told(entry));
+                let (left_upcoming, seen_upcoming): (Vec<_>, Vec<_>) =
+                    seen_upcoming.into_iter().partition(|entry| !told(entry));
                 let known: Vec<_> = seen_past.into_iter().chain(seen_upcoming).collect();
                 (earlier, left_past, known, left_upcoming, beyond)
             }
@@ -1878,28 +1892,28 @@ fn reported<O>(entry: &Entry<O>) -> bool {
     entry.id().is_some_and(|id| !id.is_local())
 }
 
-/// Where the last `shown` reported songs of `past` begin, the part of the history a report
+/// Where the last `shown` songs of `past` that were `told` begin, the part of the history a report
 /// carried.
-fn seen_start<O>(past: &[Entry<O>], shown: usize) -> usize {
+fn seen_start<O>(past: &[Entry<O>], shown: usize, told: impl Fn(&Entry<O>) -> bool) -> usize {
     let mut left = shown;
     for (index, entry) in past.iter().enumerate().rev() {
         if left == 0 {
             return index + 1;
         }
-        left -= usize::from(reported(entry));
+        left -= usize::from(told(entry));
     }
     0
 }
 
-/// Where the first `shown` reported songs of `upcoming` end, the part of the queue a report
+/// Where the first `shown` songs of `upcoming` that were `told` end, the part of the queue a report
 /// carried.
-fn seen_end<O>(upcoming: &[Entry<O>], shown: usize) -> usize {
+fn seen_end<O>(upcoming: &[Entry<O>], shown: usize, told: impl Fn(&Entry<O>) -> bool) -> usize {
     let mut left = shown;
     for (index, entry) in upcoming.iter().enumerate() {
         if left == 0 {
             return index;
         }
-        left -= usize::from(reported(entry));
+        left -= usize::from(told(entry));
     }
     upcoming.len()
 }

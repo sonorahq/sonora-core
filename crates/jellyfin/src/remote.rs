@@ -85,6 +85,32 @@ struct Shared {
     asked: Notify,
 }
 
+impl Shared {
+    /// Notes that playback went from the session `from` to the one `to`, so a transfer that follows before the
+    /// sessions are read again stops the right one.
+    fn moved(&self, from: &str, to: &str) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let source = sessions.iter_mut().find(|session| session.id == from);
+        let Some((item, queue, state)) = source.map(|source| {
+            (
+                source.now_playing_item.take(),
+                std::mem::take(&mut source.now_playing_queue),
+                std::mem::take(&mut source.play_state),
+            )
+        }) else {
+            return;
+        };
+        if let Some(target) = sessions.iter_mut().find(|session| session.id == to) {
+            target.now_playing_item = item;
+            target.now_playing_queue = queue;
+            target.play_state = PlayState {
+                volume_level: target.play_state.volume_level,
+                ..state
+            };
+        }
+    }
+}
+
 struct Worker {
     client: JellyfinClient,
     out: UnboundedSender<Event>,
@@ -217,11 +243,12 @@ impl Worker {
             let Some((session, state)) = playing.filter(|(session, _)| session != device) else {
                 return Ok(());
             };
-            play_on(&self.client, device, &state, state.live_position()).await?;
+            hand_to(&self.client, device, &state).await?;
+            self.shared.moved(&session, device);
             let path = format!("/Sessions/{session}/Playing/Stop");
             return self.client.request(Method::POST, &path, None).await;
         };
-        play_on(&self.client, device, &now, now.live_position()).await?;
+        hand_to(&self.client, device, &now).await?;
         self.out.send(Event::Command(Command::Released)).ok();
         Ok(())
     }
@@ -763,6 +790,18 @@ async fn play_on(
         .request(Method::POST, &path, None)
         .await
         .with_context(|| format!("cannot hand playback to the jellyfin session {session}"))
+}
+
+/// Moves playback to another session, where it stays paused when it was. A session takes songs only to play
+/// them, so it is paused right after.
+async fn hand_to(client: &JellyfinClient, session: &str, state: &Snapshot) -> Result<()> {
+    play_on(client, session, state, state.live_position()).await?;
+    if !state.playing
+        && let Err(error) = control(client, session, Command::Pause).await
+    {
+        log::warn!("jellyfin: a session that took over plays on: {error:#}");
+    }
+    Ok(())
 }
 
 /// What kind of device a Jellyfin app most likely runs on, from the app's name.

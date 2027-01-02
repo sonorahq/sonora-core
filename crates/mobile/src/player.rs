@@ -338,11 +338,11 @@ pub(crate) enum Command {
     /// What another device of the listener asks of the player here.
     Asked(account::Order),
     /// Has the songs of the account `slug` that come next be `upcoming`, as another of its devices arranged them.
-    /// `read` says whether the songs the phone does not know were read already.
+    /// `read` is the number of the reading once the songs the phone does not know were asked for.
     Rearrange {
         slug: String,
         upcoming: Vec<music::connect::QueuedTrack>,
-        read: bool,
+        read: Option<u64>,
     },
     /// Fetches a song another device plays, so it starts at once when the listener goes on with it.
     Warm {
