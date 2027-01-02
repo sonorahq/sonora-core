@@ -1085,9 +1085,10 @@ impl Stage {
         // a device of a service's own network plays nothing of another one
         let fits = |companion: &&Companion| {
             !networks::is_native(companion.id)
-                || login.map_or(music.is_none(), |login| {
-                    companion.access(login) == Access::Granted
-                })
+                || match login {
+                    Some(login) => companion.access(login) == Access::Granted,
+                    None => music.is_none(),
+                }
         };
         let listed: Vec<_> = state.companions.iter().filter(fits).collect();
         if listed.is_empty() {

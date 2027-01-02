@@ -14,7 +14,8 @@ use crate::player::far::{DeviceNote, Errand};
 struct Networked {
     phone: Phone,
     requests: UnboundedReceiver<Request>,
-    events: UnboundedSender<Event>,
+    /// Kept for the network not to end.
+    _events: UnboundedSender<Event>,
 }
 
 fn speaker() -> Listed {
@@ -53,7 +54,7 @@ impl Networked {
         let mut networked = Self {
             phone,
             requests,
-            events,
+            _events: events,
         };
         assert_eq!(networked.asked(), ["rename", "publish"]);
         networked
@@ -237,7 +238,7 @@ async fn a_queue_edit_made_elsewhere_keeps_the_songs_the_network_was_not_told_of
     phone.phone.rig.deck.accounts.remember("one", songs(&names));
     phone.phone.rig.album(&names, 0).reaches(30);
     let order = &phone.phone.rig.deck.order;
-    let upcoming = order.connect_upcoming().into_iter().skip(1).take(79);
+    let upcoming = order.connect_upcoming().skip(1).take(79);
     let upcoming = upcoming.collect();
     phone.hears(Event::Command(Asked::SetQueue { upcoming }));
     phone.phone.settle().await;
