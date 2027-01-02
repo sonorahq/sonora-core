@@ -38,11 +38,19 @@ pub enum Progress {
     Failed,
 }
 
-/// What a download in the list of running ones is of, with the album or playlist it is.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Subject {
+/// What is downloaded as a whole rather than song by song.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Whole {
     Album(ItemId),
     Playlist(ItemId),
+    /// The favorite songs of the account, which have no id of their own.
+    Favorites,
+}
+
+/// What a download in the list of running ones is of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Subject {
+    Whole(Whole),
     Song,
 }
 
