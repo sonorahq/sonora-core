@@ -186,6 +186,7 @@ pub async fn enter_as(server: &str, email: &str, code: &str, device: &str) -> Re
     .json_within()
     .await
     .context("cannot read the sign-in")?;
+    trust(server);
     Ok(Member {
         server: server.to_owned(),
         token,
