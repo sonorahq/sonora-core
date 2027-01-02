@@ -15,8 +15,8 @@ use std::time::{Duration, SystemTime};
 use anyhow::Result;
 use async_trait::async_trait;
 use music::connect::{
-    Command as Order, Connect, Device, DeviceKind, Event, Mode, QueuedTrack, Repeat, Request,
-    Roster, Shuffle, Snapshot, Start, UPCOMING_QUEUE_LIMIT,
+    Command as Order, Connect, Device, DeviceKind, Event, Mode, Naming, QueuedTrack, Repeat,
+    Request, Roster, Shuffle, Snapshot, Start, UPCOMING_QUEUE_LIMIT,
 };
 use music::{
     PlaybackConfig, PlaybackEvent, PlaybackEvents, PlaybackFactory, Player, TrackId, Tuning,
@@ -25,7 +25,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::player::Command;
+use crate::player::{self, Command, handed};
 use crate::webplayer::AppleOutput;
 use crate::{CoreError, Sonora, systemplayer};
 
@@ -97,6 +97,67 @@ impl From<&Device> for PlaybackDevice {
 #[uniffi::export(with_foreign)]
 pub trait DeviceWatcher: Send + Sync {
     fn devices(&self, devices: Vec<PlaybackDevice>);
+}
+
+/// A device in Spotify Connect with active state and volume for remote control.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ConnectDevice {
+    pub id: String,
+    pub name: String,
+    pub kind: PlaybackDeviceKind,
+    pub active: bool,
+    pub restricted: bool,
+    /// Percent volume when reported by the device.
+    pub volume: Option<u8>,
+}
+
+/// Live Spotify Connect status pushed to the app whenever devices or playback ownership change.
+#[derive(Clone, Debug, Default, PartialEq, uniffi::Record)]
+pub struct ConnectState {
+    pub available: bool,
+    pub enabled: bool,
+    pub devices: Vec<ConnectDevice>,
+    pub active_device: Option<ConnectDevice>,
+    pub remote_playing: bool,
+    /// Track playing on the active remote Spotify Connect device when metadata is known.
+    pub remote_track: Option<crate::models::Track>,
+}
+
+/// One-shot Spotify Connect event surfaced to the listener as a notice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ConnectNotice {
+    TransferFailed,
+}
+
+/// Receives Spotify Connect state, remote volume updates, and notices on a background thread.
+#[uniffi::export(with_foreign)]
+pub trait ConnectWatcher: Send + Sync {
+    fn state_changed(&self, state: ConnectState);
+    fn volume(&self, percent: u8);
+    fn notice(&self, notice: ConnectNotice);
+}
+
+fn volume_percent(volume: f32) -> Option<u8> {
+    volume
+        .is_finite()
+        .then(|| (volume.clamp(0., 1.) * 100.).round() as u8)
+}
+
+fn connect_device(device: &Device, active_id: Option<&str>, volume_override: Option<u8>) -> ConnectDevice {
+    let active = active_id == Some(device.id.as_str());
+    let base = PlaybackDevice::from(device);
+    ConnectDevice {
+        id: base.id,
+        name: base.name,
+        kind: base.kind,
+        active,
+        restricted: false,
+        volume: if active {
+            volume_override.or_else(|| volume_percent(device.volume))
+        } else {
+            volume_percent(device.volume)
+        },
+    }
 }
 
 /// Whether `slug` is an account that may be denied its keys and has devices to turn to.
@@ -181,6 +242,21 @@ impl Held {
     }
 }
 
+/// Whether `now` tells a device nothing that `prev` did not, so publishing it again is skipped.
+fn same_published(prev: &Snapshot, now: &Snapshot) -> bool {
+    if prev.playing != now.playing {
+        return false;
+    }
+    if (prev.volume - now.volume).abs() >= 0.005 {
+        return false;
+    }
+    let adjusted = Snapshot {
+        volume: now.volume,
+        ..prev.clone()
+    };
+    now.change(&adjusted).is_none()
+}
+
 /// Where a song is and whether it moves.
 #[derive(Clone, Copy)]
 struct Clock {
@@ -212,9 +288,25 @@ struct State {
     runtime: Option<tokio::runtime::Handle>,
     roster: Roster,
     watcher: Option<Arc<dyn DeviceWatcher>>,
+    connect_watcher: Option<Arc<dyn ConnectWatcher>>,
+    player: Option<player::Handle>,
     /// How many wait for the Spotify app to turn up.
     waiting: u32,
-    following: bool,
+    mode: Mode,
+    publish_enabled: bool,
+    device_name: String,
+    /// Whether this phone currently owns Spotify playback.
+    claimed: bool,
+    /// Last reported local music volume (0..=100) for published Spotify Connect state.
+    local_volume: Option<u8>,
+    /// Last optimistic remote volume requested for the active device.
+    remote_volume: Option<(String, u8, Instant)>,
+    /// Last snapshot sent to Spotify Connect, used to suppress duplicate publishes.
+    last_published: Option<Arc<Snapshot>>,
+    /// Cached metadata for the active remote device's track, keyed by Spotify track id.
+    remote_track: Option<(String, crate::models::Track)>,
+    /// Track id currently being fetched for `remote_track`, to avoid duplicate requests.
+    remote_fetching: Option<String>,
     /// The device that plays the account, and what makes the engine for it.
     chosen: Option<(PlaybackDevice, Arc<dyn PlaybackFactory>)>,
     /// Counts engines, so one that was replaced cannot reach the device any more.
@@ -261,8 +353,18 @@ impl Network {
                 runtime: None,
                 roster: Roster::default(),
                 watcher: None,
+                connect_watcher: None,
+                player: None,
                 waiting: 0,
-                following: false,
+                mode: Mode::Off,
+                publish_enabled: false,
+                device_name: String::new(),
+                claimed: false,
+                local_volume: None,
+                remote_volume: None,
+                last_published: None,
+                remote_track: None,
+                remote_fetching: None,
                 chosen: None,
                 engines: 0,
                 events: None,
@@ -301,12 +403,327 @@ impl Network {
             return;
         }
         state.runtime = tokio::runtime::Handle::try_current().ok();
-        state.following = false;
+        state.mode = Mode::Off;
         if let (Some(events), Some(runtime)) = (link.events(), &state.runtime) {
             runtime.spawn(listen(Arc::downgrade(self), Arc::downgrade(&link), events));
         }
         state.link = Some(link);
         state.follow();
+        let snapshot = state.connect_state();
+        let watcher = state.connect_watcher.clone();
+        drop(state);
+        if let Some(watcher) = watcher {
+            watcher.state_changed(snapshot);
+        }
+    }
+
+    pub fn set_player(&self, player: player::Handle) {
+        self.held().player = Some(player);
+    }
+
+    pub fn configure(&self, enabled: bool, name: String) {
+        let mut state = self.held();
+        let name_changed = state.device_name != name;
+        state.publish_enabled = enabled;
+        state.device_name = name;
+        if name_changed
+            && state.mode == Mode::Publish
+            && let Some(link) = &state.link
+        {
+            link.send(Request::Rename(Naming::Custom(state.effective_name())));
+        }
+        state.follow();
+        let snapshot = state.connect_state();
+        let watcher = state.connect_watcher.clone();
+        drop(state);
+        if let Some(watcher) = watcher {
+            watcher.state_changed(snapshot);
+        }
+    }
+
+    pub fn set_connect_watcher(&self, watcher: Arc<dyn ConnectWatcher>) {
+        let snapshot = {
+            let mut state = self.held();
+            state.connect_watcher = Some(watcher.clone());
+            state.connect_state()
+        };
+        watcher.state_changed(snapshot);
+    }
+
+    pub fn set_connect_watcher_quiet(&self, watcher: Arc<dyn ConnectWatcher>) {
+        self.held().connect_watcher = Some(watcher);
+    }
+
+    pub fn tell_local_volume(&self, percent: u8) {
+        self.held().local_volume = Some(percent.min(100));
+    }
+
+    pub fn connect_state(&self) -> ConnectState {
+        self.held().connect_state()
+    }
+
+    /// Publishes local Spotify playback state when this phone owns playback in `Mode::Publish`.
+    pub fn publish(&self, snapshot: Option<Arc<Snapshot>>) {
+        let mut state = self.held();
+        if state.mode != Mode::Publish || state.chosen.is_some() {
+            return;
+        }
+        let Some(link) = state.link.clone() else {
+            return;
+        };
+        if let Some(now) = &snapshot {
+            if now.playing {
+                state.claimed = true;
+            }
+            let effective = match state.local_volume {
+                Some(vol) => Arc::new(Snapshot {
+                    volume: f32::from(vol) / 100.,
+                    ..(**now).clone()
+                }),
+                None => now.clone(),
+            };
+            if state
+                .last_published
+                .as_ref()
+                .is_some_and(|prev| same_published(prev, &effective))
+            {
+                return;
+            }
+            state.last_published = Some(effective.clone());
+            link.send(Request::Publish(Some(effective)));
+        } else {
+            state.claimed = false;
+            if state.last_published.take().is_some() {
+                link.send(Request::Publish(None));
+            }
+        }
+    }
+
+    /// Transfers Spotify playback to `device_id`, or back to this phone when `None`.
+    pub fn transfer(&self, device_id: Option<String>) {
+        let mut state = self.held();
+        let Some(link) = state.link.clone() else {
+            return;
+        };
+        let target = device_id.unwrap_or_else(|| {
+            state.claimed = true;
+            link.device().to_owned()
+        });
+        let mut pause_player = None;
+        if target != link.device() {
+            state.claimed = false;
+            pause_player = state.player.clone();
+        }
+        link.send(Request::Transfer(target));
+        drop(state);
+        if let Some(player) = pause_player {
+            player.send_own(Command::Pause);
+        }
+    }
+
+    /// Sets volume (0..=100) on the active remote Spotify Connect device.
+    pub fn set_remote_volume(&self, percent: u8) {
+        let clamped = percent.min(100);
+        let (snapshot, watcher) = {
+            let mut state = self.held();
+            let Some(device_id) = state
+                .roster
+                .elsewhere
+                .as_ref()
+                .map(|elsewhere| elsewhere.device.id.clone())
+            else {
+                return;
+            };
+            state.remote_volume = Some((device_id.clone(), clamped, Instant::now()));
+            if let Some(link) = &state.link {
+                link.send(Request::Control(
+                    device_id,
+                    Order::Volume(f32::from(clamped) / 100.),
+                ));
+            }
+            (state.connect_state(), state.connect_watcher.clone())
+        };
+        if let Some(watcher) = watcher {
+            watcher.state_changed(snapshot);
+        }
+    }
+
+    /// Forwards Now Playing transport commands to the active remote Spotify Connect device when
+    /// this phone is not playing locally.
+    pub fn takes(&self, command: &Command) -> bool {
+        let mut state = self.held();
+        if state.mode != Mode::Publish || state.chosen.is_some() || state.claimed {
+            return false;
+        }
+        let Some(elsewhere) = state.roster.elsewhere.as_ref().filter(|e| !e.ours) else {
+            return false;
+        };
+        let Some(link) = state.link.clone() else {
+            return false;
+        };
+        let (device_id, playing) = (elsewhere.device.id.clone(), elsewhere.state.playing);
+        let inner = match command {
+            Command::Tapped(_, inner) => inner.as_ref(),
+            other => other,
+        };
+        let order = match inner {
+            Command::Toggle => {
+                if playing {
+                    Order::Pause
+                } else {
+                    Order::Play
+                }
+            }
+            Command::Resume => Order::Play,
+            Command::Pause => Order::Pause,
+            Command::Next => Order::Next,
+            Command::Previous | Command::StepBack => Order::Previous,
+            Command::Seek(position) => Order::Seek(*position),
+            Command::Shuffle(on) => Order::Shuffle(if *on { Shuffle::On } else { Shuffle::Off }),
+            Command::Repeat(repeat) => Order::Repeat(match repeat {
+                crate::player::Repeat::Off => Repeat::Off,
+                crate::player::Repeat::All => Repeat::All,
+                crate::player::Repeat::One => Repeat::One,
+            }),
+            _ => return false,
+        };
+        link.send(Request::Control(device_id, order.clone()));
+        let planned = match order {
+            Order::Play => Some(true),
+            Order::Pause => Some(false),
+            _ => None,
+        };
+        let Some(playing) = planned else { return true };
+        if let Some(elsewhere) = state.roster.elsewhere.as_mut().filter(|e| !e.ours) {
+            Arc::make_mut(&mut elsewhere.state).playing = playing;
+        }
+        let snapshot = state.connect_state();
+        let watcher = state.connect_watcher.clone();
+        drop(state);
+        if let Some(watcher) = watcher {
+            watcher.state_changed(snapshot);
+        }
+        true
+    }
+
+    fn command(&self, order: Order) {
+        let (player, watcher, runtime) = {
+            let mut state = self.held();
+            if state.mode != Mode::Publish || state.chosen.is_some() {
+                return;
+            }
+            if matches!(order, Order::Released) {
+                state.claimed = false;
+            } else if matches!(order, Order::Play | Order::Start(_)) {
+                state.claimed = true;
+            }
+            (
+                state.player.clone(),
+                state.connect_watcher.clone(),
+                state.runtime.clone(),
+            )
+        };
+        match order {
+            Order::Volume(level) => {
+                if let (Some(watcher), Some(percent)) = (watcher, volume_percent(level)) {
+                    watcher.volume(percent);
+                }
+            }
+            Order::Play => {
+                if let Some(player) = player {
+                    player.send_own(Command::Resume);
+                }
+            }
+            Order::Pause | Order::Released => {
+                if let Some(player) = player {
+                    player.send_own(Command::Pause);
+                }
+            }
+            Order::Next => {
+                if let Some(player) = player {
+                    player.send_own(Command::Next);
+                }
+            }
+            Order::Previous => {
+                if let Some(player) = player {
+                    player.send_own(Command::Previous);
+                }
+            }
+            Order::Seek(position) => {
+                if let Some(player) = player {
+                    player.send_own(Command::Seek(position));
+                }
+            }
+            Order::Shuffle(shuffle) => {
+                if let Some(player) = player {
+                    player.send_own(Command::Shuffle(shuffle.shuffles()));
+                }
+            }
+            Order::Repeat(repeat) => {
+                if let Some(player) = player {
+                    player.send_own(Command::Repeat(match repeat {
+                        Repeat::Off => crate::player::Repeat::Off,
+                        Repeat::All => crate::player::Repeat::All,
+                        Repeat::One => crate::player::Repeat::One,
+                    }));
+                }
+            }
+            Order::Start(start) => {
+                if let Some(player) = player {
+                    let handed = handed::Handed {
+                        slug: SPOTIFY.to_owned(),
+                        state: start.state,
+                        songs: Default::default(),
+                        began: None,
+                        takes: true,
+                    };
+                    player.send_own(Command::Receive(Box::new(handed)));
+                }
+            }
+            Order::Autoplay(on) => {
+                if let Some(player) = player {
+                    player.send_own(Command::Autoplay(on));
+                }
+            }
+            Order::SetQueue { upcoming } => {
+                if let Some(player) = player {
+                    player.send_own(Command::SetConnectQueue {
+                        upcoming,
+                        fetched: false,
+                    });
+                }
+            }
+            Order::Enqueue { id, added_by } => {
+                if let (Some(player), Some(runtime)) = (player, runtime) {
+                    runtime.spawn(async move {
+                        let Ok(signed) = player.accounts_signed(SPOTIFY) else {
+                            return;
+                        };
+                        if let Ok(mut track) = signed.api.track(&id).await {
+                            if let Some(who) = added_by {
+                                track.meta.edit(|meta| {
+                                    meta.added_by =
+                                        Some(Arc::new(music::Contributor::unnamed(who)));
+                                });
+                            }
+                            player.send_own(Command::Place {
+                                slug: SPOTIFY.to_owned(),
+                                tracks: vec![track],
+                                origin: None,
+                                placement: logic::queue::QueuePlacement::End,
+                            });
+                        }
+                    });
+                }
+            }
+            Order::SelectQueue(_) => {}
+        }
+    }
+
+    fn notify(&self, notice: ConnectNotice) {
+        if let Some(watcher) = self.held().connect_watcher.clone() {
+            watcher.notice(notice);
+        }
     }
 
     /// What starts the engine of the chosen device, or nothing while Sonora plays by itself.
@@ -423,15 +840,99 @@ impl Network {
         let news = devices(&roster);
         let changed = news != devices(&state.roster);
         state.roster = roster;
-        if state.observe() == Seen::Ended {
+        if state.chosen.is_some() && state.observe() == Seen::Ended {
             self.trail(&state);
         }
+        if state.chosen.is_none()
+            && let Some(elsewhere) = &state.roster.elsewhere
+            && !elsewhere.ours
+        {
+            state.claimed = false;
+        }
         self.compare(&mut state);
+        // What the remote device plays is read for the app while its metadata is not known here.
+        let active_track = state
+            .roster
+            .elsewhere
+            .as_ref()
+            .filter(|e| !e.ours)
+            .and_then(|e| e.state.track.as_ref())
+            .map(|t| t.id.clone());
+        let mut remote_fetch: Option<(String, player::Handle, tokio::runtime::Handle)> = None;
+        match active_track {
+            None => {
+                state.remote_track = None;
+                state.remote_fetching = None;
+            }
+            Some(track_id) => {
+                if state
+                    .remote_track
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &track_id)
+                {
+                    // The metadata is already known.
+                } else if let Some(track) = state
+                    .player
+                    .as_ref()
+                    .and_then(|p| p.pooled_track(SPOTIFY, &track_id).map(|t| p.copy_track(SPOTIFY, &t)))
+                {
+                    state.remote_track = Some((track_id, track));
+                    state.remote_fetching = None;
+                } else if state.remote_fetching.as_deref() != Some(track_id.as_str())
+                    && let (Some(player), Some(runtime)) =
+                        (state.player.clone(), state.runtime.clone())
+                {
+                    state.remote_fetching = Some(track_id.clone());
+                    remote_fetch = Some((track_id, player, runtime));
+                }
+            }
+        }
+        let connect_snapshot = state.connect_state();
+        let connect_watcher = state.connect_watcher.clone();
         let watcher = state.watcher.clone().filter(|_| changed);
         drop(state);
+        if let Some((track_id, player, runtime)) = remote_fetch {
+            let weak = Arc::downgrade(self);
+            runtime.spawn(async move {
+                let fetched = async {
+                    let signed = player.accounts_signed(SPOTIFY).ok()?;
+                    let track = signed.api.track(&track_id).await.ok()?;
+                    Some(player.copy_track(SPOTIFY, &track))
+                }
+                .await;
+                let Some(network) = weak.upgrade() else {
+                    return;
+                };
+                let (snapshot, watcher) = {
+                    let mut state = network.held();
+                    if state.remote_fetching.as_deref() == Some(track_id.as_str()) {
+                        state.remote_fetching = None;
+                    }
+                    let still_current = state
+                        .roster
+                        .elsewhere
+                        .as_ref()
+                        .filter(|e| !e.ours)
+                        .and_then(|e| e.state.track.as_ref())
+                        .is_some_and(|t| t.id == track_id);
+                    if let Some(track) = fetched.filter(|_| still_current) {
+                        state.remote_track = Some((track_id, track));
+                        (Some(state.connect_state()), state.connect_watcher.clone())
+                    } else {
+                        (None, None)
+                    }
+                };
+                if let (Some(snapshot), Some(watcher)) = (snapshot, watcher) {
+                    watcher.state_changed(snapshot);
+                }
+            });
+        }
         self.reports.send_modify(|count| *count += 1);
         if let Some(watcher) = watcher {
             watcher.devices(news);
+        }
+        if let Some(watcher) = connect_watcher {
+            watcher.state_changed(connect_snapshot);
         }
     }
 
@@ -480,8 +981,11 @@ async fn listen(network: Weak<Network>, link: Weak<Connect>, mut events: Unbound
         if !own {
             return;
         }
-        if let Event::Roster(roster) = event {
-            network.take(roster);
+        match event {
+            Event::Roster(roster) => network.take(roster),
+            Event::Command(order) => network.command(order),
+            Event::TransferFailed(_) => network.notify(ConnectNotice::TransferFailed),
+            _ => {}
         }
     }
 }
@@ -514,22 +1018,79 @@ impl State {
             .filter(|device| device.kind == DeviceKind::Phone)
     }
 
-    /// Follows the account's devices for as long as somebody needs them, without being one.
+    /// Follows the account's devices, observing for denied accounts or publishing for Connect.
     fn follow(&mut self) {
-        let wanted = self.watcher.is_some() || self.waiting > 0 || self.chosen.is_some();
-        if wanted == self.following {
+        let mode = if self.watcher.is_some() || self.waiting > 0 || self.chosen.is_some() {
+            Mode::Observe
+        } else if self.publish_enabled {
+            Mode::Publish
+        } else {
+            Mode::Off
+        };
+        if mode == self.mode {
             return;
         }
         let Some(link) = &self.link else { return };
-        self.following = wanted;
-        link.send(Request::Mode(if wanted {
-            Mode::Observe
-        } else {
-            Mode::Off
-        }));
-        if !wanted {
-            self.roster = Roster::default();
+        self.mode = mode;
+        if mode == Mode::Publish {
+            link.send(Request::Rename(Naming::Custom(self.effective_name())));
         }
+        link.send(Request::Mode(mode));
+        if mode == Mode::Off {
+            self.roster = Roster::default();
+            self.claimed = false;
+            self.last_published = None;
+            self.remote_track = None;
+            self.remote_fetching = None;
+        }
+    }
+
+    fn effective_name(&self) -> String {
+        if self.device_name.is_empty() {
+            "Sonora".to_owned()
+        } else {
+            self.device_name.clone()
+        }
+    }
+
+    fn connect_state(&self) -> ConnectState {
+        let available = self.link.is_some() && self.chosen.is_none();
+        let active = self.roster.elsewhere.as_ref().filter(|e| !e.ours);
+        let active_id = active.map(|e| e.device.id.as_str());
+        let volume_override = self.remote_volume.as_ref().and_then(|(id, vol, at)| {
+            (active_id == Some(id.as_str()) && at.elapsed() < Duration::from_secs(5))
+                .then_some(*vol)
+        });
+        let devices: Vec<ConnectDevice> = self
+            .roster
+            .devices
+            .iter()
+            .map(|device| connect_device(device, active_id, volume_override))
+            .collect();
+        let active_device = active.map(|e| {
+            let mut dev = connect_device(&e.device, active_id, volume_override);
+            if volume_override.is_none() {
+                dev.volume = volume_percent(e.state.volume).or(dev.volume);
+            }
+            dev
+        });
+        ConnectState {
+            available,
+            enabled: self.publish_enabled,
+            devices,
+            active_device,
+            remote_playing: active.is_some_and(|e| e.state.playing),
+            remote_track: self.remote_track_of(active),
+        }
+    }
+
+    /// The metadata of the track the active remote device plays, while it is `remote_track`.
+    fn remote_track_of(&self, active: Option<&music::connect::Elsewhere>) -> Option<crate::models::Track> {
+        let row = active?.state.track.as_ref()?;
+        self.remote_track
+            .as_ref()
+            .filter(|(id, _)| id == &row.id)
+            .map(|(_, track)| track.clone())
     }
 
     fn id(&self) -> Option<TrackId> {
@@ -1181,6 +1742,62 @@ impl Sonora {
             Ok(found.is_some())
         })
         .await
+    }
+
+    /// Watches Spotify Connect state, remote volume updates, and notices.
+    pub fn watch_connect(&self, watcher: Arc<dyn ConnectWatcher>) {
+        let _inside = self.runtime.enter();
+        self.accounts.network(SPOTIFY);
+        self.accounts.set_connect_watcher(watcher);
+    }
+
+    /// Returns the latest Spotify Connect state snapshot.
+    pub fn connect_state(&self) -> ConnectState {
+        let _inside = self.runtime.enter();
+        self.accounts
+            .network(SPOTIFY)
+            .map(|network| network.connect_state())
+            .unwrap_or_default()
+    }
+
+    /// Transfers Spotify playback to `device_id`, or back to this phone when `None`.
+    pub fn connect_transfer(&self, device_id: Option<String>) {
+        let _inside = self.runtime.enter();
+        if let Some(network) = self.accounts.network(SPOTIFY) {
+            network.transfer(device_id);
+        }
+    }
+
+    /// Sets volume (0..=100) on the active remote Spotify Connect device.
+    pub fn connect_set_volume(&self, percent: u8) {
+        let _inside = self.runtime.enter();
+        if let Some(network) = self.accounts.network(SPOTIFY) {
+            network.set_remote_volume(percent);
+        }
+    }
+
+    /// Toggles play/pause on the active remote Spotify Connect device.
+    pub fn connect_toggle_play(&self) {
+        let _inside = self.runtime.enter();
+        if let Some(network) = self.accounts.network(SPOTIFY) {
+            network.takes(&Command::Toggle);
+        }
+    }
+
+    /// Skips to the next track on the active remote Spotify Connect device.
+    pub fn connect_next(&self) {
+        let _inside = self.runtime.enter();
+        if let Some(network) = self.accounts.network(SPOTIFY) {
+            network.takes(&Command::Next);
+        }
+    }
+
+    /// Skips back on the active remote Spotify Connect device.
+    pub fn connect_previous(&self) {
+        let _inside = self.runtime.enter();
+        if let Some(network) = self.accounts.network(SPOTIFY) {
+            network.takes(&Command::Previous);
+        }
     }
 }
 

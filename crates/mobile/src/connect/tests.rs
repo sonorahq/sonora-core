@@ -492,3 +492,253 @@ fn only_spotify_turns_to_devices() {
             .any(turns_to_devices)
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn publish_mode_activates_when_enabled_and_observe_wins_for_denied_devices() {
+    let (link, mut requests, _reports) = Connect::new("phone".into());
+    let network = Network::new();
+    network.attach(Arc::new(link));
+    network.configure(true, "Sonora (Pixel)".into());
+    tokio::time::sleep(Duration::from_millis(1)).await;
+
+    let mut seen = Vec::new();
+    while let Ok(req) = requests.try_recv() {
+        match req {
+            Request::Rename(Naming::Custom(name)) => seen.push(format!("rename:{name}")),
+            Request::Mode(Mode::Publish) => seen.push("publish".into()),
+            Request::Mode(Mode::Observe) => seen.push("observe".into()),
+            Request::Mode(Mode::Off) => seen.push("off".into()),
+            _ => {}
+        }
+    }
+    assert_eq!(seen, vec!["rename:Sonora (Pixel)", "publish"]);
+
+    network.configure(false, "Sonora (Pixel)".into());
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let mut off = false;
+    while let Ok(req) = requests.try_recv() {
+        if matches!(req, Request::Mode(Mode::Off)) {
+            off = true;
+        }
+    }
+    assert!(off);
+
+    network.configure(true, "Sonora (Pixel)".into());
+    network.choose((&rehearsal::speaker()).into());
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let mut last_mode = None;
+    while let Ok(req) = requests.try_recv() {
+        if let Request::Mode(mode) = req {
+            last_mode = Some(match mode {
+                Mode::Observe => "observe",
+                Mode::Publish => "publish",
+                Mode::Off => "off",
+            });
+        }
+    }
+    assert_eq!(last_mode, Some("observe"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn connect_watcher_receives_volume_notices_and_transfer_commands() {
+    #[derive(Default)]
+    struct Seen {
+        states: Mutex<Vec<ConnectState>>,
+        volumes: Mutex<Vec<u8>>,
+        notices: Mutex<Vec<ConnectNotice>>,
+    }
+    impl ConnectWatcher for Seen {
+        fn state_changed(&self, state: ConnectState) {
+            self.states.lock().unwrap().push(state);
+        }
+        fn volume(&self, percent: u8) {
+            self.volumes.lock().unwrap().push(percent);
+        }
+        fn notice(&self, notice: ConnectNotice) {
+            self.notices.lock().unwrap().push(notice);
+        }
+    }
+
+    let (link, mut requests, reports) = Connect::new("phone".into());
+    let network = Network::new();
+    network.configure(true, "Sonora (Pixel)".into());
+    network.attach(Arc::new(link));
+    let watcher = Arc::new(Seen::default());
+    network.set_connect_watcher(watcher.clone());
+
+    reports.send(Event::Command(Order::Volume(0.5))).unwrap();
+    reports
+        .send(Event::TransferFailed("speaker".into()))
+        .unwrap();
+    let roster = Roster {
+        devices: vec![rehearsal::speaker()],
+        elsewhere: Some(Elsewhere {
+            device: rehearsal::speaker(),
+            state: Arc::new(Snapshot {
+                playing: true,
+                volume: 0.4,
+                ..Default::default()
+            }),
+            ours: false,
+        }),
+    };
+    reports.send(Event::Roster(roster)).unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    assert_eq!(*watcher.volumes.lock().unwrap(), vec![50]);
+    assert_eq!(
+        *watcher.notices.lock().unwrap(),
+        vec![ConnectNotice::TransferFailed]
+    );
+    let latest = watcher.states.lock().unwrap().last().cloned().unwrap();
+    assert!(latest.available && latest.enabled && latest.remote_playing);
+    assert_eq!(latest.active_device.as_ref().unwrap().id, "speaker");
+    assert_eq!(latest.active_device.as_ref().unwrap().volume, Some(40));
+
+    // Outgoing volume + transfer + tapped transport forwarding.
+    network.set_remote_volume(65);
+    assert!(network.takes(&Command::Tapped(1, Box::new(Command::Toggle))));
+    network.transfer(Some("speaker".into()));
+    network.transfer(None);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    let mut controls = Vec::new();
+    let mut transfers = Vec::new();
+    while let Ok(req) = requests.try_recv() {
+        match req {
+            Request::Control(id, Order::Volume(v)) => {
+                controls.push(format!("vol:{id}:{:.2}", v));
+            }
+            Request::Control(id, Order::Pause) => controls.push(format!("pause:{id}")),
+            Request::Transfer(id) => transfers.push(id),
+            _ => {}
+        }
+    }
+    assert_eq!(controls, vec!["vol:speaker:0.65", "pause:speaker"]);
+    assert_eq!(transfers, vec!["speaker", "phone"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn publish_deduplicates_snapshots_and_resets_on_off() {
+    let (link, mut requests, _reports) = Connect::new("phone".into());
+    let network = Network::new();
+    network.configure(true, "Sonora (Pixel)".into());
+    network.attach(Arc::new(link));
+
+    let snap1 = Arc::new(Snapshot {
+        playing: true,
+        volume: 0.5,
+        position: Duration::from_secs(10),
+        track: Some(QueuedTrack::new("t1".into(), false)),
+        ..Default::default()
+    });
+    // The same snapshot twice, and one that says nothing new: it goes out once.
+    network.publish(Some(snap1.clone()));
+    network.publish(Some(snap1.clone()));
+    network.publish(Some(Arc::new(Snapshot {
+        volume: 0.502,
+        position: Duration::from_secs(11),
+        ..(*snap1).clone()
+    })));
+    assert_eq!(published(&mut requests, |_| true), 1);
+
+    // A pause is news.
+    network.publish(Some(Arc::new(Snapshot {
+        playing: false,
+        ..(*snap1).clone()
+    })));
+    assert_eq!(published(&mut requests, |_| true), 1);
+
+    // Clearing what was published goes out once, however often it is said.
+    network.publish(None);
+    network.publish(None);
+    assert_eq!(published(&mut requests, |snapshot| snapshot.is_none()), 1);
+
+    // Turning Connect off forgets what was published, so it goes out again afterwards.
+    network.configure(false, "Sonora (Pixel)".into());
+    network.configure(true, "Sonora (Pixel)".into());
+    assert_eq!(published(&mut requests, |_| true), 0);
+    network.publish(Some(snap1));
+    assert_eq!(published(&mut requests, |_| true), 1);
+}
+
+/// How many snapshots `wanted` saw published since the last call.
+fn published(
+    requests: &mut UnboundedReceiver<Request>,
+    wanted: impl Fn(&Option<Arc<Snapshot>>) -> bool,
+) -> usize {
+    let mut count = 0;
+    while let Ok(request) = requests.try_recv() {
+        if let Request::Publish(snapshot) = request
+            && wanted(&snapshot)
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_toggle_optimistically_updates_playing_and_transfer_releases_claim() {
+    #[derive(Default)]
+    struct Seen(Mutex<Vec<ConnectState>>);
+    impl ConnectWatcher for Seen {
+        fn state_changed(&self, state: ConnectState) {
+            self.0.lock().unwrap().push(state);
+        }
+        fn volume(&self, _percent: u8) {}
+        fn notice(&self, _notice: ConnectNotice) {}
+    }
+
+    let (link, mut requests, reports) = Connect::new("phone".into());
+    let network = Network::new();
+    network.configure(true, "Sonora (Pixel)".into());
+    network.attach(Arc::new(link));
+    let watcher = Arc::new(Seen::default());
+    network.set_connect_watcher(watcher.clone());
+
+    let roster = Roster {
+        devices: vec![rehearsal::speaker()],
+        elsewhere: Some(Elsewhere {
+            device: rehearsal::speaker(),
+            state: Arc::new(Snapshot {
+                playing: true,
+                ..Default::default()
+            }),
+            ours: false,
+        }),
+    };
+    reports.send(Event::Roster(roster)).unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let latest = watcher.0.lock().unwrap().last().cloned().unwrap();
+    assert!(latest.remote_playing);
+    while requests.try_recv().is_ok() {}
+
+    // A tap pauses the device with the screen following along, and the next one plays it again.
+    assert!(network.takes(&Command::Toggle));
+    assert!(!watcher.0.lock().unwrap().last().unwrap().remote_playing);
+    assert_eq!(controls(&mut requests), vec!["pause:speaker"]);
+
+    assert!(network.takes(&Command::Toggle));
+    assert!(watcher.0.lock().unwrap().last().unwrap().remote_playing);
+    assert_eq!(controls(&mut requests), vec!["play:speaker"]);
+
+    // Music taken back to this phone is carried out here, and handed on once it left again.
+    network.transfer(None);
+    assert!(!network.takes(&Command::Next));
+    network.transfer(Some("speaker".into()));
+    assert!(network.takes(&Command::Next));
+}
+
+/// The transport commands the device was given since the last call.
+fn controls(requests: &mut UnboundedReceiver<Request>) -> Vec<String> {
+    let mut controls = Vec::new();
+    while let Ok(request) = requests.try_recv() {
+        match request {
+            Request::Control(id, Order::Play) => controls.push(format!("play:{id}")),
+            Request::Control(id, Order::Pause) => controls.push(format!("pause:{id}")),
+            _ => {}
+        }
+    }
+    controls
+}
