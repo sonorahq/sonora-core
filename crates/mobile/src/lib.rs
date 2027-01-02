@@ -68,10 +68,7 @@ pub use catalogue::ArtistSink;
 pub use checks::BrowserCheck;
 pub use collections::{Abilities, LibraryIds, QueueAnswer, QueuePlace, SongCredit};
 pub use comments::{CommentSheet, CommentThread, SongComment, SongComments, TimedComment};
-pub use connect::{
-    ConnectDevice, ConnectNotice, ConnectState, ConnectWatcher, DeviceWatcher, PlaybackDevice,
-    PlaybackDeviceKind,
-};
+pub use connect::{DeviceWatcher, PlaybackDevice, PlaybackDeviceKind};
 pub use covers::cover_key;
 pub use downloads::{
     CollectionDownload, CollectionKind, DownloadList, DownloadPause, DownloadSettings,
@@ -106,8 +103,9 @@ pub use session::{
     SignInRequest, WebSignIn,
 };
 pub use settings::{
-    EqualizerPreset, EqualizerSound, LyricsSource, Preferences, SessionServer, StreamAsk,
-    StreamChoice, StreamFormat, StreamLevel, StreamNetwork, StreamOffer,
+    EqualizerPreset, EqualizerSound, LyricsSource, Preferences, SessionServer,
+    SpotifyConnectPreferences, StreamAsk, StreamChoice, StreamFormat, StreamLevel, StreamNetwork,
+    StreamOffer,
 };
 pub use song::{
     CreditGroup, CreditedPerson, DescriptionPart, KeptSong, Person, SongArtist, SongAudience,
@@ -411,7 +409,10 @@ impl Sonora {
             metered: Box::new(move || link.link().metered),
             player: player.clone(),
         });
-        accounts.set_player(player.clone());
+        let attending = following.clone();
+        runtime.spawn(async move {
+            guard::lasting("the device networks", || attending.attend()).await;
+        });
         log::info!(
             "core: started with {} providers",
             accounts.providers().len()
@@ -459,8 +460,6 @@ impl Sonora {
             .run(async move { accounts.restore(&restored).await })
             .await?;
         if account.is_some() {
-            let _inside = self.runtime.enter();
-            self.accounts.network(&slug);
             self.player.send(Command::Adopt(slug));
         }
         Ok(account)
@@ -509,10 +508,6 @@ impl Sonora {
             })
             .await?;
         self.welcome(&slug, before);
-        {
-            let _inside = self.runtime.enter();
-            self.accounts.network(&slug);
-        }
         self.player.send(Command::Adopt(slug));
         Ok(account)
     }
@@ -543,7 +538,6 @@ impl Sonora {
         }
         // Whatever reads for the account ends up nowhere once it is gone, so the pages go after it.
         self.accounts.sign_out(&slug);
-        self.accounts.clear_connect_account(&slug);
         self.pages.forget(&slug);
         self.covers.forget(&slug);
     }

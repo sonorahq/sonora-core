@@ -17,6 +17,7 @@ use music::connect::{
 };
 use reqwest::Method;
 use serde::Deserialize;
+use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
@@ -27,6 +28,8 @@ use crate::wire;
 
 /// How often the other sessions are read.
 const ROSTER_EVERY: Duration = Duration::from_secs(10);
+/// How long a session gets to do what it was asked before the sessions are read again.
+const ANSWERED: Duration = Duration::from_millis(1200);
 /// Sessions that have not been heard from for this long are left off the device list.
 const ACTIVE_WITHIN: u64 = 960;
 /// How long to wait before opening the WebSocket again after it closed.
@@ -77,6 +80,8 @@ struct Shared {
     sessions: Mutex<Vec<Session>>,
     /// The volume a remote mute took away, which an unmute gives back.
     muted_from: Mutex<Option<f32>>,
+    /// Has the sessions read again soon, since one of them was just asked for something.
+    asked: Notify,
 }
 
 struct Worker {
@@ -109,8 +114,14 @@ impl Worker {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = now;
             }
-            Request::Transfer(device) => self.transfer(&device).await?,
-            Request::Control(device, command) => control(&self.client, &device, command).await?,
+            Request::Transfer(device) => {
+                self.transfer(&device).await?;
+                self.shared.asked.notify_one();
+            }
+            Request::Control(device, command) => {
+                control(&self.client, &device, command).await?;
+                self.shared.asked.notify_one();
+            }
             Request::Jump { .. } => {}
             Request::Peek(_) => {
                 self.out.send(Event::Invite(None::<Invite>)).ok();
@@ -171,17 +182,17 @@ impl Worker {
 
     /// Moves playback to `device`. To this device it takes over what the other app plays and
     /// stops it there. To another app it hands over the queue and the place in the track, and
-    /// lets go of it here.
+    /// lets go of it here, or stops it in the app that had it.
     async fn transfer(&self, device: &str) -> Result<()> {
+        let playing = playing(
+            &self
+                .shared
+                .sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+        .map(|(session, state)| (session.id.clone(), state));
         if device == self.client.device_id() {
-            let playing = playing(
-                &self
-                    .shared
-                    .sessions
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner),
-            )
-            .map(|(session, state)| (session.id.clone(), state));
             let Some((session, state)) = playing else {
                 return Ok(());
             };
@@ -202,7 +213,12 @@ impl Worker {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let Some(now) = now else {
-            return Ok(());
+            let Some((session, state)) = playing.filter(|(session, _)| session != device) else {
+                return Ok(());
+            };
+            play_on(&self.client, device, &state, state.live_position()).await?;
+            let path = format!("/Sessions/{session}/Playing/Stop");
+            return self.client.request(Method::POST, &path, None).await;
         };
         play_on(&self.client, device, &now, now.live_position()).await?;
         self.out.send(Event::Command(Command::Released)).ok();
@@ -601,7 +617,10 @@ async fn poll(client: JellyfinClient, out: UnboundedSender<Event>, shared: Arc<S
             }
             Err(error) => log::info!("jellyfin: cannot read the other sessions: {error:#}"),
         }
-        tokio::time::sleep(ROSTER_EVERY).await;
+        tokio::select! {
+            () = tokio::time::sleep(ROSTER_EVERY) => {}
+            () = shared.asked.notified() => tokio::time::sleep(ANSWERED).await,
+        }
     }
 }
 

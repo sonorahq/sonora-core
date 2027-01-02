@@ -12,6 +12,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use lyrics::Preference;
 use lyrics::romanize::{Reading, Scripts};
+use music::connect::Naming;
 use music::equalizer::{Curve, Edit, EqualizerWriter, Preset, TONE_RANGE, Tone};
 use music::features::{AiMarks, Keeps, Qualities, SkipSegments, Transcodes};
 use music::{Ask, Codec, Encoding, Offer, Quality, Transcode, Tuning, credentials};
@@ -22,6 +23,8 @@ use crate::keeper::{Writer, lenient};
 use crate::player::Command;
 use crate::session::Accounts;
 use crate::{Sonora, apple};
+
+const SPOTIFY: &str = "spotify";
 
 /// Every lyrics source by the name its provider reports, in the order the desktop app prefers
 /// them. Its first one, the lyrics in local files, has no use on the phone.
@@ -303,12 +306,12 @@ impl Default for Remote {
     }
 }
 
-/// Spotify Connect on this phone: whether it lists itself and what name it uses.
+/// How Spotify's own apps list the phone among the devices of the account.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct SpotifyConnect {
     on: bool,
-    /// Empty uses the phone's own name supplied by the app.
+    /// What the listener calls the phone there. Empty for the name it has anyway.
     name: String,
 }
 
@@ -343,6 +346,8 @@ pub(crate) struct Settings {
     writer: Writer,
     /// Whether the phone is on mobile data or another network that is paid by the byte.
     metered: AtomicBool,
+    /// What the system calls the phone, once the app said so.
+    phone: Mutex<String>,
 }
 
 struct Held {
@@ -370,6 +375,7 @@ impl Settings {
             held: Mutex::new(Held { values, equalizer }),
             writer: Writer::new(file),
             metered: AtomicBool::new(false),
+            phone: Mutex::default(),
         }
     }
 
@@ -547,19 +553,34 @@ impl Settings {
         self.change(|values| mark(&mut values.scrobbling.skip_providers, slug, !on));
     }
 
-    pub fn spotify_connect(&self) -> bool {
-        self.read(|values| values.spotify_connect.on)
+    /// Whether the phone joins the device network of the service of this `kind`.
+    pub fn joins(&self, kind: &str) -> bool {
+        kind != SPOTIFY || self.read(|values| values.spotify_connect.on)
     }
 
-    pub fn spotify_connect_name(&self) -> String {
-        self.read(|values| values.spotify_connect.name.clone())
+    /// What the device network of the service of this `kind` calls the phone.
+    pub fn naming(&self, kind: &str) -> Naming {
+        let chosen = self.read(|values| values.spotify_connect.name.clone());
+        if kind == SPOTIFY && !chosen.is_empty() {
+            return Naming::Custom(chosen);
+        }
+        let phone = self.phone.lock().unwrap_or_else(PoisonError::into_inner);
+        match phone.is_empty() {
+            true => Naming::App,
+            false => Naming::Custom(format!("Sonora ({phone})")),
+        }
     }
 
-    pub fn set_spotify_connect(&self, on: bool) {
+    fn set_phone(&self, name: &str) {
+        let mut phone = self.phone.lock().unwrap_or_else(PoisonError::into_inner);
+        *phone = name.trim().to_owned();
+    }
+
+    fn set_spotify_connect(&self, on: bool) {
         self.change(|values| values.spotify_connect.on = on);
     }
 
-    pub fn set_spotify_connect_name(&self, name: String) {
+    fn set_spotify_connect_name(&self, name: &str) {
         self.change(|values| values.spotify_connect.name = name.trim().to_owned());
     }
 
@@ -741,10 +762,16 @@ pub struct Preferences {
     pub scrobbles: Option<bool>,
     pub lyrics: LyricsPreferences,
     pub sessions: SessionServer,
-    /// Whether Spotify Connect lists this phone. Nothing unless the shown account is Spotify.
-    pub spotify_connect: Option<bool>,
-    /// Custom Spotify Connect device name, empty to use the phone's name. Nothing unless Spotify.
-    pub spotify_connect_name: Option<String>,
+    /// Nothing unless the account on show is from Spotify.
+    pub spotify_connect: Option<SpotifyConnectPreferences>,
+}
+
+/// How Spotify's own apps list the phone.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct SpotifyConnectPreferences {
+    pub on: bool,
+    /// What the listener calls the phone there. Empty for the name it has anyway.
+    pub name: String,
 }
 
 /// The server Sonora Sessions go through.
@@ -1154,12 +1181,13 @@ pub(crate) fn preferences(accounts: &Accounts) -> Preferences {
         }),
         spotify_connect: shown
             .as_deref()
-            .filter(|slug| credentials::kind(slug) == "spotify")
-            .map(|_| settings.spotify_connect()),
-        spotify_connect_name: shown
-            .as_deref()
-            .filter(|slug| credentials::kind(slug) == "spotify")
-            .map(|_| settings.spotify_connect_name()),
+            .filter(|slug| credentials::kind(slug) == SPOTIFY)
+            .map(|_| {
+                settings.read(|values| SpotifyConnectPreferences {
+                    on: values.spotify_connect.on,
+                    name: values.spotify_connect.name.clone(),
+                })
+            }),
     }
 }
 
@@ -1398,24 +1426,23 @@ impl Sonora {
         self.accounts.settings.set_scrobbles(&slug, on);
     }
 
-    /// Enables or disables listing this phone as a Spotify Connect device.
+    /// Switches whether Spotify's own apps list the phone among the devices of the account. Without it the phone
+    /// does not see those devices either.
     pub fn set_spotify_connect(&self, on: bool) {
         self.accounts.settings.set_spotify_connect(on);
-        let _inside = self.runtime.enter();
-        self.accounts.configure_connect();
+        self.player.stage().listing_changed();
     }
 
-    /// Sets a custom device name for Spotify Connect. An empty string falls back to the phone name.
+    /// Sets what Spotify's own apps call the phone. An empty `name` stands for the one it has anyway.
     pub fn set_spotify_connect_name(&self, name: String) {
-        self.accounts.settings.set_spotify_connect_name(name);
-        let _inside = self.runtime.enter();
-        self.accounts.configure_connect();
+        self.accounts.settings.set_spotify_connect_name(&name);
+        self.player.stage().listing_changed();
     }
 
-    /// Tells the core the phone's display name for Spotify Connect when no custom name is set.
-    pub fn set_device_name(&self, name: String) {
-        let _inside = self.runtime.enter();
-        self.accounts.set_device_name(name);
+    /// Says what the system calls the phone, which other devices list it by.
+    pub fn tell_phone_name(&self, name: String) {
+        self.accounts.settings.set_phone(&name);
+        self.player.stage().listing_changed();
     }
 }
 

@@ -335,10 +335,12 @@ pub(crate) enum Command {
     Dressed(String, HashMap<String, music::Track>),
     /// What another device of the listener asks of the player here.
     Asked(account::Order),
-    /// Replaces upcoming tracks from a Spotify Connect queue update without restarting playback.
-    SetConnectQueue {
+    /// Has the songs of the account `slug` that come next be `upcoming`, as another of its devices arranged them.
+    /// `read` says whether the songs the phone does not know were read already.
+    Rearrange {
+        slug: String,
         upcoming: Vec<music::connect::QueuedTrack>,
-        fetched: bool,
+        read: bool,
     },
     /// Fetches a song another device plays, so it starts at once when the listener goes on with it.
     Warm {
@@ -545,7 +547,7 @@ impl Handle {
 
     /// Has another device carry `command` out, when one is on the stage and it is about the player there.
     fn passes_on(&self, command: &Command) -> bool {
-        let passed = self.stage.takes(command) || self.accounts.connect_takes(command);
+        let passed = self.stage.takes(command);
         if passed && command.overtakes() {
             self.claim();
         }
@@ -558,18 +560,6 @@ impl Handle {
             self.claim();
         }
         self.commands.send(command).ok();
-    }
-
-    pub(crate) fn accounts_signed(&self, slug: &str) -> anyhow::Result<Arc<crate::session::Signed>> {
-        self.accounts.signed(slug)
-    }
-
-    pub(crate) fn pooled_track(&self, slug: &str, id: &str) -> Option<music::Track> {
-        self.accounts.pooled(slug, &[id.to_owned()]).into_iter().next()
-    }
-
-    pub(crate) fn copy_track(&self, slug: &str, track: &music::Track) -> crate::models::Track {
-        self.accounts.copier(slug).track(track)
     }
 
     /// Takes in what one of the phone's own players reports about itself, such as Apple's. It is never about
@@ -670,7 +660,8 @@ pub(crate) fn start(
     runtime.spawn(deck.run(incoming));
     let follower = stage.clone();
     runtime.spawn(async move { follower.follow_accounts().await });
-    Handle {
+    let heard = accounts.heard();
+    let handle = Handle {
         commands,
         shown,
         starts: Arc::default(),
@@ -678,7 +669,16 @@ pub(crate) fn start(
         accounts,
         stock,
         stage,
+    };
+    if let Some(mut heard) = heard {
+        let hearer = handle.clone();
+        runtime.spawn(async move {
+            while let Some((slug, event)) = heard.recv().await {
+                hearer.hear(&slug, event);
+            }
+        });
     }
+    handle
 }
 
 /// A play as the history knows it.
@@ -1101,7 +1101,6 @@ impl Deck {
         let (now, listened) = (self.now(), self.streams.listened());
         self.reports.follow(playing, jumped, now, listened);
         self.tell_account();
-        self.tell_connect();
         self.count_play();
         self.pass_sections();
         self.wind_down();
@@ -1128,9 +1127,11 @@ impl Deck {
             Command::Dressed(slug, songs) => self.dress(&slug, &songs),
             // it was put in the player's own terms already
             Command::Asked(_) => {}
-            Command::SetConnectQueue { upcoming, fetched } => {
-                self.set_connect_queue(upcoming, fetched)
-            }
+            Command::Rearrange {
+                slug,
+                upcoming,
+                read,
+            } => self.rearrange(&slug, upcoming, read),
             Command::Warm { slug, id } => self.warm(&slug, &id),
             Command::PlayAny {
                 slug,

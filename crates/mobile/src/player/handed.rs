@@ -181,100 +181,59 @@ impl Deck {
         (self.teller)(now);
     }
 
-    /// Publishes local Spotify playback state to Spotify Connect, or clears it when idle or on
-    /// another service.
-    pub(super) fn tell_connect(&mut self) {
-        if self.remote().is_some() {
+    /// Has the songs of the account `slug` that come next be `upcoming`, while the current one plays on. Songs
+    /// the phone does not know are read first.
+    pub(super) fn rearrange(&mut self, slug: &str, upcoming: Vec<QueuedTrack>, read: bool) {
+        if self.playing_slug().as_deref() != Some(slug) {
             return;
         }
-        let Some(line) = self.line() else {
-            self.accounts.publish_connect(None);
-            return;
-        };
-        if !connect::turns_to_devices(&line.slug) {
-            self.accounts.publish_connect(None);
-            return;
-        }
-        let volume = self.told_volume().map_or(1., |v| f32::from(v) / 100.);
-        let state = Arc::new(Snapshot {
-            volume,
-            ..(*line.state).clone()
-        });
-        self.accounts.publish_connect(Some(state));
-    }
-
-    /// Replaces upcoming tracks from a Spotify Connect queue update without restarting the song
-    /// that plays now. The songs of it that are not pooled here yet are read from the account first.
-    pub(super) fn set_connect_queue(&mut self, upcoming: Vec<QueuedTrack>, fetched: bool) {
-        let Some(slug) = self.playing_slug() else {
-            return;
-        };
-        let ids: Vec<String> = upcoming.iter().map(|row| row.id.clone()).collect();
-        let known: HashMap<String, Track> = self
-            .accounts
-            .pooled(&slug, &ids)
-            .into_iter()
+        let ids: Vec<_> = upcoming.iter().map(|row| row.id.clone()).collect();
+        let known = self.accounts.pooled(slug, &ids).into_iter();
+        let known: HashMap<_, _> = known
             .filter_map(|track| Some((track.provider_id()?.to_owned(), track)))
             .collect();
-        let mut seen: HashSet<&String> = HashSet::new();
-        let missing: Vec<String> = ids
-            .iter()
-            .filter(|id| !known.contains_key(*id) && seen.insert(*id))
-            .cloned()
-            .collect();
-        if !fetched && !missing.is_empty() {
+        if !read && ids.iter().any(|id| !known.contains_key(id)) {
             let (accounts, commands) = (self.accounts.clone(), self.commands.clone());
+            let slug = slug.to_owned();
             tokio::spawn(async move {
-                let fetched_tracks = caught(async {
+                let missing: Vec<_> = (ids.into_iter())
+                    .filter(|id| !known.contains_key(id))
+                    .collect();
+                let songs = caught(async {
                     let signed = timeout(OPEN_PATIENCE, accounts.arrived(&slug)).await??;
                     signed.api.tracks_by_id(&missing).await
-                })
-                .await;
-                match fetched_tracks {
-                    Ok(found) => {
-                        accounts.remember(&slug, found.values().cloned().collect());
-                    }
-                    Err(error) => {
-                        log::warn!("connect: cannot read upcoming queue tracks: {error:#}");
-                    }
+                });
+                match songs.await {
+                    Ok(songs) => accounts.remember(&slug, songs.into_values().collect()),
+                    Err(error) => log::warn!("connect: cannot read a queue: {error:#}"),
                 }
-                commands
-                    .send(Command::SetConnectQueue {
-                        upcoming,
-                        fetched: true,
-                    })
-                    .ok();
+                let read = true;
+                let command = Command::Rearrange {
+                    slug,
+                    upcoming,
+                    read,
+                };
+                commands.send(command).ok();
             });
             return;
         }
-        let mut skipped = 0usize;
-        let next: Vec<(Track, QueuedTrack)> = upcoming
-            .into_iter()
-            .filter_map(|row| {
-                let Some(mut track) = known.get(&row.id).cloned() else {
-                    skipped += 1;
-                    return None;
-                };
-                if let Some(who) = &row.added_by {
-                    track.meta.edit(|meta| {
-                        meta.added_by = Some(Arc::new(music::Contributor::unnamed(who)));
-                    });
-                }
-                Some((track, row))
-            })
+        let next = (upcoming.into_iter())
+            .filter_map(|row| Some((known.get(&row.id)?.clone(), row)))
             .collect();
-        if skipped > 0 {
-            log::warn!("connect: skipped {skipped} unpooled upcoming queue tracks");
-        }
-        let past: Vec<(Track, QueuedTrack)> = self
-            .order
-            .past()
-            .cloned()
-            .zip(self.order.connect_previous())
+        let past = self.order.past().cloned();
+        let past = past.zip(self.order.connect_previous());
+        let past: Vec<_> = past
+            .filter(|(track, _)| track.provider_id().is_some())
             .collect();
+        let shown = past.len().saturating_sub(RECENT_QUEUE_LIMIT);
+        let past = past.into_iter().skip(shown).collect();
         let current = self.order.connect_current();
-        self.order
-            .replace_remote(past, current, next, Window::Handed);
+        // what the network was not told of stays behind the songs it knows
+        let reach = Window::Reported {
+            past: RECENT_QUEUE_LIMIT,
+            upcoming: UPCOMING_QUEUE_LIMIT,
+        };
+        self.order.replace_remote(past, current, next, reach);
         self.edited();
     }
 
