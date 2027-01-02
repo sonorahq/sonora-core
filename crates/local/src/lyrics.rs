@@ -95,7 +95,27 @@ fn contents(path: &Path) -> std::io::Result<String> {
     if info.len() > lyrics::LARGEST_SHEET as u64 {
         return Err(ErrorKind::FileTooLarge.into());
     }
-    fs::read_to_string(path)
+    decoded(fs::read(path)?)
+}
+
+/// The text of a sidecar. Windows editors save one as UTF-16 behind a byte order mark, and anything
+/// else has to be UTF-8.
+fn decoded(bytes: Vec<u8>) -> std::io::Result<String> {
+    let unit: fn([u8; 2]) -> u16 = match bytes.get(..2) {
+        Some([0xff, 0xfe]) => u16::from_le_bytes,
+        Some([0xfe, 0xff]) => u16::from_be_bytes,
+        _ => {
+            return String::from_utf8(bytes)
+                .map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error));
+        }
+    };
+    let units: Vec<u16> = bytes[2..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| unit(*pair))
+        .collect();
+    Ok(String::from_utf16_lossy(&units))
 }
 
 /// Timed lyrics from an `.lrc` file. A file with no timed line is read as plain text, as the
@@ -199,6 +219,18 @@ mod tests {
         .unwrap();
 
         assert_timed(read(&path).unwrap());
+    }
+
+    #[test]
+    fn a_utf16_lrc_beside_the_track_is_decoded() {
+        let text = "\u{feff}[00:01.00]So here I am\n[00:03.50]Doing it again\n";
+        for encoded in [u16::to_le_bytes, u16::to_be_bytes] {
+            let (_root, path) = track(&["LYRICS=From the tags"]);
+            let bytes: Vec<u8> = text.encode_utf16().flat_map(encoded).collect();
+            fs::write(path.with_extension("lrc"), bytes).unwrap();
+
+            assert_timed(read(&path).unwrap());
+        }
     }
 
     #[test]
