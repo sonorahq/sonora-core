@@ -105,6 +105,10 @@ const DRAIN_BUFFERS: u32 = 4;
 /// AirPlay with its two seconds of latency.
 const SPATIAL_DRAIN: Duration = Duration::from_secs(1);
 
+/// The most output latency a position takes in, so a driver that reports nonsense cannot hold the
+/// position back for good. AirPlay's two seconds fit in it.
+const LONGEST_LATENCY: Duration = Duration::from_secs(3);
+
 /// The device stream every output in the process mixes into.
 /// It runs at the rate the device runs at and closes when the last output on it drops.
 static ACTIVE_DEVICE: Mutex<Weak<Device>> = Mutex::new(Weak::new());
@@ -1017,6 +1021,16 @@ impl Stream {
         }
     }
 
+    /// How long after the mixer hands a sample over it is heard, as the system reports it.
+    fn latency(&self) -> Duration {
+        match self {
+            Self::Shared(stream) => stream.latency(),
+            // only what the system reports is taken, and the exclusive stream does not ask for it
+            #[cfg(windows)]
+            Self::Exclusive(_) => Duration::ZERO,
+        }
+    }
+
     /// Renames the stream on a sound server, which waits on the server's answer. Only
     /// PulseAudio streams have a name to change.
     fn rename(&self, name: &str) {
@@ -1113,6 +1127,11 @@ impl Output {
     /// How many frames the device may still hold after the player has handed them over.
     pub fn held(&self) -> u32 {
         self.device.info.buffer * DRAIN_BUFFERS
+    }
+
+    /// How far what is heard lags what the mixer has drawn, up to [`LONGEST_LATENCY`].
+    pub fn latency(&self) -> Duration {
+        self.device.stream.latency().min(LONGEST_LATENCY)
     }
 
     pub fn set_volume(&self, gain: f32) {
