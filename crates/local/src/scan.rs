@@ -7,7 +7,9 @@ use std::sync::Mutex;
 use std::time::{Duration, UNIX_EPOCH};
 
 use music::progress;
-use music::{Album, ItemId, ReleaseDate, SavedArtist, ScanDepth, ScanReport, Track, TrackId};
+use music::{
+    Album, ArtistRef, ItemId, ReleaseDate, SavedArtist, ScanDepth, ScanReport, Track, TrackId,
+};
 
 use super::index::{Changes, Index, Remembered};
 use super::remote;
@@ -545,7 +547,7 @@ fn look_at_folders(
 ) -> Vec<Look> {
     let named: HashSet<String> = readings
         .iter()
-        .flat_map(|reading| reading.tagged.track.artist_refs.iter())
+        .flat_map(|reading| credited(&reading.tagged))
         .map(|artist| wire::artist_id(&artist.name))
         .collect();
 
@@ -627,7 +629,7 @@ fn name_artist_art(
 ) -> (HashMap<String, String>, HashMap<String, String>) {
     let artists: HashSet<String> = readings
         .iter()
-        .flat_map(|reading| reading.tagged.track.artist_refs.iter())
+        .flat_map(|reading| credited(&reading.tagged))
         .map(|artist| wire::artist_id(&artist.name))
         .collect();
 
@@ -738,7 +740,12 @@ fn album_date(indices: &[usize], parsed: &[Tagged]) -> Option<ReleaseDate> {
         })
 }
 
-/// Groups track credits by artist id, keeping the first spelling and best available cover.
+/// Everyone the file credits, the artists of the song and then those of its album.
+fn credited(tagged: &Tagged) -> impl Iterator<Item = &ArtistRef> {
+    tagged.track.artist_refs.iter().chain(&tagged.album_artists)
+}
+
+/// Groups song and album credits by artist id, keeping the first spelling and best available cover.
 fn group_artists(
     parsed: &[Tagged],
     portraits: &HashMap<String, String>,
@@ -748,8 +755,7 @@ fn group_artists(
     let mut groups: HashMap<ItemId, Vec<usize>> = HashMap::new();
 
     for (index, tagged) in parsed.iter().enumerate() {
-        let track = &tagged.track;
-        for artist_ref in track.artist_refs.iter() {
+        for artist_ref in credited(tagged) {
             let id = artist_ref
                 .id
                 .clone()
@@ -757,16 +763,19 @@ fn group_artists(
             if !groups.contains_key(&id) {
                 order.push(id.clone());
             }
-            groups.entry(id).or_default().push(index);
+            let files = groups.entry(id).or_default();
+            if files.last() != Some(&index) {
+                files.push(index);
+            }
         }
     }
 
     // The first album that credits each artist, found in one pass rather than once per artist.
-    let mut credited: HashMap<&str, &Album> = HashMap::new();
+    let mut first_albums: HashMap<&str, &Album> = HashMap::new();
     for album in albums {
         for artist in &album.artist_refs {
             if let Some(id) = artist.id.as_ref().map(ItemId::as_str) {
-                credited.entry(id).or_insert(album);
+                first_albums.entry(id).or_insert(album);
             }
         }
     }
@@ -776,14 +785,14 @@ fn group_artists(
         .filter_map(|id| {
             let indices = groups.get(&id)?;
             let name = indices.iter().find_map(|&i| {
-                parsed[i].track.artist_refs.iter().find_map(|artist_ref| {
+                credited(&parsed[i]).find_map(|artist_ref| {
                     (artist_ref.id.as_ref() == Some(&id)).then(|| artist_ref.name.clone())
                 })
             })?;
             let cover = portraits
                 .get(id.as_str())
                 .cloned()
-                .or_else(|| credited.get(id.as_str())?.cover.clone())
+                .or_else(|| first_albums.get(id.as_str())?.cover.clone())
                 .or_else(|| {
                     indices
                         .iter()

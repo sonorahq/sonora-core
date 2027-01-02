@@ -490,7 +490,8 @@ pub trait MusicApi: Send + Sync {
     async fn set_album_saved(&self, album_id: &str, saved: bool) -> Result<()>;
     async fn saved_artists(&self) -> Result<Vec<SavedArtist>>;
 
-    /// Every artist the provider has. Only a `Shape::Catalog` provider answers.
+    /// Every artist the provider lists, which leaves out most guests on other artists' albums.
+    /// Only a `Shape::Catalog` provider answers.
     async fn all_artists(&self) -> Result<Vec<SavedArtist>> {
         Ok(Vec::new())
     }

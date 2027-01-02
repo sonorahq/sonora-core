@@ -17,6 +17,8 @@
    folder (a `CD1`/`Disc 2` folder counts as the one above it), so tracks with different features
    still make one album. Such an album is credited to the artists every track shares after
    splitting on `,`, `;`, `feat.`, `ft.` and `featuring`, or `Various Artists`.
+   The library lists the artists its albums are credited to. A guest on somebody else's album is
+   left out of that list but still has a page.
 7. Scans are incremental. The index in `cache.sqlite` keeps every file's time, size and tags and
    every folder's time, and a scan goes as deep as it is asked to. A quick scan (startup, Sonora's
    own tag edits) lists a folder whose time has not moved from the index and opens none of its
