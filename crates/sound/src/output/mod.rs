@@ -27,10 +27,10 @@
 //! app can take the device in between. A device another app plays on cannot be taken, so the
 //! stream opens shared on it instead and `hold_failure` says why.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod output_alsa;
 mod output_hog;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod output_host;
 mod output_rate;
 #[cfg(windows)]
@@ -52,7 +52,7 @@ use tokio::sync::watch;
 use crate::audio::{self, Chain};
 use crate::feed::{Player, feed};
 use output_hog::Hog;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use output_host::host;
 
 /// The buffer asked of the device, in frames at 48 kHz, as far as the device allows it, when
@@ -797,9 +797,9 @@ impl Device {
     /// looks either way, but one about to pause is looked at soon for that.
     fn poll(&self) -> Duration {
         let activity = self.activity();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let heard = output_host::served_id(&self.info.id) && output_host::hearing();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         let heard = false;
         match (activity.resting, activity.playing) {
             (Some(_), _) => DEVICE_POLL,
@@ -1020,14 +1020,14 @@ impl Stream {
     /// Renames the stream on a sound server, which waits on the server's answer. Only
     /// PulseAudio streams have a name to change.
     fn rename(&self, name: &str) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if let Self::Shared(stream) = self
             && let cpal::platform::StreamInner::PulseAudio(stream) = stream.cpal_stream().as_inner()
             && let Err(error) = stream.set_name(name)
         {
             log::debug!("output: cannot rename the stream: {error}");
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         let _ = name;
     }
 
@@ -1157,12 +1157,12 @@ pub fn devices() -> Vec<DeviceOption> {
                 direct: false,
                 sink: None,
             };
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             let option = output_host::listed(&device, option)?;
             Some(option)
         })
         .collect();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     if output_host::is_server(&host) {
         let mut sinks = output_host::sinks();
         for option in &mut options {
@@ -1198,13 +1198,13 @@ pub fn devices() -> Vec<DeviceOption> {
 pub fn retired(id: &str) -> bool {
     match plain(id).parse::<cpal::DeviceId>() {
         Err(_) => true,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         Ok(id) => {
             id.host() == cpal::HostId::Alsa
                 && !output_alsa::is_direct(id.id())
                 && output_host::is_server(&host())
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         Ok(_) => false,
     }
 }
@@ -1245,7 +1245,7 @@ pub fn open(id: Option<&str>) -> Result<Opened> {
 /// Calls the stream `name` on a sound server, now and whenever it reopens, so volume mixers can
 /// show what plays.
 pub fn name_stream(name: String) {
-    if !cfg!(target_os = "linux") {
+    if !cfg!(any(target_os = "linux", target_os = "freebsd")) {
         return;
     }
     *STREAM_NAME.lock().unwrap_or_else(PoisonError::into_inner) = Some(name);
@@ -1255,7 +1255,7 @@ pub fn name_stream(name: String) {
 /// Gives the open stream the newest name on a thread of its own, since a rename waits on the
 /// server. Does nothing until a name is set.
 fn rename_in_background() {
-    if !cfg!(target_os = "linux") {
+    if !cfg!(any(target_os = "linux", target_os = "freebsd")) {
         return;
     }
     thread::spawn(|| {
@@ -1313,7 +1313,7 @@ pub fn route(id: &str) -> Option<Route> {
 /// stream opens at can reach the hardware: Linux, macOS, and Windows in exclusive mode. Windows in
 /// shared mode sets the rate itself.
 pub const fn match_rate_supported() -> bool {
-    cfg!(any(target_os = "linux", target_os = "macos", windows))
+    cfg!(any(target_os = "linux", target_os = "freebsd", target_os = "macos", windows))
 }
 
 /// Whether a stream on the device with `id` can run at the rate of each track. Every direct device
@@ -1343,7 +1343,7 @@ pub fn is_direct(id: &str) -> bool {
     if DIRECT_COPIES {
         return id.starts_with(DIRECT);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     if let Ok(id) = id.parse::<cpal::DeviceId>() {
         return id.host() == cpal::HostId::Alsa && output_alsa::is_direct(id.id());
     }
@@ -1834,10 +1834,10 @@ pub fn failing() -> bool {
     DeviceSelection::lock().failing
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub use output_alsa::missing_bridge;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 pub fn missing_bridge() -> Option<Server> {
     None
 }
@@ -1854,7 +1854,7 @@ pub fn output_key(device: &str, port: Option<&Port>) -> String {
 /// The key an output saved by an older Sonora goes by now, or `None` when `key` is current.
 /// Device rules once keyed a sound server's sink by its bare name, which cpal now puts behind its
 /// `pulseaudio` host.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub fn upgrade_output_key(key: &str) -> Option<String> {
     let device = key.split_once('#').map_or(key, |(device, _)| device);
     if device.parse::<cpal::DeviceId>().is_ok() {
@@ -1865,32 +1865,32 @@ pub fn upgrade_output_key(key: &str) -> Option<String> {
 
 /// The key an output saved by an older Sonora goes by now. Every key is current here, since only
 /// Linux ever keyed a sound server's sink.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 pub fn upgrade_output_key(_key: &str) -> Option<String> {
     None
 }
 
 /// Whether the device with cpal id `id` is a sound server's sink.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn served(id: &str) -> bool {
     output_host::served_id(id)
 }
 
 /// Whether the device with cpal id `id` is a sound server's sink. There is no sound server here.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn served(_id: &str) -> bool {
     false
 }
 
 /// What the sound server says of the sink behind the device `id`, or `None` for any other device.
 /// It asks the server, so call it off the UI thread.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn read_sink(id: &str) -> Option<Sink> {
     output_host::sink(id)
 }
 
 /// What the sound server says of the sink behind the device `id`. There is no sound server here.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn read_sink(_id: &str) -> Option<Sink> {
     None
 }
@@ -1912,7 +1912,7 @@ fn forget_gone(host: &cpal::Host) {
 
 /// The host Sonora plays through. On Windows the calling thread joins COM's multithreaded
 /// apartment first and stays in it until it exits.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn host() -> cpal::Host {
     // Every cpal call goes through here first, so a thread joins the multithreaded apartment
     // before cpal would put it in a single-threaded one. From a single-threaded apartment WASAPI
@@ -1942,13 +1942,13 @@ fn host() -> cpal::Host {
 
 /// The id of the device the system plays its default output on, as `devices` lists it, or `None`
 /// when the default is not one of the listed devices.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn system_default(host: &cpal::Host) -> Option<String> {
     output_host::system_default(host)
 }
 
 /// The id of the device the system plays its default output on, as `devices` lists it.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn system_default(host: &cpal::Host) -> Option<String> {
     host.default_output_device()
         .and_then(|device| cpal_ident(&device))
@@ -1956,14 +1956,14 @@ fn system_default(host: &cpal::Host) -> Option<String> {
 
 /// How another program reaches the shared device `id`. Only a sound server's sink is shared on
 /// Linux.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn route_of(id: cpal::DeviceId) -> Option<Route> {
     (id.host() == cpal::HostId::PulseAudio).then(|| Route::Sink(id.id().to_owned()))
 }
 
 /// How another program reaches the shared device `id`, which cpal names by the same Core Audio
 /// UID or WASAPI endpoint id as the system does.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn route_of(id: cpal::DeviceId) -> Option<Route> {
     Some(Route::Device(id.id().to_owned()))
 }
@@ -1972,7 +1972,7 @@ fn route_of(id: cpal::DeviceId) -> Option<Route> {
 /// own device. `None` when it is not connected or `id` names nothing here.
 fn find_device(host: &cpal::Host, id: &str) -> Option<cpal::Device> {
     let id: cpal::DeviceId = plain(id).parse().ok()?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     if id.host() == cpal::HostId::Alsa {
         return output_alsa::device(host, id.id());
     }
@@ -1986,7 +1986,7 @@ fn find_device(host: &cpal::Host, id: &str) -> Option<cpal::Device> {
 /// ALSA sound card named rather than numbered, since the numbers change as cards come and go.
 fn cpal_ident(device: &cpal::Device) -> Option<String> {
     let id = device.id().ok()?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     if id.host() == cpal::HostId::Alsa {
         let pcm = output_alsa::named(id.id());
         return Some(cpal::DeviceId::new(cpal::HostId::Alsa, &pcm).to_string());
@@ -2125,7 +2125,7 @@ fn spawn_watcher(device: Weak<Device>) {
                 // read before looking, so what is announced meanwhile is looked at again
                 seen = NUDGE.count();
                 looked = Instant::now();
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                 if output_host::served_id(&device.info.id) {
                     output_host::hear_changes(|| NUDGE.wake());
                 }
@@ -2207,7 +2207,7 @@ fn is_busy(error: &anyhow::Error) -> bool {
         .is_some_and(|error| error.kind() == cpal::ErrorKind::DeviceBusy)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "freebsd")))]
 mod tests {
     use super::{Route, can_match_rate, route};
 

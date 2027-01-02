@@ -21,17 +21,17 @@
 use cpal::SupportedStreamConfig;
 use cpal::traits::DeviceTrait as _;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use super::output_host;
 
 /// The rates a device can be asked for in settings, from the lowest any music is published at to
 /// the highest any is mastered at.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 const RATES: [u32; 7] = [32_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
 
 /// The config to open `device` in, given `default`, its default one, in stereo at most. That is
 /// the device's real rate on macOS and Windows, so `wanted` is not asked for there.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 pub(crate) fn config(
     device: &cpal::Device,
     default: SupportedStreamConfig,
@@ -43,7 +43,7 @@ pub(crate) fn config(
 /// The config to open `device` in, given `default`, its default one: the same at `wanted` when
 /// the device offers it in the default's channels and sample format. A sound server is asked for
 /// stereo in float, which it mixes in anyway, and a sound card for stereo when it offers it.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub(crate) fn config(
     device: &cpal::Device,
     default: SupportedStreamConfig,
@@ -60,14 +60,14 @@ pub(crate) fn config(
 
 /// The rates `device` can be opened at in `config`, lowest first. That is only the rate it runs
 /// at on macOS and Windows, where the system sets it.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 pub(crate) fn rates(_device: &cpal::Device, config: &SupportedStreamConfig) -> Vec<u32> {
     vec![config.sample_rate()]
 }
 
 /// The rates in `RATES` that `device` can be opened at in `config`'s channels and sample format,
 /// with the rate `config` runs at, lowest first.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub(crate) fn rates(device: &cpal::Device, config: &SupportedStreamConfig) -> Vec<u32> {
     let Ok(ranges) = device.supported_output_configs() else {
         return vec![config.sample_rate()];
@@ -91,7 +91,7 @@ pub(crate) fn rates(device: &cpal::Device, config: &SupportedStreamConfig) -> Ve
 
 /// Whether `device` would now open at another rate than `rate`, the one its stream runs at, where
 /// the platform would convert the stream rather than fail it. Only a sound server on Linux does.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub(crate) fn moved(device: &cpal::Device, rate: u32, wanted: Option<u32>) -> bool {
     // ALSA's default config opens the device, which a stream on it already holds
     if !output_host::served(device) {
@@ -105,7 +105,7 @@ pub(crate) fn moved(device: &cpal::Device, rate: u32, wanted: Option<u32>) -> bo
 /// Whether `device` now runs at another rate than `rate`, the one its stream runs at. CoreAudio
 /// converts a stream that follows the system default rather than fail it, and a paused WASAPI
 /// stream never reports that the mix format changed under it.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 pub(crate) fn moved(device: &cpal::Device, rate: u32, _wanted: Option<u32>) -> bool {
     device
         .default_output_config()
@@ -113,7 +113,7 @@ pub(crate) fn moved(device: &cpal::Device, rate: u32, _wanted: Option<u32>) -> b
 }
 
 /// `config` in stereo, or mono for a mono sink, and in 32-bit float.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn for_server(config: SupportedStreamConfig) -> SupportedStreamConfig {
     SupportedStreamConfig::new(
         config.channels().min(2),
@@ -125,7 +125,7 @@ fn for_server(config: SupportedStreamConfig) -> SupportedStreamConfig {
 
 /// `config` in stereo when it has more channels. WASAPI and CoreAudio take a stereo stream on any
 /// device and map it onto the speakers, so the device is not asked.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn stereo(_device: &cpal::Device, config: SupportedStreamConfig) -> SupportedStreamConfig {
     match config.channels() > 2 {
         true => SupportedStreamConfig::new(
@@ -140,7 +140,7 @@ fn stereo(_device: &cpal::Device, config: SupportedStreamConfig) -> SupportedStr
 
 /// `config` in stereo when it has more channels and the sound card offers stereo at its rate and
 /// sample format. A card that only takes all its channels keeps them.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn stereo(device: &cpal::Device, config: SupportedStreamConfig) -> SupportedStreamConfig {
     if config.channels() <= 2 {
         return config;
@@ -168,7 +168,7 @@ fn stereo(device: &cpal::Device, config: SupportedStreamConfig) -> SupportedStre
 }
 
 /// `like` at `rate`, if the device offers that rate in its channels and sample format.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn at_rate(
     device: &cpal::Device,
     like: &SupportedStreamConfig,
