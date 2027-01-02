@@ -16,7 +16,7 @@ use crate::history::History;
 use crate::library::Libraries;
 use crate::player::far::{DeviceRow, Errand, Outbox, PATIENCE, Sent};
 use crate::player::{Command, Playback};
-use crate::settings::source_name;
+use crate::settings::{Settings, source_name};
 use crate::{CoreError, Sonora};
 
 /// How long a change waits for the ones that follow it, so a run of them goes out at once.
@@ -715,14 +715,24 @@ impl Following {
         self.unliked.notify_one();
     }
 
-    /// Signs in with a mailed code. Everything the history here holds goes to the account.
-    async fn enter(&self, server: &str, email: &str, code: &str, device: &str) -> Result<()> {
+    /// Signs in with a mailed code. Everything the history here holds goes to the account, apart from
+    /// what was played while scrobbling to it was off. That is on again before anyone hears of the sign-in.
+    async fn enter(
+        &self,
+        settings: &Settings,
+        server: &str,
+        email: &str,
+        code: &str,
+        device: &str,
+    ) -> Result<()> {
         let member = account::enter_as(server, email, code, device).await?;
         self.history.ask(|store| store.join()).await?;
         let kept = member.clone();
         tokio::task::spawn_blocking(move || account::keep(&kept))
             .await
             .context("the write stopped")??;
+        settings.set_scrobbling_on(account::SCROBBLER, true);
+        self.scrobble(true);
         {
             let mut state = self.state();
             state.member = Some(Arc::new(member));
@@ -940,14 +950,11 @@ impl Sonora {
         }
         let (following, accounts) = (self.following.clone(), self.accounts.clone());
         self.run(async move {
-            let entered = following.enter(&server, email.trim(), &code, &device).await;
-            if entered.is_ok() {
-                accounts
-                    .settings
-                    .set_scrobbling_on(account::SCROBBLER, true);
-                following.scrobble(true);
-            }
-            Ok(entry(entered))
+            Ok(entry(
+                following
+                    .enter(&accounts.settings, &server, email.trim(), &code, &device)
+                    .await,
+            ))
         })
         .await
     }

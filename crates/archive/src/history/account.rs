@@ -219,7 +219,7 @@ impl Store {
                 params![sent.upto, sent.plays, Change::Played.name()],
             )
             .context("cannot forget what the account was told")?;
-        let edited = edited(&transaction)?;
+        let edited = edited(&transaction, sent.plays)?;
 
         let History {
             cleared,
@@ -573,13 +573,16 @@ fn told(provider: &str, track_id: &str) -> String {
     }
 }
 
-/// The plays edited here that the server has not been told of yet.
-fn edited(connection: &Connection) -> Result<HashSet<PlayKey>> {
+/// The plays edited here that the server has not been told of yet. Without `plays`, the ones held back
+/// as new are left out, so a removal made elsewhere still reaches them.
+fn edited(connection: &Connection, plays: bool) -> Result<HashSet<PlayKey>> {
     connection
-        .prepare_cached("SELECT provider, track_id, played_at FROM account_changes")
+        .prepare_cached(
+            "SELECT provider, track_id, played_at FROM account_changes WHERE ?1 OR kind != ?2",
+        )
         .and_then(|mut query| {
             query
-                .query_map([], |row| {
+                .query_map(params![plays, Change::Played.name()], |row| {
                     let provider: String = row.get(0)?;
                     let track: String = row.get(1)?;
                     Ok(PlayKey {

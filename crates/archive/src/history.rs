@@ -1312,6 +1312,24 @@ mod tests {
             let (sent, changed) = exchange(&store, there);
             assert!(sent.is_empty() && changed);
 
+            // a play the account knows was heard for longer and is then removed on another device
+            let (_folder, known) = device();
+            known.join().unwrap();
+            known
+                .save("tidal:ada", "tidal", &track("known"), HOUR)
+                .unwrap();
+            let (sent, _) = exchange(&known, History::default());
+            let long = Duration::from_secs(150);
+            known
+                .heard("tidal", &TrackId::from("known"), HOUR, long, true)
+                .unwrap();
+            known.share(false);
+            let removal = History {
+                removed: vec![sent.plays[0].key()],
+                ..History::default()
+            };
+            assert!(exchange(&known, removal).1 && names(&known, None).is_empty());
+
             play("going on", 5 * HOUR);
             store.share(true);
             hear("going on", 5 * HOUR);
