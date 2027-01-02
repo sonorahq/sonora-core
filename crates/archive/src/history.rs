@@ -6,6 +6,7 @@ mod account;
 mod loves;
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,7 +19,7 @@ use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params, 
 use storage::Database;
 use wire::SAME_PLAY_MS;
 
-use account::{Change, following, hear, note, unhear};
+use account::{Change, following, hear, note, release, unhear, withhold};
 
 pub use account::{ELSEWHERE, Outgoing};
 pub use loves::{Favorite, Untold};
@@ -63,6 +64,8 @@ pub struct Store {
     covers: Arc<Covers>,
     /// Runs [`strip`] before anything else touches the log.
     stripped: Arc<Once>,
+    /// Whether the Sonora account is told of plays and favorites. See [`Self::share`].
+    shares: Arc<AtomicBool>,
 }
 
 impl Store {
@@ -72,7 +75,20 @@ impl Store {
             database,
             covers,
             stripped: Arc::default(),
+            shares: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    /// Whether the Sonora account is told of the plays and favorites of this device, for every clone
+    /// of this store. A play made while it is not stays on this device for good. Plays and favorites
+    /// that waited to be sent before go out once it is told again. Removals are always sent, and the
+    /// plays of other devices always come in.
+    pub fn share(&self, on: bool) {
+        self.shares.store(on, Ordering::SeqCst);
+    }
+
+    fn shares(&self) -> bool {
+        self.shares.load(Ordering::SeqCst)
     }
 
     fn open(&self) -> Result<Connection> {
@@ -94,21 +110,20 @@ impl Store {
         if self.insert(&connection, scope, provider, track, played_at)?
             && let Some(id) = &track.id
         {
+            let id = id.to_string();
             // a play that began on another device and goes on here
-            connection
+            let taken_over = connection
                 .execute(
                     "DELETE FROM plays
                      WHERE scope = ? AND provider = ? AND track_id = ? AND played_at = ?",
-                    params![ELSEWHERE, provider, id.to_string(), played_at],
+                    params![ELSEWHERE, provider, id, played_at],
                 )
                 .context("cannot take over a play")?;
-            note(
-                &connection,
-                Change::Played,
-                provider,
-                &id.to_string(),
-                played_at,
-            )?;
+            // the account knows that one already
+            if taken_over == 0 && !self.shares() {
+                withhold(&connection, provider, &id, played_at)?;
+            }
+            note(&connection, Change::Played, provider, &id, played_at)?;
         }
         self.prune(scope)
     }
@@ -126,6 +141,10 @@ impl Store {
         let id = id.to_string();
         let heard = heard.as_millis().min(i64::MAX as u128) as i64;
         hear(&connection, provider, &id, played_at, Some(heard), counted)?;
+        // the play was still going on when sharing was switched on
+        if self.shares() {
+            release(&connection, provider, &id, played_at)?;
+        }
         note(&connection, Change::Played, provider, &id, played_at)
     }
 
@@ -195,6 +214,9 @@ impl Store {
             if self.insert(&transaction, scope, provider, track, played_at)? {
                 // a provider remembers what was really listened to
                 hear(&transaction, provider, &track_id, played_at, None, true)?;
+                if !self.shares() {
+                    withhold(&transaction, provider, &track_id, played_at)?;
+                }
                 note(&transaction, Change::Played, provider, &track_id, played_at)?;
                 kept.push(track.clone());
             }
@@ -1254,6 +1276,57 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(here, 2);
+        }
+
+        #[test]
+        fn plays_made_while_sharing_is_off_never_reach_the_account() {
+            let (_folder, store) = device();
+            let play = |id: &str, at: i64| {
+                store.save("tidal:ada", "tidal", &track(id), at).unwrap();
+            };
+            let hear = |id: &str, at: i64| {
+                let long = Duration::from_secs(150);
+                store
+                    .heard("tidal", &TrackId::from(id), at, long, true)
+                    .unwrap();
+            };
+            let told = |history: &History| -> Vec<String> {
+                let plays = history.plays.iter();
+                plays.map(|play| play.song.track.clone()).collect()
+            };
+            store.join().unwrap();
+            play("waiting", HOUR);
+            store.share(false);
+            play("off", 2 * HOUR);
+            hear("off", 2 * HOUR);
+            play("removed", 3 * HOUR);
+            store.remove("tidal:ada", "tidal", "removed", None).unwrap();
+
+            // what other devices played comes in all the same
+            let (_phone_folder, phone) = device();
+            phone.join().unwrap();
+            phone
+                .save("tidal:ada", "tidal", &track("elsewhere"), 4 * HOUR)
+                .unwrap();
+            let (there, _) = exchange(&phone, History::default());
+            let (sent, changed) = exchange(&store, there);
+            assert!(sent.is_empty() && changed);
+
+            play("going on", 5 * HOUR);
+            store.share(true);
+            hear("going on", 5 * HOUR);
+            play("on", 6 * HOUR);
+            let (sent, _) = exchange(&store, History::default());
+            assert_eq!(told(&sent), ["waiting", "going on", "on"]);
+
+            // another sign-in hands over the log without them
+            store.leave().unwrap();
+            store.join().unwrap();
+            let (sent, _) = exchange(&store, History::default());
+            assert_eq!(told(&sent), ["waiting", "going on", "on"]);
+            let rows = store.remove("tidal:ada", "tidal", "off", None).unwrap();
+            store.put(&rows).unwrap();
+            assert!(store.outgoing().unwrap().unwrap().asked.history.is_empty());
         }
 
         #[test]

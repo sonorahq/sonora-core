@@ -366,6 +366,7 @@ impl Sonora {
             history.clone(),
             outbox.clone(),
             accounts.settings.remote(),
+            accounts.settings.scrobbling_on(account::SCROBBLER),
         ));
         let (syncing, telling) = (following.clone(), following.clone());
         runtime.spawn(async move {

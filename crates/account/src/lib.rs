@@ -40,6 +40,8 @@ pub use wire::{
 
 /// The official server.
 pub const OFFICIAL: &str = "https://sono.rs";
+/// What the account goes by among the scrobbling services, in the settings of every app.
+pub const SCROBBLER: &str = "sonora";
 /// The folder the sign-in is kept in, among those of the providers.
 const FOLDER: &str = "sonora";
 /// How long a request waits for its answer.
