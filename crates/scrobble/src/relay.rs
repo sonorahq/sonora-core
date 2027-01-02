@@ -3,14 +3,14 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use music::features::{PublicService, ServiceIds};
 use music::{Features, MediaKind, MusicApi, Report, Track};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
-use crate::{Account, KeyRefused, Play, Service, Source, SourceIds};
+use crate::{Account, KeyRefused, Play, Service, Source, SourceIds, Temporary};
 
 /// How often a playing track's position is repeated to its provider, as Plex's own players do,
 /// so the server's playhead moves between a start, a pause, a seek and a stop.
@@ -18,6 +18,13 @@ pub const BEAT: Duration = Duration::from_secs(10);
 /// How close to its end a track has to have been last heard for leaving it to count as having
 /// played through, since the position is only read on ticks.
 pub const NEAR_END: Duration = Duration::from_secs(3);
+/// How long a change of what plays waits before each new attempt, after a failure that may pass
+/// such as an outage. Past the last one it is dropped, and the next change tries again.
+const RETRY: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+];
 
 /// One state report on its way to the provider that served the track.
 pub type Reported = (Arc<dyn MusicApi>, String, Report, Duration);
@@ -136,27 +143,65 @@ pub fn tell(
 ) -> mpsc::UnboundedSender<Told> {
     let (sender, mut queued) = mpsc::unbounded_channel::<Told>();
     runtime.spawn(async move {
-        while let Some(mut told) = queued.recv().await {
+        let mut next = queued.recv().await;
+        while let Some(mut told) = next.take() {
             while let Ok(newer) = queued.try_recv() {
                 told = newer;
             }
-            let (account, now) = told;
-            let answer = match &now {
-                Now::Playing(play, position) => {
-                    service.now_playing(&account, play, *position).await
-                }
-                Now::Stopped => service.stopped(&account).await,
+            next = match deliver(&*service, &verdicts, told, &mut queued).await {
+                Some(newer) => Some(newer),
+                None => queued.recv().await,
             };
+        }
+    });
+    sender
+}
+
+/// Sends one change, and sends it again after a failure that may pass, until [`RETRY`] runs
+/// out. A newer change ends the wait unsent and is handed back, so the service never shows an
+/// old status after it. `None` means the change is done with, or the row dropped its sender.
+async fn deliver(
+    service: &dyn Service,
+    verdicts: &mpsc::UnboundedSender<Verdict>,
+    (account, now): Told,
+    queued: &mut mpsc::UnboundedReceiver<Told>,
+) -> Option<Told> {
+    let queued_at = Instant::now();
+    let mut waits = RETRY.iter();
+    loop {
+        let answer = match &now {
+            // the track went on playing while the call waited, so a retry tells where it is now
+            Now::Playing(play, position) => {
+                let position = *position + queued_at.elapsed();
+                service.now_playing(&account, play, position).await
+            }
+            Now::Stopped => service.stopped(&account).await,
+        };
+        let wait = match &answer {
+            Err(error) if Temporary::in_error(error) => waits.next(),
+            _ => None,
+        };
+        let Some(wait) = wait else {
             if let Err(error) = &answer {
                 log::warn!(
                     "scrobble: cannot tell {} what is playing: {error:#}",
                     service.id()
                 );
             }
-            judge(&verdicts, service.id(), &account, &answer);
+            judge(verdicts, service.id(), &account, &answer);
+            return None;
+        };
+        if let Err(error) = &answer {
+            log::info!(
+                "scrobble: {} did not take what is playing, trying again in {wait:?}: {error:#}",
+                service.id()
+            );
         }
-    });
-    sender
+        tokio::select! {
+            newer = queued.recv() => return newer,
+            () = tokio::time::sleep(*wait) => {}
+        }
+    }
 }
 
 /// Whether one answer from a service refused the API key. It carries the session it was sent
@@ -204,7 +249,101 @@ pub fn drop_overtaken<T>(batch: &mut VecDeque<T>, report: impl Fn(&T) -> Report)
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use anyhow::{Result, bail};
+    use async_trait::async_trait;
+
     use super::*;
+    use crate::tests::play;
+    use crate::{Link, Secret};
+
+    /// A service that answers each call with the next scripted outcome, `false` for an outage,
+    /// and records what it was told.
+    #[derive(Default)]
+    struct Flaky {
+        answers: Mutex<VecDeque<bool>>,
+        told: Mutex<Vec<&'static str>>,
+    }
+
+    impl Flaky {
+        fn answering(answers: impl IntoIterator<Item = bool>) -> Arc<Self> {
+            Arc::new(Self {
+                answers: Mutex::new(answers.into_iter().collect()),
+                ..Self::default()
+            })
+        }
+
+        fn answer(&self, told: &'static str) -> Result<()> {
+            self.told.lock().unwrap().push(told);
+            match self.answers.lock().unwrap().pop_front().unwrap_or(true) {
+                true => Ok(()),
+                false => Err(Temporary("down".into()).into()),
+            }
+        }
+
+        fn told(&self) -> Vec<&'static str> {
+            self.told.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl Service for Flaky {
+        fn id(&self) -> &'static str {
+            "flaky"
+        }
+
+        fn link(&self) -> Link {
+            Link::Token
+        }
+
+        async fn connect(&self, _: Secret) -> Result<Account> {
+            bail!("not needed")
+        }
+
+        async fn now_playing(&self, _: &Account, _: &Play, _: Duration) -> Result<()> {
+            self.answer("playing")
+        }
+
+        async fn stopped(&self, _: &Account) -> Result<()> {
+            self.answer("stopped")
+        }
+
+        async fn scrobble(&self, _: &Account, _: &[Play]) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn playing() -> Told {
+        (
+            Account::default(),
+            Now::Playing(Box::new(play(None)), Duration::ZERO),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_is_tried_again_until_it_passes() {
+        let service = Flaky::answering([false, false, true]);
+        let (verdicts, _heard) = mpsc::unbounded_channel();
+        let sender = tell(&Handle::current(), service.clone(), verdicts);
+
+        sender.send(playing()).unwrap();
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert_eq!(service.told(), ["playing", "playing", "playing"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_newer_change_ends_the_retry_of_an_old_one() {
+        let service = Flaky::answering([false, true]);
+        let (verdicts, _heard) = mpsc::unbounded_channel();
+        let sender = tell(&Handle::current(), service.clone(), verdicts);
+
+        sender.send(playing()).unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        sender.send((Account::default(), Now::Stopped)).unwrap();
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert_eq!(service.told(), ["playing", "stopped"]);
+    }
 
     #[test]
     fn overtaken_progress_is_dropped() {

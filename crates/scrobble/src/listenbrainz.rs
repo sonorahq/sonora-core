@@ -104,6 +104,33 @@ impl Service for ListenBrainz {
         .await
     }
 
+    /// Clears the status only when Sonora set it. A 404 means another player set it, or the
+    /// server has no such endpoint, as some compatible ones do, so the status runs out by itself.
+    async fn stopped(&self, account: &Account) -> Result<()> {
+        let answer = super::http()
+            .post(format!("{}/1/playing-now/delete", api(account)))
+            .header(AUTHORIZATION, format!("Token {}", account.session))
+            .json(&serde_json::json!({ "client": CLIENT }))
+            .send()
+            .await
+            .context("cannot reach listenbrainz")?;
+
+        let status = answer.status();
+        if status.is_success()
+            || matches!(
+                status,
+                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
+            )
+        {
+            return Ok(());
+        }
+        let body = answer.text_within().await.unwrap_or_default();
+        if super::temporary_status(status) {
+            return Err(super::Temporary(format!("listenbrainz ({status}): {body}")).into());
+        }
+        bail!("listenbrainz refused to clear the status ({status}): {body}");
+    }
+
     fn favorites(&self) -> bool {
         true
     }
@@ -378,6 +405,38 @@ mod tests {
             }]
         })
         .to_string()
+    }
+
+    #[tokio::test]
+    async fn stopping_clears_only_the_status_sonora_set() {
+        let lb = Scripted::start(vec![
+            ("200 OK", "{}".into()),
+            ("404 Not Found", "{}".into()),
+            ("503 Service Unavailable", "{}".into()),
+            ("401 Unauthorized", "{}".into()),
+        ])
+        .await;
+        let account = Account {
+            server: lb.url().into(),
+            session: "test-token".into(),
+            ..Account::default()
+        };
+        let service = ListenBrainz::default();
+
+        service.stopped(&account).await.unwrap();
+        // another player's status, or a compatible server without the endpoint
+        service.stopped(&account).await.unwrap();
+        let outage = service.stopped(&account).await.unwrap_err();
+        assert!(crate::Temporary::in_error(&outage));
+        let refused = service.stopped(&account).await.unwrap_err();
+        assert!(!crate::Temporary::in_error(&refused));
+
+        let requests = lb.requests();
+        assert!(requests[0].0.starts_with("POST /1/playing-now/delete "));
+        assert_eq!(
+            serde_json::from_str::<Value>(&requests[0].1).unwrap(),
+            json!({ "client": CLIENT })
+        );
     }
 
     #[tokio::test]
