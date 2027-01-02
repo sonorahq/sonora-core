@@ -572,6 +572,7 @@ impl Settings {
     }
 
     fn set_phone(&self, name: &str) {
+        agent::call_machine(name);
         let mut phone = self.phone.lock().unwrap_or_else(PoisonError::into_inner);
         *phone = name.trim().to_owned();
     }

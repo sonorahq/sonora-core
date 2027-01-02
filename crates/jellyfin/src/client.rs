@@ -94,8 +94,7 @@ pub struct JellyfinClient {
     server: String,
     user_id: String,
     username: String,
-    /// The whole `Authorization` header, token included.
-    pub(crate) header: String,
+    token: String,
     pub(crate) covers: Covers,
     /// What this device last told the server it plays, shared by every clone.
     session: Session,
@@ -283,12 +282,14 @@ impl JellyfinClient {
             server,
             user_id: credentials.user_id.clone(),
             username: credentials.username.clone(),
-            header: auth::header(
-                &auth::device_name(),
-                &credentials.device_id,
-                Some(&credentials.token),
-            ),
+            token: credentials.token.clone(),
         }
+    }
+
+    /// The whole `Authorization` header, token included. It is made anew for each request, since a phone may
+    /// say what it is called after the account was opened.
+    pub(crate) fn header(&self) -> String {
+        auth::header(&auth::device_name(), &self.device_id, Some(&self.token))
     }
 
     /// Hands out `remote` as this client's remote control, for the client of a signed-in
@@ -430,7 +431,7 @@ impl JellyfinClient {
     ) -> Result<reqwest::Response> {
         let response = http
             .get(self.stream_url(track_id, transcode))
-            .header(AUTHORIZATION, &self.header)
+            .header(AUTHORIZATION, self.header())
             .send()
             .await
             .map_err(lost)?;
@@ -471,7 +472,7 @@ impl JellyfinClient {
         let response = self
             .http
             .get(format!("{}{path}", self.server))
-            .header(AUTHORIZATION, &self.header)
+            .header(AUTHORIZATION, self.header())
             .send()
             .await
             .map_err(lost)?;
@@ -491,7 +492,7 @@ impl JellyfinClient {
             .http
             .get(format!("{}{path}", self.server))
             .query(&query.0)
-            .header(AUTHORIZATION, &self.header)
+            .header(AUTHORIZATION, self.header())
             .send()
             .await
             .map_err(lost)?;
@@ -514,7 +515,7 @@ impl JellyfinClient {
             .http
             .request(method, format!("{}{path}", self.server))
             .query(&query.0)
-            .header(AUTHORIZATION, &self.header);
+            .header(AUTHORIZATION, self.header());
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -1713,7 +1714,7 @@ impl PlaylistCovers for JellyfinClient {
             None => self.http.delete(url),
         };
         let response = request
-            .header(AUTHORIZATION, &self.header)
+            .header(AUTHORIZATION, self.header())
             .send()
             .await
             .map_err(lost)?;

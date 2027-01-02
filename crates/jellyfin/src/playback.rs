@@ -179,7 +179,7 @@ impl Fetch for Jellyfin {
                 let total = response.content_length();
                 let converted = converted(ask.transcode, total);
                 let remote = Remote::new(&response)
-                    .map(|remote| remote.authorized(self.client.server(), &self.client.header));
+                    .map(|remote| remote.authorized(self.client.server(), &self.client.header()));
                 let seekable = original && ranged::ranges(&response);
                 let body = match &self.shelf {
                     Some(shelf) => {

@@ -2225,6 +2225,7 @@ name = "mobile"
 version = "0.55.1"
 dependencies = [
  "account",
+ "agent",
  "anyhow",
  "apple",
  "archive",
